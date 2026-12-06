@@ -24,6 +24,9 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API = '/dsh-ide/fs'
+    // Client context captured in apply(); optional services are looked up with
+    // get() so the plugin still runs where a service is absent.
+    let clientCtx = null
     const KEYWORDS = new Set([
       'return', 'function', 'const', 'let', 'var', 'if', 'else', 'for', 'while', 'class', 'import', 'from',
       'export', 'default', 'async', 'await', 'new', 'typeof', 'instanceof', 'interface', 'type', 'extends',
@@ -76,6 +79,9 @@ window.__ModuleLoader__.load({
     const editorStore = createStore({ tabs: [], active: null })
 
     const searchStore = createStore({ query: '', results: [], scanning: false, scanned: 0 })
+
+    // Folder picker: browse the disk, then bind the IDE to the chosen directory.
+    const pickerStore = createStore({ open: false, path: '', entries: [], loading: false, error: '', busy: false })
 
     // In-file search (Ctrl+F inside the IDE).
     const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
@@ -182,8 +188,8 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    async function post(payload) {
-      const response = await fetch(`${API}/write`, {
+    async function postTo(op, payload) {
+      const response = await fetch(`${API}/${op}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
@@ -198,6 +204,8 @@ window.__ModuleLoader__.load({
       }
       return data
     }
+
+    const post = (payload) => postTo('write', payload)
 
     /* ------------------------------------------------------------------- tree */
 
@@ -424,7 +432,7 @@ window.__ModuleLoader__.load({
 
     async function openIde(sessionId) {
       const sid = sessionId || resolveSessionId() || uiStore.get().sessionId
-      const previousRoot = uiStore.get().root
+      const previous = { sessionId: uiStore.get().sessionId, root: uiStore.get().root }
       uiStore.set({ open: true, sessionId: sid })
       // The renderer reloads itself when the bundle changes; remembering the
       // switch means a reload lands back in IDE mode instead of dropping out.
@@ -436,12 +444,16 @@ window.__ModuleLoader__.load({
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       try {
         const info = await get('session', { sessionId: sid || '' })
+        // Same session and the user picked a folder themselves: keep their
+        // choice instead of snapping back to the session cwd.
+        const root = previous.root && previous.sessionId === sid ? previous.root : info.cwd
         // Only a different workspace invalidates the tabs: reopening the same
         // one used to clear every unsaved edit on the floor for no reason.
-        if (info.cwd !== previousRoot) editorStore.set({ tabs: [], active: null })
-        uiStore.set({ root: info.cwd })
+        if (root !== previous.root) editorStore.set({ tabs: [], active: null })
+        uiStore.set({ root })
         setMessage('')
         await refreshTree()
+        await expandFirstLevel(root)
       } catch (error) {
         setMessage(`工作目录解析失败：${error.message}`)
       }
@@ -454,6 +466,116 @@ window.__ModuleLoader__.load({
       } catch {
         /* private mode */
       }
+    }
+
+    /* ------------------------------------------------------------- workspace */
+
+    // Parent directory for the picker; keeps Windows drive roots ("C:\") intact.
+    function parentPath(path) {
+      if (!path) return ''
+      const trimmed = path.replace(/[\\/]+$/, '')
+      const cut = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+      if (cut < 0) return path
+      const up = trimmed.slice(0, cut)
+      if (!up) return path
+      return /^[a-zA-Z]:$/.test(up) ? up + '\\' : up
+    }
+
+    async function loadPickerDir(dir) {
+      pickerStore.set({ path: dir, loading: true, error: '' })
+      try {
+        const data = await get('tree', { path: dir })
+        pickerStore.set({ entries: (data.entries || []).filter((entry) => entry.dir), loading: false })
+      } catch (error) {
+        pickerStore.set({ entries: [], loading: false, error: error.message })
+      }
+    }
+
+    function openPicker() {
+      pickerStore.set({ open: true, entries: [], error: '' })
+      void loadPickerDir(uiStore.get().root || '')
+    }
+
+    function closePicker() {
+      pickerStore.set({ open: false })
+    }
+
+    // Switching the IDE root. The app's own workspace service is the authority:
+    // `create({ path })` resolves an existing workspace or registers a new one,
+    // so a folder picked here also shows up in the sidebar.
+    async function applyRoot(rawPath) {
+      const path = String(rawPath || '').trim()
+      if (!path) return
+      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
+      if (dirty && !window.confirm('切换目录会关闭当前标签，未保存的改动会丢失。继续？')) return
+      pickerStore.set({ busy: true })
+      let registered = null
+      try {
+        registered = await registerWorkspace(path)
+      } catch (error) {
+        // Invalid folder, or the workspace service refused: nothing switches.
+        setMessage(`切换目录失败：${error.message}`)
+        pickerStore.set({ busy: false })
+        return
+      }
+      closePicker()
+      uiStore.set({ root: path })
+      treeStore.set({ entries: {}, loading: {}, expanded: {} })
+      editorStore.set({ tabs: [], active: null })
+      const title = registered && registered.workspace ? registered.workspace.title || path : path
+      const prefix = !registered ? '已切换目录：' : registered.created ? '已新建工作区：' : '已切换到工作区：'
+      setMessage(prefix + title)
+      pickerStore.set({ busy: false })
+      await refreshTree()
+      await expandFirstLevel(path)
+    }
+
+    // The workspace service is optional: without it the IDE still browses the
+    // folder, it just cannot register it as a workspace.
+    async function registerWorkspace(path) {
+      const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('workspaces') : null
+      if (!service || typeof service.create !== 'function') return null
+      const result = await service.create({ path })
+      if (!result) return null
+      return result.workspace ? result : { workspace: result, created: false }
+    }
+
+    // Native folder dialog when the shell offers one; `supported: false` tells
+    // the caller to fall back to the in-IDE browser.
+    async function pickFolder() {
+      const bridge = typeof globalThis !== 'undefined' ? globalThis.__DSH_DIRECTORY_PICKER__ : null
+      try {
+        if (bridge && typeof bridge.pick === 'function') return { supported: true, path: await bridge.pick() }
+        const uiWorkspace = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('uiWorkspace') : null
+        if (uiWorkspace && typeof uiWorkspace.pickDirectory === 'function') {
+          return { supported: true, path: await uiWorkspace.pickDirectory() }
+        }
+      } catch (error) {
+        setMessage(`打开文件夹失败：${error.message}，请用内置浏览器选择`)
+        return { supported: false, path: null }
+      }
+      return { supported: false, path: null }
+    }
+
+    async function chooseFolder() {
+      const picked = await pickFolder()
+      if (!picked.supported) {
+        openPicker()
+        return
+      }
+      if (picked.path) await applyRoot(picked.path)
+    }
+
+    // Entering the IDE should show structure, not one column of closed folders:
+    // the first level opens itself, capped so a wide repo cannot fan out.
+    async function expandFirstLevel(root) {
+      const entries = treeStore.get().entries[root] || []
+      const dirs = entries.filter((entry) => entry.dir).slice(0, 12)
+      if (!dirs.length) return
+      const expanded = { ...treeStore.get().expanded }
+      for (const dir of dirs) expanded[dir.path] = true
+      treeStore.set({ expanded })
+      await Promise.all(dirs.map((dir) => loadDir(dir.path, false)))
     }
 
     /* --------------------------------------------------------------- relayout */
@@ -1133,6 +1255,7 @@ window.__ModuleLoader__.load({
       const highlightRef = React.useRef(null)
       const minimapRef = React.useRef(null)
       const minimapHoverRef = React.useRef(false)
+      const minimapDragRef = React.useRef(false)
       const minimapLayerRef = React.useRef(null)
       const tabsRef = React.useRef(null)
 
@@ -1201,6 +1324,10 @@ window.__ModuleLoader__.load({
         ctx.drawImage(layer.canvas, 0, 0)
         ctx.globalAlpha = 1
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+        // The viewport box is a hover affordance: hidden by default, shown only
+        // while the pointer is on the strip or a drag is in progress.
+        if (!minimapHoverRef.current && !minimapDragRef.current) return
 
         const scrollable = Math.max(1, node.scrollHeight - node.clientHeight)
         const visibleRatio = Math.min(1, node.clientHeight / Math.max(1, node.scrollHeight))
@@ -1532,6 +1659,7 @@ window.__ModuleLoader__.load({
                     ref: minimapRef,
                     onPointerDown: (event) => {
                       event.preventDefault()
+                      minimapDragRef.current = true
                       try {
                         event.currentTarget.setPointerCapture(event.pointerId)
                       } catch {
@@ -1564,7 +1692,11 @@ window.__ModuleLoader__.load({
                     },
                     onPointerLeave: () => {
                       minimapHoverRef.current = false
+                      minimapDragRef.current = false
                       if (textareaRef.current) drawMinimap(textareaRef.current)
+                    },
+                    onPointerUp: () => {
+                      minimapDragRef.current = false
                     },
                   }),
                 ),
@@ -2151,6 +2283,122 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ------------------------------------------------------------ topbar path */
+
+    // The path in the bar is the workspace root, not the open file: click to
+    // type a folder, or use the folder button to browse. Enter switches, Esc
+    // cancels. A folder that is not a workspace yet becomes one on the host.
+    function RootPath() {
+      const ui = useStore(uiStore)
+      const [editing, setEditing] = React.useState(false)
+      const [draft, setDraft] = React.useState('')
+      if (editing) {
+        return h('input', {
+          className: 'dide-root-input',
+          autoFocus: true,
+          spellCheck: false,
+          value: draft,
+          onChange: (event) => setDraft(event.target.value),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              setEditing(false)
+              void applyRoot(draft)
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              setEditing(false)
+            }
+          },
+          onBlur: () => setEditing(false),
+        })
+      }
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dide-root-path',
+          title: (ui.root || '未绑定工作目录') + '\n点击可直接编辑路径',
+          onClick: () => {
+            setDraft(ui.root || '')
+            setEditing(true)
+          },
+        },
+        ui.root || '未绑定工作目录',
+      )
+    }
+
+    function FolderPicker() {
+      const picker = useStore(pickerStore)
+      if (!picker.open) return null
+      const up = picker.path ? parentPath(picker.path) : ''
+      return h(
+        'div',
+        { className: 'dide-picker-mask', onPointerDown: closePicker },
+        h(
+          'div',
+          { className: 'dide-picker', onPointerDown: (event) => event.stopPropagation() },
+          h('div', { className: 'dide-picker-head' }, '选择文件夹'),
+          h('input', {
+            className: 'dide-picker-input',
+            spellCheck: false,
+            value: picker.path,
+            onChange: (event) => pickerStore.set({ path: event.target.value }),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void loadPickerDir(pickerStore.get().path)
+              }
+            },
+          }),
+          h(
+            'div',
+            { className: 'dide-picker-list' },
+            up && up !== picker.path
+              ? h('div', { key: 'up', className: 'dide-picker-row', onClick: () => void loadPickerDir(up) }, '..')
+              : null,
+            picker.loading
+              ? h('div', { className: 'dide-picker-note' }, '读取中…')
+              : picker.error
+                ? h('div', { className: 'dide-picker-note' }, picker.error)
+                : picker.entries.length
+                  ? picker.entries.map((entry) =>
+                      h(
+                        'div',
+                        {
+                          key: entry.path,
+                          className: 'dide-picker-row',
+                          title: entry.path,
+                          onClick: () => void loadPickerDir(entry.path),
+                        },
+                        entry.name,
+                      ),
+                    )
+                  : h('div', { className: 'dide-picker-note' }, '没有子文件夹'),
+          ),
+          h(
+            'div',
+            { className: 'dide-picker-foot' },
+            h('span', { className: 'dide-picker-current', title: picker.path }, picker.path),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePicker }, '取消'),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dide-top-btn dide-top-btn-primary',
+                disabled: picker.busy,
+                onClick: () => {
+                  closePicker()
+                  void applyRoot(picker.path)
+                },
+              },
+              picker.busy ? '切换中…' : '使用此文件夹',
+            ),
+          ),
+        ),
+      )
+    }
+
     function IdeShell() {
       const ui = useStore(uiStore)
       const contentRef = React.useRef(null)
@@ -2159,8 +2407,6 @@ window.__ModuleLoader__.load({
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
       useChatRelocation(ui.open, ui.sessionId, refsRef)
-      const active = activeTab()
-      const crumb = (active && active.path) || ui.root || ''
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
@@ -2218,7 +2464,18 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dide-topbar' },
           h('span', { className: 'dide-brand' }, 'IDE'),
-          h('span', { className: 'dide-crumb', title: crumb }, crumb),
+          h(RootPath),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn dide-top-btn-quiet',
+              title: '选择文件夹：已有工作区就切换，没有就新建',
+              onClick: () => void chooseFolder(),
+            },
+            h(Icon, { name: 'folder' }),
+            '打开文件夹',
+          ),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
             'button',
@@ -2250,6 +2507,7 @@ window.__ModuleLoader__.load({
             h(ChatPane, { contentRef, composerRef }),
           ),
         ),
+        h(FolderPicker),
       )
     }
 
@@ -2291,15 +2549,41 @@ window.__ModuleLoader__.load({
   border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2)}
 .dide-brand{font-weight:600;font-size:11.5px;letter-spacing:.6px;color:var(--dide-label);
   padding:2px 6px;border-radius:5px;background:var(--dide-hover)}
-.dide-crumb{color:var(--dide-label-3);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%;
+.dide-root-path{max-width:52%;min-width:0;display:inline-flex;align-items:center;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;background:transparent;border:1px solid transparent;border-radius:5px;padding:2px 6px;
+  color:var(--dide-label-3);font-family:inherit;font-size:12px;line-height:1.35;cursor:text;text-align:left;
   font-variant-numeric:tabular-nums}
+.dide-root-path:hover{background:var(--dide-hover);color:var(--dide-label-2);border-color:var(--dide-border)}
+.dide-root-input{max-width:56%;min-width:240px;padding:3px 7px;border-radius:5px;border:1px solid var(--dide-accent);
+  background:var(--dide-surface);color:var(--dide-label);font-family:inherit;font-size:12px;outline:none}
 .dide-topbar-spacer{flex:1}
 .dide-top-btn{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid var(--dide-border);
   color:var(--dide-label-2);border-radius:6px;padding:3px 9px;font-size:12px;font-family:inherit;cursor:pointer;line-height:1.35}
 .dide-top-btn:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-top-btn-primary{border-color:var(--dide-accent);color:var(--dide-accent)}
+.dide-top-btn-primary:hover{background:color-mix(in srgb,var(--dide-accent) 16%,transparent);color:var(--dide-accent)}
+.dide-top-btn-quiet{gap:5px}
 .dide-top-btn-close:hover{border-color:var(--dide-border-2)}
 .dide-kbd{font:inherit;font-size:10.5px;line-height:1;padding:2px 4px;border-radius:4px;
   border:1px solid var(--dide-border);color:var(--dide-label-3)}
+.dide-picker-mask{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.30)}
+.dide-picker{width:min(560px,86vw);max-height:72vh;display:flex;flex-direction:column;gap:9px;padding:14px;
+  border-radius:10px;border:1px solid var(--dide-border-2);background:var(--dide-surface);
+  box-shadow:0 20px 56px rgba(0,0,0,.38)}
+.dide-picker-head{font-size:12.5px;font-weight:600;color:var(--dide-label)}
+.dide-picker-input{width:100%;box-sizing:border-box;padding:5px 8px;border-radius:6px;border:1px solid var(--dide-border);
+  background:var(--dide-surface-2);color:var(--dide-label);font-family:inherit;font-size:12px;outline:none}
+.dide-picker-input:focus{border-color:var(--dide-accent)}
+.dide-picker-list{flex:1;min-height:190px;max-height:46vh;overflow:auto;border:1px solid var(--dide-border);
+  border-radius:6px;padding:4px}
+.dide-picker-row{padding:5px 8px;border-radius:5px;font-size:12.5px;color:var(--dide-label-2);
+  cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-picker-row:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-picker-note{padding:8px;font-size:12px;color:var(--dide-label-3)}
+.dide-picker-foot{display:flex;align-items:center;gap:8px}
+.dide-picker-current{flex:1;min-width:0;font-size:11.5px;color:var(--dide-label-3);overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
@@ -2564,6 +2848,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
       inject: ['slots'],
       apply(ctx) {
         try {
+          clientCtx = ctx
           report('apply-enter')
           injectCss(ctx)
           report('css-ok')
