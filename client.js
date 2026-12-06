@@ -78,14 +78,15 @@ window.__ModuleLoader__.load({
 
     const editorStore = createStore({ tabs: [], active: null })
 
-    const searchStore = createStore({
-      query: '',
+    const searchStore = createStore({      query: '',
       results: [],
       scanning: false,
       scanned: 0,
       mode: 'content',
       caseSensitive: false,
       regex: false,
+      // Share of the left column given to the tree while results are open.
+      treeRatio: 0.45,
       history: readSearchHistory(),
     })
 
@@ -479,6 +480,25 @@ window.__ModuleLoader__.load({
       searchStore.set(patch)
       const query = searchStore.get().query
       if (query.trim().length >= 2) void runSearch(query)
+    }
+
+    // Drag the divider between the tree and the results to rebalance them.
+    function startTreeSplit(event, body) {
+      if (!body) return
+      event.preventDefault()
+      const rect = body.getBoundingClientRect()
+      const move = (moveEvent) => {
+        const ratio = (moveEvent.clientY - rect.top) / Math.max(1, rect.height)
+        searchStore.set({ treeRatio: Math.min(0.8, Math.max(0.2, ratio)) })
+      }
+      const up = () => {
+        window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', up)
+        window.removeEventListener('pointercancel', up)
+      }
+      window.addEventListener('pointermove', move)
+      window.addEventListener('pointerup', up)
+      window.addEventListener('pointercancel', up)
     }
 
     async function runSearch(query) {
@@ -1899,6 +1919,8 @@ window.__ModuleLoader__.load({
       const tree = useStore(treeStore)
       const search = useStore(searchStore)
       const treeRef = React.useRef(null)
+      const bodyRef = React.useRef(null)
+      const showing = Boolean(search.query.trim())
       const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
         'div',
@@ -1946,17 +1968,37 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: 'dide-tree-wrap' },
+          { className: 'dide-files-body', ref: bodyRef },
           h(
             'div',
-            { className: 'dide-tree', ref: treeRef },
-            rootEntries
-              ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
-              : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+            {
+              className: 'dide-tree-wrap',
+              style: showing ? { flex: search.treeRatio + ' 1 0' } : undefined,
+            },
+            h(
+              'div',
+              { className: 'dide-tree', ref: treeRef },
+              rootEntries
+                ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+                : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+            ),
+            // Same overlay scrollbar as the editor: one component, one palette.
+            h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
           ),
-          // Same overlay scrollbar as the editor: one component, one palette.
-          h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
-          h(SearchResults),
+          showing
+            ? h('div', {
+                className: 'dide-splitter',
+                title: '拖拽调整文件树与搜索结果的占比',
+                onPointerDown: (event) => startTreeSplit(event, bodyRef.current),
+              })
+            : null,
+          showing
+            ? h(
+                'div',
+                { className: 'dide-results-pane', style: { flex: 1 - search.treeRatio + ' 1 0' } },
+                h(SearchResults),
+              )
+            : null,
         ),
         // Search lives at the bottom edge of the column: the tree keeps the full
         // height, and clearing the box simply uncovers it again.
@@ -4035,7 +4077,13 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-search-box:focus-within{border-color:var(--dide-accent)}
 .dide-search-input{flex:1;min-width:0;background:transparent;border:none;outline:none;color:var(--dide-label);font-size:12px;font-family:inherit}
 .dide-search-input::placeholder{color:var(--dide-label-3)}
+.dide-files-body{flex:1;min-height:0;display:flex;flex-direction:column}
 .dide-tree-wrap{flex:1;min-height:0;display:flex;position:relative}
+.dide-splitter{flex:none;height:7px;position:relative;cursor:row-resize;background:transparent;touch-action:none}
+.dide-splitter::after{content:'';position:absolute;left:0;right:0;top:3px;height:1px;background:var(--dide-border);
+  transition:background .12s ease,height .12s ease,top .12s ease}
+.dide-splitter:hover::after{background:var(--dide-accent);height:2px;top:2px}
+.dide-results-pane{min-height:0;display:flex;overflow:hidden;background:var(--dide-surface-2)}
 .dide-tree{flex:1;min-width:0;overflow:auto;padding:2px 6px 12px;scrollbar-width:none}
 .dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
@@ -4048,8 +4096,13 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-row-icon{display:inline-flex;color:var(--dide-label-3)}
 .dide-row-name{overflow:hidden;text-overflow:ellipsis;font-size:12.5px;color:var(--dide-label-2)}
 .dide-row-loading{color:var(--dide-label-3)}
-.dide-search-results{position:absolute;inset:0;background:var(--dide-surface-2);overflow:auto;padding:6px;z-index:2}
-.dide-search-meta{font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px}
+.dide-search-results{position:static;flex:1;min-height:0;overflow:auto;background:transparent;padding:6px;
+  scrollbar-width:thin;scrollbar-color:var(--dide-ink-4) transparent}
+.dide-search-results::-webkit-scrollbar{width:8px}
+.dide-search-results::-webkit-scrollbar-thumb{background:var(--dide-ink-4);border-radius:4px}
+.dide-search-results::-webkit-scrollbar-track{background:transparent}
+.dide-search-meta{position:sticky;top:0;z-index:1;font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px;
+  background:var(--dide-surface-2)}
 .dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
 .dide-hit:hover{background:var(--dide-hover)}
 .dide-hit-path{font-size:12px;color:var(--dide-accent)}
