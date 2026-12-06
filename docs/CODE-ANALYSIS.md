@@ -1,0 +1,889 @@
+# dsh-ide 插件代码分析报告
+
+| 项 | 内容 |
+| --- | --- |
+| 分析对象 | `@local/dsh-ide` v0.1.1（`C:\Users\38600\dsh-plugins\dsh-ide`） |
+| 插件类型 | DSH Bundle + Web Client 双半插件（Host 提供路由，Client 提供 UI） |
+| 代码规模 | Host 418 行 / Client 2601 行 / 内联 CSS 约 258 行 / 备份与脚手架约 1.5 MB |
+| 分析方法 | 全量源码静态阅读 + 运行时端点实测（插件当前已加载，`/dsh-ide/fs/ping` 返回 200）+ DSH 插件规范对照（`dsh-doc`） |
+| 结论一句话 | 功能完成度高、工程手感好，但**诊断脚手架与实验代码直接长在产品代码里**，且**宿主侧路径围栏由客户端自证**，属于"能跑、能演示、不宜长期维护"的形态 |
+
+标注约定：**[实测]** 表示本次实际发起请求/观察到的运行结果；**[静态]** 表示仅由读代码得出；**[推断]** 表示由代码结构推理、未实测。
+
+---
+
+## 0. 一页速览
+
+### 0.1 这个插件做什么
+
+把 DSH 的会话页面整体切换成一个三栏工作台：
+
+- **左栏**：当前会话工作目录的文件树（懒加载、可折叠、隐藏文件开关、内容搜索）
+- **中栏**：多标签编辑器（语法着色预览 / 纯文本编辑、未保存圆点、Ctrl+S、文件内查找、minimap、图片查看器、Markdown 渲染）
+- **右栏**：把 DSH 原生的会话消息区与输入框 **整块 DOM 搬进来**，功能保持不变
+
+入口三处：会话头部 `IDE` 按钮、`Ctrl+Shift+I`、右上角浮动兜底胶囊。
+
+### 0.2 结构判读
+
+```
+cordis.patch.yml ──insert──▶ @local/dsh-ide
+                              │
+                ┌─────────────┴─────────────┐
+          Host 半 index.js            Client 半 client.js
+     export inject=['webServer']   window.__ModuleLoader__.load(factory)
+     apply(ctx) ─ register          └─ 返回 { name, inject:['slots'], apply(ctx) }
+     /dsh-ide/fs/* 前缀路由              ├─ injectCss()
+     11 个 op，JSON over HTTP            ├─ slots.inject ×3
+                                        │    shell.overlay            → IdeShell
+                                        │    shell.overlay            → IdeLauncher
+                                        │    conversation.session.header.utilities → IdeToggle
+                                        └─ 全局键盘 / rev 轮询 / 诊断探针
+```
+
+一句话概括数据通路：**Client 是唯一的"业务大脑"，Host 只是一个受限的本地文件 RPC**；没有数据库、没有 Host 侧 Config、没有持久化状态（布局存 localStorage）。
+
+### 0.3 评分（主观，供排期参考）
+
+| 维度 | 评价 | 说明 |
+| --- | --- | --- |
+| 功能完整度 | B+ | 树/编辑/搜索/图片/Markdown/查找/minimap 齐备；无新建、重命名、删除 |
+| 架构清晰度 | B | 双半职责干净，但 2601 行单文件、无模块边界 |
+| 实现质量 | B- | 多处巧思（canvas minimap、自愈重挂、版本冲突），也有明显回归缺陷 |
+| 安全性 | C+ | 有同源围栏与大小上限，但路径围栏可被客户端一句话绕过 |
+| 性能 | C+ | 每次按键重排 2 万行、搜索无防抖、6 个常驻定时器 |
+| 可维护性 | C | 无构建、靠 23 个一次性字符串补丁脚本改代码、17 份备份混在包内 |
+| 规范符合度 | B- | 清单/槽位/主题 token 合规；**界面文案全硬编码，未走 locale 服务** |
+
+### 0.4 最该先修的 5 件事
+
+1. **删诊断脚手架**：`probeHeader` / `probeStyles` / `measureLayout` / `report` / rev 自动重载 —— 目前每次打开 IDE 都往日志里灌测量 JSON，日志已 **460 KB 且无轮转**。
+2. **搜索防抖**：搜索框每敲一个字符就在 Host 上串行扫最多 4000 个文件 **[静态]**。
+3. **修 minimap 拖拽**：`onPointerMove` 属性写了两遍，后者覆盖前者，拖动条已失效。
+4. **修 `scrollerChain()` 死循环体**：`let node = null` 导致后半段永远不执行，是死代码。
+5. **对齐读写上限**：读 8 MB、写 4 MB，4–8 MB 的文件能打开却存不回去。
+
+---
+
+## 1. 包与元数据
+
+### 1.1 `package.json`
+
+| 字段 | 值 | 判读 |
+| --- | --- | --- |
+| `name` | `@local/dsh-ide` | 本地包名，符合 bundle 命名 |
+| `version` | `0.1.1` | 但 `/ping` 里硬编码 `0.1.0`（`index.js:256`）→ 版本号已漂移 |
+| `type` | `module` | ESM，与 `import` 语法一致 |
+| `exports` | `.` / `./client` / `./package.json` / `./locale/*.json` / `./icon` | 齐全：运行时入口、Client 入口、locale、图标 |
+| `dsh.bundle.patch` | `./cordis.patch.yml` | 正确声明 |
+| `dsh.client` | `{ platform: 'web', immediately: true }` | `immediately` 让 UI 在页面首帧即加载，符合本插件"入口按钮必须在头部"的需求 |
+| `files` | `index.js` / `client.js` / `cordis.patch.yml` / `package.json` / `locale/*.json` / `docs` / `icon.svg` | 打包正确；但 **目录链接安装时 `files` 不过滤**，备份与 `dev-*.cjs` 会一起进 profile |
+
+### 1.2 `cordis.patch.yml`
+
+```yaml
+- insert:
+    - id: dsh-ide
+      name: '@local/dsh-ide'
+```
+
+最小可用写法，符合 Loader patch 方言；未带 `config`（插件本身也没有 `export const Config`，一致）。
+
+### 1.3 展示资源
+
+- `locale/zh.json`、`locale/en.json`：只声明了 `meta.title` / `meta.description` / `meta.detail`，文案质量合格。
+- `icon.svg`：672 B，64×64 线框 + 三栏示意，颜色写死 `#4c8dff` / `#8b9099`（图标允许自带配色）。
+- `docs/DETAIL.md`：33 行，含入口、数据通路表、已知限制。**内容已落后于实现**（见 §8 H6）。
+
+---
+
+## 2. 文件清单与仓库卫生
+
+### 2.1 生产文件
+
+| 文件 | 行/字节 | 职责 |
+| --- | --- | --- |
+| `index.js` | 418 行 / 12.7 KB | Host 半：`/dsh-ide/fs` 前缀路由、11 个 op、同源围栏与路径围栏 |
+| `client.js` | 2601 行 / 110 KB | Client 半：状态、三栏 UI、编辑器、搜索、Markdown、诊断、CSS 模板串、槽位注册 |
+| `cordis.patch.yml` | 3 行 | Loader 插入行 |
+| `package.json` | 32 行 | 清单 |
+| `locale/{zh,en}.json` | 7 行 | 展示元数据 |
+| `icon.svg` | 672 B | 图标 |
+| `docs/DETAIL.md` | 33 行 | 详情页文档 |
+| `preview/button-preview.{html,png}` | 138 行 / 36 KB | 入口按钮视觉稿 |
+
+### 2.2 开发脚手架（23 个文件）
+
+`dev-v4.cjs` → `dev-v21.cjs`（含 `v7b`、`v15b`）、`dev-check.cjs`、`dev-probe.cjs`、`dev-rewrite-css.cjs`、`dev-switch-column.cjs`、`scan-mask.cjs`、`crop-gen.cjs`。
+
+这些不是构建脚本，而是**一次性源码改写器**：以字符串锚点定位，断言"锚点必须恰好出现 1 次"，然后 `String.replace` 把新实现塞进 `client.js`。例如：
+
+```js
+function sub(name, from, to) {
+  const hits = text.split(from).length - 1
+  if (hits !== 1) throw new Error(`${name}: expected 1 anchor, got ${hits}`)
+  text = text.replace(from, to)
+}
+```
+
+它解释了代码为什么会长成这样：**没有构建步骤，客户端代码是"手写 + 脚本外科手术"混合产物**。优点是改一行能立刻生效；代价是版本演进完全依赖文件名里的 v4…v21，且脚本本身会过期（现在再跑 `dev-v10.cjs` 大概率锚点失配）。
+
+`dev-probe.cjs` 值得一提：它在 Node 里搭了一个 Cordis-like 严格代理（未声明属性访问即抛错）来离线跑 `apply()`，是这套工具里最像"测试"的东西。
+
+### 2.3 备份与快照（18 个文件，约 1.5 MB）
+
+`client.js.bak` `bak2`…`bak15`、`client.js.pre-v4`、`client.js.column`、`index.js.bak3`。
+
+其中 `client.js.column`（1345 行 / 54 KB）是**另一条实现路线**：它不做 DOM 搬迁，而是给会话列打 `data-dsh-ide-column` 标记后改布局。当前 `client.js` 走的是"搬迁 + 占位注释"路线，`client.js.column` 属于被放弃的分支，建议归档而不是留在包目录。
+
+### 2.4 卫生结论
+
+- 包目录里 **41 个文件只有 8 个是产品文件**，信噪比约 1:5。
+- 若以"本地目录链接"方式安装（当前就是这种形态），这些文件全部落在 profile 的包目录内。
+- 建议：`dev-*.cjs` 与 `*.bak*` 迁到仓库级 `history/` 或直接删；`preview/` 迁到 `docs/`；保留 `client.js.column` 只在 Git 历史里。
+
+---
+
+## 3. 运行机制与生命周期
+
+### 3.1 Host 半
+
+```
+Loader 读 patch → import('@local/dsh-ide') → 读到 export const inject = ['webServer']
+  → webServer 就绪 → apply(ctx)
+      → ctx.inject(['webServer'], inner => { … })     // 冗余：外层 inject 已保证
+          → webServer.register({ kind:'prefix', path:'/dsh-ide/fs', handler })
+          → inner.effect(() => () => disposers.forEach(d => d()))
+```
+
+`apply` 只做一件事：挂路由。所有业务逻辑在 `handle()` 里。路由用 `prefix` 类型 + 自己解析 pathname，等于**在 DSH 的 HTTP 服务上开了一个小 API 网关**。
+
+### 3.2 Client 半
+
+```js
+window.__ModuleLoader__.load({
+  id: '@local/dsh-ide',
+  factory(require) { /* 2601 行闭包 */ return { name, inject: ['slots'], apply(ctx) {…} } },
+})
+```
+
+- `require('react')` 从浏览器模块表取 React，不重复打包 —— 符合规范。
+- `factory` 里除了 `report('factory-enter')` 外基本无副作用，符合"factory 保持纯净"的要求（那一条 `report` 严格说也是副作用，但它只发一个 fetch）。
+- 三个槽位注册均为 `ctx.slots.inject(slot, () => ctx.slots.register({...}, guard(Component)))`，与 `dsh-doc` 模板一致。
+- 生命周期资源：`ctx.effect` 只包了 `Ctrl+Shift+I` 监听与 rev 轮询定时器；`window.__dshIde`、`probeHeader` 的 2.5 s 定时器、注入的 `<style>` 都没有随 dispose 回收。
+
+### 3.3 槽位选择是否合理
+
+| 槽位 | 用途 | 评价 |
+| --- | --- | --- |
+| `shell.overlay`（list，root） | 全屏三栏覆盖层 | 合理：该槽位就在所有列之上、不受滚动容器裁剪 |
+| `shell.overlay`（list，root，order 21） | 浮动兜底入口 | 与上一条同槽位，靠 `order` 排序；两处都渲染到 overlay 里，属于"自己给自己兜底" |
+| `conversation.session.header.utilities`（list，session，order 999） | 头部 `IDE` 按钮 | 合理：官方说明就是"右对齐的会话工具"，`order:999` 让它排在最后、紧贴"更多操作" |
+
+`cordis_inspect_query` 实测确认这两个槽位存在且接受 `{ id, order }` 注册 **[实测]**。
+
+一个隐患：`IdeToggle` 只在 session 作用域渲染；无会话时头部没有按钮，此时只能靠 `shell.overlay` 的浮动胶囊。而浮动胶囊的显示条件是 `!ui.open && !headerStore.mounted`，`headerStore.mounted` 由 `IdeToggle` 的挂载写入 —— 无会话时它永远是 `false`，胶囊常显。这与"兜底"的意图一致，但用户会看到两个入口同时存在（有会话时按钮已渲染，胶囊会隐藏）。
+
+---
+
+## 4. Host 端（`index.js`）解剖
+
+### 4.1 常量表
+
+| 常量 | 值 | 作用 |
+| --- | --- | --- |
+| `LOG_PATH` | `%TEMP%\dsh-ide-client.log` | 客户端诊断日志落盘位置 |
+| `MAX_READ_BYTES` | 8 MB | 文本读取上限，超出只读头部 |
+| `MAX_BLOB_BYTES` | 24 MB | 图片/base64 上限 |
+| `MAX_WRITE_BYTES` | 4 MB | 请求体上限（**与读上限不一致**） |
+| `MAX_SCAN_FILES` | 4000 | 搜索扫描文件数上限 |
+| `SKIP_DIRS` | node_modules/.git/.hg/.svn/dist/build/\_\_pycache\_\_/.venv/.next | 列目录与搜索时跳过 |
+
+### 4.2 端点表（11 个 op）
+
+| op | 方法 | 入参 | 返回 | 说明 |
+| --- | --- | --- | --- | --- |
+| `ping` | 任意 | — | `{version:'0.1.0'}` | 存活探测；也是空 path 的默认分支 |
+| `rev` | GET | — | `{rev}` | 从 `clientModules.graph()` 里找含 `dsh-ide` 的条目 |
+| `session` | GET | `sessionId` | `{cwd, sessionId}` | 取会话头 `cwd`，失败回退 `process.cwd()` |
+| `tree` | GET | `root,path,hidden` | `{entries[]}` | 目录列表 |
+| `file` | GET | `root,path` | `{text,version,truncated,binary,bytes}` | 文本读取 |
+| `blob` | GET | `root,path` | `{mime,base64,size}` | 图片读取 |
+| `write` | POST | `{root,path,text,version}` | `{version}` / 409 | 写入 + 乐观锁 |
+| `search` | GET | `root,q,limit` | `{results[],scanned}` | 内容搜索 |
+| `log` | POST | 任意 JSON | `{ok}` | 客户端上报一条日志 |
+| `logs` | GET | — | `{path,lines[]}` | 读最近 100 条日志 |
+| `debug` | GET | — | `{hasRegistry,graph}` | 暴露 `clientModules` 图（开发残留） |
+
+### 4.3 处理管线
+
+```js
+handle(ctx, req, res)
+  → fenced(req)                    // 跨站直接 403
+  → new URL(req.url, 'http://127.0.0.1')
+  → op = pathname.replace(/^\/dsh-ide\/fs\/?/, '') || 'ping'
+  → if/else 链分发
+  → send(res, status, payload)     // JSON + no-store + 精确 content-length
+  → catch → 400 { ok:false, error }
+```
+
+没有中间件、没有 body schema 校验库、没有路由表——11 个 `if` 串成一条链。对 400 行文件是可读的；如果 op 涨到 20 个以上就该换表驱动了。
+
+### 4.4 安全模型（四道闸）
+
+| 闸门 | 实现 | 实测结果 |
+| --- | --- | --- |
+| 同源围栏 | `fenced()`：`sec-fetch-site` 非 same-origin/same-site/none 即拒；`Origin` 非环回或与 `Host` 不一致即拒 | `Origin: https://evil.example` → **403 cross-site request rejected** **[实测]** |
+| 路径围栏 | `inside(root, target)`：`path.relative` 后不得以 `..` 开头 | `root=…\dsh-plugins` + `path=C:\Windows` → **403 outside workspace** **[实测]** |
+| 大小闸 | 读 8 MB / 图 24 MB / 写 4 MB | — |
+| 写方法闸 | `write` 必须 POST；`version` 不匹配返回 409 | 旧版本号写入 → **409 file changed on disk** **[实测]** |
+
+**但路径围栏是可选的。** `root` 来自查询参数，客户端不传就没有围栏：
+
+```js
+// index.js:290
+const root = params.get('root') ? abs(params.get('root')) : null
+const dir = abs(params.get('path') ?? root ?? process.cwd())
+if (root && !inside(root, dir)) { … 403 … }
+```
+
+实测 `GET /dsh-ide/fs/file?path=C:\Windows\win.ini`（不带 `root`）**返回 200，并回传了完整文件内容** **[实测]**。同一路径在 Web UI 的 JS 里是 `credentials:'same-origin'` 的同源请求，所以浏览器侧完全放行。
+
+这不是"漏洞"级别的远程利用（需要同源执行上下文：XSS、被投毒的第三方 bundle、或本机进程），但它意味着**"工作目录围栏"只是 UI 的礼貌，不是安全边界**。真正需要边界时，应该由 Host 自己从 `session.cwd` 推导 root，而不是信任客户端。
+
+### 4.5 关键函数逐评
+
+| 函数 | 行 | 评述 |
+| --- | --- | --- |
+| `listDir` | 102 | 跟随符号链接 `stat`，断链 `continue`；按 目录优先 + `localeCompare('zh-Hans-CN')` 排序，中文文件名排序正确但大目录（数千项）会慢 |
+| `readFile` | 134 | >8 MB 只读前 8 MB 并置 `truncated`；用前 4096 字节是否含 NUL 判二进制 —— 廉价且够用，但 UTF-16 文本会被误判为二进制 |
+| `walkFiles` | 169 | 递归 + 深度 8 + 4000 上限 + 单文件 512 KB 过滤；**串行 `await stat`**，每个文件一次系统调用 |
+| `searchIn` | 196 | 全量 `readFile(…, 'utf8')` + `split('\n')` + 逐行 `toLowerCase().includes()`；无并发、无取消、无超时 |
+| `readBody` | 86 | 流式累加，超 4 MB 抛错；空体返回 `{}` |
+| `versionOf` | 98 | `round(mtimeMs):size` —— 同一毫秒内等长写入无法识别（罕见但存在） |
+| `abs` | 79 | `resolve` 后必为绝对路径，`isAbsolute` 检查是死校验 |
+| `isLoopbackHost` | 50 | 把 `0.0.0.0` 也算作环回（对 Origin 判断无实义，但会放行） |
+
+### 4.6 Host 侧缺陷
+
+| ID | 级别 | 位置 | 现象 | 建议 |
+| --- | --- | --- | --- | --- |
+| H1 | P1 | `290/303/329/345` | `root` 由客户端声明，不传即任意绝对路径读写 **[实测]** | 以 `session.cwd` 为唯一 root，客户端只能传相对路径 |
+| H2 | P1 | `9` vs `33` | 读 8 MB / 写 4 MB 不对称：4–8 MB 文件能打开、保存必失败 `body too large` | 统一上限，或超限时禁止进入编辑态 |
+| H3 | P1 | `196-218` | 搜索串行读最多 4000 文件、单请求最长无上限；客户端每次按键发一次 | 加防抖 + 并发池 + 中止信号 |
+| H4 | P2 | `235` | 日志 `appendFile` 无轮转，实测已 460 KB **[实测]** | 按大小轮转或只在 dev 构建启用 |
+| H5 | P2 | `281-288` | 会话取不到时静默回退 `process.cwd()`，实测返回 `C:\Users\38600\.dsh\profiles\desktop` **[实测]**，用户会看到"工作目录"变成程序目录 | 返回 404，让前端提示"未绑定工作目录" |
+| H6 | P2 | `docs/DETAIL.md` | 文档写" >2 MB 截断"，代码是 8 MB；端点表缺 `blob/rev/log/logs/debug/ping` | 以代码为准更新文档 |
+| H7 | P3 | `256` | `ping` 返回 `0.1.0`，`package.json` 是 `0.1.1` | 从 manifest 读版本或删除该字段 |
+| H8 | P3 | `406` | `ctx.logger?.warn?.()` 访问未在 `inject` 声明的服务；严格代理下这里可能二次抛错 | 改用 `console.warn` 或声明注入 |
+| H9 | P3 | `260` | `debug` 端点把 `clientModules` 图整块吐给前端（含其他插件的 id/rev/batches） | 删除或加 dev 开关 |
+| H10 | P3 | `102-132` | `hidden=1` 时连 `node_modules` 一起展开，树会瞬间上万节点 | `hidden` 只控制点文件，`SKIP_DIRS` 始终生效 |
+
+---
+
+## 5. Client 端（`client.js`）解剖
+
+### 5.1 顶层结构（按行号）
+
+| 区段 | 行 | 内容 |
+| --- | --- | --- |
+| 诊断入口 | 6-17 | `report(stage, detail)` → POST `/log` |
+| 依赖 | 19-30 | `require('react')`、`h`、`KEYWORDS` 关键字表（约 60 个） |
+| store | 32-79 | `createStore` / `useStore` + 8 个 store |
+| layout | 81-166 | 宽度约束、持久化、启动恢复（重新进入 IDE） |
+| api | 168-196 | `get()` / `post()` 封装 |
+| tree | 198-242 | `loadDir` / `toggleDir` / `refreshTree` |
+| editor | 244-374 | 打开/关闭/改/存 |
+| search | 376-396 | `runSearch` + 竞态 token |
+| open | 398-434 | `resolveSessionId` / `openIde` / `closeIde` |
+| relayout | 436-528 | **DOM 搬迁**（会话内容 + 输入框） |
+| components | 530-2187 | 20 个组件 + 探针 + Markdown 渲染器 |
+| css | 2189-2446 | 258 行 CSS 模板串 |
+| apply | 2448-2599 | 注入样式、注册槽位、全局键、rev 轮询 |
+
+### 5.2 状态层
+
+| store | 字段 | 写入方 |
+| --- | --- | --- |
+| `revStore` | `rev` | rev 轮询 |
+| `uiStore` | `open, sessionId, root, left, right, message, busy` | 打开/关闭、拖拽、状态提示 |
+| `treeStore` | `entries{}, loading{}, expanded{}, hidden` | 文件树加载 |
+| `editorStore` | `tabs[], active` | 标签、编辑、保存 |
+| `searchStore` | `query, results[], scanning, scanned` | 内容搜索 |
+| `findStore` | `open, query, index, caseSensitive` | 文件内查找 |
+| `caretStore` | `line, col, sel` | 光标状态栏 |
+| `headerStore` | `mounted` | 头部槽位是否渲染 |
+
+`useStore` 的实现是"全量订阅 + `useReducer` 强制重渲染"：
+
+```js
+function useStore(store) {
+  const [, force] = React.useReducer((x) => x + 1, 0)
+  React.useEffect(() => store.subscribe(force), [store])
+  return store.get()
+}
+```
+
+没有 selector、没有 `useSyncExternalStore`、没有浅比较。后果：
+
+- 任意 `treeStore.set()` 会让**每一个** `TreeRow` 重渲染（`TreeRow` 在 858 行订阅整棵 treeStore，而文件树是递归组件）。
+- 每敲一个字符 `patchTab` 都重建 `tabs` 数组，整个 `EditorPane`（约 500 行渲染逻辑）重跑。
+- `setMessage` 会连带重渲染状态栏 + 所有订阅 `uiStore` 的组件（`FilePane`、`EditorPane`、`IdeButton`）。
+
+对中等文件可接受；对 2000 行文件 + 大树会明显掉帧。
+
+### 5.3 布局
+
+- `left` 默认 268，`right` 默认 468，最小 180 / 320 / 中栏 320，`clampWidth()` 按视口实时收口。
+- 拖拽用 `pointerdown` + window 级 `pointermove/pointerup`，结束时 `persistLayout()` 写 localStorage；双击复位。
+- `restoreLayout()` **不做 clamp**：在小窗口上恢复 468 px 右栏可能挤爆中栏（中栏 `flex:1` 会被压到 0，虽有 `min-width:0` 但不防挤压）。
+- 用 `position:fixed; inset: var(--dsh-windows-titlebar-height,0px) 0 0 0; z-index:60` 覆盖整个应用窗口——这是"覆盖层"而非"替换根节点"，符合规范。
+
+### 5.4 文件树
+
+- 懒加载：`entries[dir]` 有值即认为已加载；`refreshTree()` 清空后重拉根目录。
+- 递归渲染 `TreeRow`，`paddingLeft = 6 + depth*12`。
+- 隐藏文件开关会清空 `entries` 并重拉根。
+- 搜索结果是**绝对定位覆盖层**（`inset:0; top:68px`），`top:68px` 是硬编码，一旦头部高度变化就会错位。
+
+### 5.5 编辑器（复杂度中心，约 500 行）
+
+**叠层方案**：`<pre class="dide-hl">` 画着色文本，`<textarea>` 叠在同一网格单元里且文字透明，只留光标：
+
+```css
+.dide-code{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1; … overflow:auto}
+.dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}
+```
+
+滚动时双向同步 `scrollTop/scrollLeft` 到 gutter 与 hl 层。这是 CodeMirror 之前的标准做法，缺点也标准：**hl 层少画一行，那一行就看不见**（见 §7 C4）。
+
+**着色**：`highlightLine()` 用一条大正则切 字符串/注释/数字/标识符，再按 `KEYWORDS` 判关键字、按后一个字符是否 `(` 判函数名。够用，但不是语法分析：
+
+- 模板字符串里的 `${}`、正则字面量、C 风格块注释跨行、Python 三引号都会着色错。
+- 每行一次正则 + 每个 token 一个 `<span>`，2 万行 ≈ 十几万个 React 元素。
+
+**性能护栏**：
+
+```js
+const plainMode = tab.text.length > 2_000_000 || (longestLine > 8000 && tab.text.length > 400_000)
+const lines.slice(0, 20000)   // 编辑层
+const lines.slice(0, 4000)    // 预览层
+```
+
+阈值是拍出来的（注释里也承认 6 MB jsonl 卡死过），但没有虚拟滚动兜底。
+
+**minimap**：canvas 上每行画 2 px 文本条，离线层按 `width x height | path | text.length | dark | sx` 缓存，滚动只 blit。思路正确，但缓存 key 含 `text.length`，**每敲一个字符整层失效并重排最多 8000 行**。
+
+**查找**：`findMatches`（上限 2000 条）+ 在编辑态用 `setSelectionRange` 定位，并计算 `lineIndex * 20 - clientHeight/2` 粗略居中（行高 20 硬编码）。
+
+**VScroll**：自绘滚动条，`scroll` 事件 + 一个 rAF 写 `transform`，空闲 2.6 s 自动淡出；另有 600 ms 心跳定时器持续重算。
+
+### 5.6 图片 / 二进制 / Markdown
+
+- 图片：Host `blob` → data URL → `ImageView`（滚轮 `pow(1.0015, -deltaY)` 缩放、指针平移、双击复位、棋盘格背景随平移）。
+- 二进制：前 4096 字节含 NUL 即标记 `kind:'binary'`，只显示"不可见"卡片，**保存入口被禁用**（`kind !== 'text' && !== 'markdown'` 直接 return）——这个判断挡住了"把图片写回成 0 字节"的经典事故。
+- Markdown：手写 80 行渲染器，支持标题/围栏代码/表格/列表/引用/分隔线 + 行内 `code/**bold**/*em*/[link]()`。没有 HTML 直通，`target="_blank" rel="noreferrer"`，XSS 面很小。
+  - 小瑕疵：`renderInline(text, keyPrefix, blocks)` 的 `blocks` 参数从未使用；`renderMarkdown` 里 `'h' + key` 用的是自增后的计数器，key 前缀语义混乱。
+
+### 5.7 会话搬迁（最脆弱的一环）
+
+```
+attach(target):
+  node = document.querySelector('[data-conversation-content][data-conversation-session]')
+  placeholder = document.createComment('dsh-ide-content')
+  parent.insertBefore(placeholder, node)
+  node.setAttribute('data-dsh-ide-moved', 'content')
+  slot.appendChild(node)              // 搬进右栏的 div
+
+detach(target): 搬回 placeholder 之前，删除占位注释
+sweep(): 每 400 ms —— 已搬的若被 React 摘走就 detach，没搬的就 attach
+```
+
+设计考虑是周到的：搬"区域节点"而不是消息列表节点（避免破坏 sticky 输入框）；用注释占位保留原位；`sweep` 处理 DSH 重新挂载会话的情况；CSS 用 `!important` 强改被搬节点的定位/高度。
+
+但本质是**和 React 抢 DOM 所有权**：
+
+- 任何一次父级重渲染都可能把节点摘掉，`sweep` 有 400 ms 窗口期的空档。
+- `detach` 时若 placeholder 的 parent 已被移除，节点会被插到一个游离节点里，会话"消失"直到下次重挂。
+- 多会话同时在 DOM 中时 `querySelector` 只取第一个，可能搬错。
+- 右栏里搬来的节点仍属于原 React 树，事件冒泡、portal、焦点管理都不在插件控制内。
+
+这是 `docs/DETAIL.md` 自己承认的 v1 限制，属于**架构性妥协**而非实现疏忽。长期正确做法是等 DSH 提供"会话内容 slot"或用官方 composable 视图，而不是搬 DOM。
+
+### 5.8 入口按钮
+
+- 自身样式落一套（`.dide-toggle`），同时用 `readChipStyle()` 读相邻"创造模式"chip / "更多操作"按钮的 computed style 去镜像，`alpha >= 0.04` 才算有效背景，避免镜像到透明元素。
+- `useChipStyle` 每 1 s 轮询一次，永不停止（IDE 关闭时也在跑）。
+- 浮动兜底 `.dide-toggle-float` 用 `position:fixed; top:9px; right:14px`，与标题栏高度无关联。
+- `describeEl` / `probeHeader` 会去探测按钮四周的兄弟节点与 `elementFromPoint`，属于为了定位一个"暗色污渍"而写的运行时取证代码 **[静态]**，日志里能看到完整输出 **[实测]**。
+
+### 5.9 主题
+
+- 全部颜色走 `--dsw-alias-*` 真 token（实测 Theme 服务确实提供这一组 **[实测]**），派生色用 `color-mix`。
+- `readTheme()` 读 `document.body` 背景算亮度，1.5 s 轮询一次，结果写进 `data-dide-theme` 并切换 VSCode 明/暗两套 token。
+- canvas 里字体必须内联（`MINIMAP_FONT`），处理正确。
+- `currentTheme` 是模块级变量，在 `IdeShell` 渲染期间被赋值（`currentTheme = theme`），`drawMinimap` 读它——渲染期副作用，多实例下会互相干扰。
+
+### 5.10 诊断与自愈（同时也是最大的技术债）
+
+| 机制 | 位置 | 现状 |
+| --- | --- | --- |
+| `report()` 全链路埋点 | 6-17 | 每次 apply 至少 6 条 POST；`measure` 一条就 1–2 KB **[实测]** |
+| `probeHeader` | 1648 | 打开 2.5 s 后抓 3 层祖先 + 兄弟 + 6 个点的 `elementFromPoint` |
+| `probeStyles` | 1709 | 数 `document.styleSheets` 共 7187 条规则 **[实测]**，检查 `.dide-code` 是否生效 |
+| `measureLayout` | 1810 | 每次打开 1.5 s 后上报全部面板矩形 |
+| `scrollerChain` | 1755 | 想沿着滚动链找容器，**后半段是死代码**（见 C1） |
+| rev 轮询自刷新 | 2533-2589 | 每 2 s 拉 `/rev`，一旦变化就 `location.reload()` |
+| `window.__dshIde` | 2511 | 控制台逃生口：`open/close/state/measure` |
+
+这套东西对开发期是**神来之笔**（没有它，作者不可能在看不到 DevTools 的桌面壳里定位滚动与样式问题），对生产是**纯负债**：日志无限增长、轮询耗电、`reload` 会**丢掉所有未保存标签**。
+
+---
+
+## 6. 数据流
+
+### 6.1 进入 IDE
+
+```
+点击 IDE / Ctrl+Shift+I
+  → 解析 sessionId：props → DOM 属性 [data-conversation-session] → store
+  → uiStore.open = true，localStorage['dsh-ide:open']='1'
+  → GET /session?sessionId → cwd
+  → treeStore 清空 → GET /tree?path=cwd&root=cwd
+  → useChatRelocation 的 effect 启动 → sweep ×2（content、composer）→ 400 ms 轮询
+```
+
+### 6.2 打开文件
+
+```
+TreeRow onClick → GET /file?path&root
+  ├─ binary(NUL) → kind='binary'，禁用保存
+  ├─ IMAGE_EXTS   → GET /blob → data URL → kind='image'
+  └─ 文本         → kind='markdown'|'text'，mode='preview'|'edit'，记 version
+```
+
+### 6.3 编辑与保存
+
+```
+keystroke → patchTab(text) → tabs 新数组 → EditorPane 全量重渲染
+Ctrl+S    → POST /write {path, text, version}
+             ├─ 200 → saved=text, version=新版本 → 圆点消失
+             └─ 409 → version=null，提示"磁盘已改动，再次保存将覆盖"
+```
+
+### 6.4 搜索
+
+```
+input.onChange → runSearch(query)  ← 无防抖，每字符一次
+  → token = ++searchToken
+  → GET /search?root&q&limit=80
+  → Host: walkFiles(≤4000, 深度≤8) → 逐个 readFile → 逐行 includes
+  → 返回后 token 不匹配则丢弃（只防结果错乱，不取消请求）
+```
+
+### 6.5 热重载
+
+```
+apply → setInterval(2000, check) → GET /rev
+  首次：adopt（记 seen，不重载）
+  后续：rev 变化 → 提示 → 800 ms 后 location.reload()
+```
+
+---
+
+## 7. 缺陷总表
+
+### P0（会造成数据丢失或功能不可用）
+
+| ID | 位置 | 现象 | 成因 | 修复 |
+| --- | --- | --- | --- | --- |
+| C1 | `client.js:1774` | `scrollerChain()` 的后半段永不执行，滚动链诊断完全失效 | `let node = null` 后 `for (; node && …)` | `let node = document.querySelector('[data-dsh-ide-moved="content"]')` |
+| C2 | `client.js:1505` + `1518` | minimap **拖动**失效，只能点一下就跳 | 同一个 `<canvas>` 上写了两个 `onPointerMove`，JSX 后者覆盖前者 | 合并为单 handler：先判 `event.buttons===1` 就 `jumpMinimap`，再做过期淡出 |
+| C3 | `client.js:353-374` | 截断文件仍可编辑并保存，理论上会把 8 MB 之后的内容写没 | `saveTab` 只看 `kind`，不看 `tab.truncated`；但 UI 已经写了"只读预览" | `if (tab.truncated) return setMessage('文件过大，已截断，禁止保存')` |
+| C4 | `client.js:1540` | 编辑 >20000 行的文件时，**第 20001 行往后在编辑区完全不可见**（textarea 文字透明，hl 层不再画） | `lines.slice(0,20000)` 没有 fallback，也没进 `plainMode` | 超 20000 行强制 `plainMode`，或改虚拟滚动 |
+| C5 | `client.js:2533-2589` | 2 s 轮询到 rev 变化就整页 `reload`，**未保存的标签全部丢失** | 开发期自刷新留在了产品代码里 | 删除轮询；改由"重载"按钮手动触发并先做 dirty 检查 |
+
+### P1（明显影响可用性/性能）
+
+| ID | 位置 | 现象 | 建议 |
+| --- | --- | --- | --- |
+| C6 | `client.js:963` | 搜索框每输入一个字符触发一次全树扫描（最多 4000 文件） | 300 ms 防抖 + `AbortController` 取消上一次 |
+| C7 | `client.js:415-416` | `openIde()` 无条件 `tabs: []`，关闭再打开 IDE 会静默丢弃所有未保存改动 | 关闭前检查 dirty，或保留 tabs |
+| C8 | `client.js:1098-1604` | 编辑器每次渲染做 4 次 O(n) 全量扫描（`split`、`lineStarts`、`findMatches`、逐行 `matches.filter`） | `useMemo` 缓存；匹配改行级索引 |
+| C9 | `client.js:1147` | minimap 缓存 key 含 `text.length`，打字时每键重排 8000 行 | key 去掉长度，改为节流 300 ms 重绘 |
+| C10 | `client.js:1901-1910` | `updateCaret` 每次 keyup/click/select 都 `text.slice(0,at).split('\n')` | 用增量行号统计或 `value.slice` 仅取末 200 字符 |
+| C11 | `client.js:797-810` | `useChipStyle` 每 1 s 读 computed style，IDE 关闭时仍然跑 | 仅在 `ui.open` 为真时轮询；或改用 `ResizeObserver`/首帧一次 |
+| C12 | `client.js:154` | 重新进入 IDE 的恢复逻辑最多重试 14×700 ms；`sessionStorage` 分支从未被写过 | 写入方补 sessionStorage，或删除该分支 |
+| C13 | `client.js:280` | `blob` 把 24 MB 图 base64（+33%）塞进 data URL，大图会顶爆渲染进程 | 改用 `URL.createObjectURL` 或 `<img src>` 直连带 token 的 blob 路由 |
+| C14 | `client.js:1466` | 预览模式静默只渲染前 4000 行 | 底部加"仅显示前 4000 行"提示（已有 banner 组件，直接复用） |
+
+### P2 / P3（体验、规范、卫生）
+
+| ID | 位置 | 问题 |
+| --- | --- | --- |
+| C15 | 全文 59 行 / 368 个汉字 | 界面文案全部硬编码中文，未走 Client locale 服务；`en.json` 只有 meta，切英文界面仍是中文 |
+| C16 | `2198-2199` | `--dide-label-2` 重复声明两次 |
+| C17 | `2440` | 空规则 `.dide-icon-btn-down{}` |
+| C18 | `2248-2249` | 用 `button[title^="上一个"]` 这种中文 title 前缀选择器做图标旋转，改文案即失效 |
+| C19 | `2099` | `currentTheme = theme` 在渲染期改模块变量 |
+| C20 | `1672-1683` | `String(child.className)` 在 SVG 元素上是 `SVGAnimatedString`，日志里真的输出了 `svg.[object.SVGAnimatedString]` **[实测]** |
+| C21 | `1825` | `measureLayout` 里的 `toggle` 选择器是 `[aria-label^="IDE 模式"]`，同样依赖中文文案 |
+| C22 | `2593` | `probeHeader` 的定时器未随 dispose 清理；缩进也与周围不一致 |
+| C23 | `2511` | `window.__dshIde` 挂上后不摘除 |
+| C24 | `2448-2470` | `injectCss` 注入的 `<style>` 不随 dispose 移除（有 id 去重，不叠加，但会残留） |
+| C25 | 树组件 | 无新建/重命名/删除/拖拽，离"IDE"还差一层文件操作 |
+| C26 | `openFile` | SVG 被当图片打开，无法编辑源码 |
+
+---
+
+## 8. 性能
+
+### 8.1 定时器与轮询（打开 IDE 时同时在跑）
+
+| 周期 | 来源 | 作用 | 关闭 IDE 后是否停止 |
+| --- | --- | --- | --- |
+| 400 ms | `useChatRelocation` sweep | 检查/重挂会话节点 | 是（effect cleanup） |
+| 600 ms | `VScroll` tick | 重算滚动条 | 是 |
+| 1 s | `useChipStyle` | 镜像头部 chip 样式 | **否** |
+| 1.5 s | `readTheme` | 读 body 背景色 | 是 |
+| 2 s | rev 轮询 | 变更即 reload | **否** |
+| 2.6 s / 1.5 s | minimap 淡出 / 滚动条淡出 | UI 收尾 | 是 |
+
+也就是说：**页面开着就有两个常驻 1–2 s 级定时器（chip 样式、rev 轮询）**，与 IDE 是否打开无关。
+
+### 8.2 渲染成本估算（[推断]，未做 profiling）
+
+| 场景 | 估算 |
+| --- | --- |
+| 2000 行文件，每次按键 | 2000 个 `<div>` + ≈1.5 万个 token `<span>` 全量重建 |
+| 20000 行文件（未触发 plainMode） | 20 万个元素，单键数百毫秒 |
+| 搜索结果 2000 条 × 20000 行 | `matches.filter` 20000 次 × 2000 项 = 4000 万次比较/渲染 |
+| minimap 重排 | 8000 行 `fillText`（缓存失效时） |
+
+### 8.3 IO
+
+- 打开一棵 10 层的目录：每个目录一次 HTTP + Host 一次 `readdir` + 每项一次 `stat`（`listDir` 对每个文件都 `stat` 拿 size）。
+- 一次搜索：最多 4000 次 `readFile` + 4000 次 `stat`。
+- 每次 `report`：一次 POST + 一次 `appendFile`。
+
+结论：**Host 端的 IO 模型是"同步顺序的批量文件读"**，没有缓存（除了前端 `entries` 缓存）。这在本地 SSD 上够用，但一次误触搜索就会让主进程忙上几秒。
+
+---
+
+## 9. 安全与隐私
+
+### 9.1 威胁模型
+
+| 攻击者 | 能做到什么 | 现状 |
+| --- | --- | --- |
+| 恶意网页（跨站） | 想借浏览器打本地 API | 被 `fenced()` 挡住：`sec-fetch-site` + Origin 双检 **[实测 403]** |
+| 同一 DSH 页面上的其他脚本（XSS / 被投毒 bundle） | 同源 fetch，绕不过任何东西 | **完全失守**：可任意读写磁盘任意绝对路径（不带 `root` 即可） **[实测]** |
+| 本机其他进程 | 直接读文件系统 | 与本插件无关 |
+| DNS rebinding 页面 | Origin 会变成攻击者域名 | 被 Origin 校验挡住 |
+| 会话内容里的提示注入 | 诱导模型调用 `write` | 属于 DSH 权限模型，不是本插件问题 |
+
+### 9.2 具体结论
+
+1. **"工作目录围栏"不是安全边界**，是防手滑的产品约束。`root` 参数由调用方给出，不传即全盘可读写。
+2. 跨站防护做到了浏览器能做的上限（无 CSRF token，但 JSON + 自定义头 + `Sec-Fetch-Site` 已足够）。
+3. 日志端点 `/logs` 会把宿主临时目录路径和诊断内容回给前端；`/debug` 会回 `clientModules` 图。两者都只对同源开放，属低危但应删除。
+4. 没有把凭据、token 写入 localStorage；只存了布局和开关。
+5. 写文件采用 `utf8` 文本，天然拒绝二进制写入 —— 这是有意的安全设计（注释写了"会把文件截断成 0 字节"）。
+
+### 9.3 建议
+
+- Host 端以 `sessionId → session.header.cwd` 作为唯一 root，拒绝客户端传入的 `root`；
+- 对 `write` 增加"目标必须存在于会话工作目录"的二次校验（`realpath` + 前缀）；
+- 删除 `debug` / `logs`，或仅在 `process.env.NODE_ENV !== 'production'` 时挂载。
+
+---
+
+## 10. DSH 插件规范符合度
+
+| 规范要求（`dsh-doc`） | 现状 | 判定 |
+| --- | --- | --- |
+| bundle 声明 `dsh.bundle.patch` | 有 | ✅ |
+| patch 用 `insert` 插入唯一行 | 有，`id: dsh-ide` | ✅ |
+| Host 导出 `apply` + 可选 `inject` | 有，且 `inject=['webServer']` | ✅ |
+| 资源在 `apply` 内用 `ctx.effect` 注册并清理 | 路由/监听器有；`window.__dshIde`、probe 定时器、`<style>` 无 | ⚠️ |
+| Client 清单 `dsh.client.platform/immediately` | 有 | ✅ |
+| Client 工厂 id = 包名 | `@local/dsh-ide` | ✅ |
+| `inject: ['slots']` + `slots.inject/register` | 三处均合规 | ✅ |
+| 不替换应用根、不向 body 追加第二个应用 | 用 `shell.overlay` + fixed 覆盖层 | ✅ |
+| 不读其他插件的 DOM/样式来猜位置 | **读了**：`readChipStyle`、`probeHeader`、`measureLayout` 大量读应用内部 class 与 computed style | ❌ |
+| 继承宿主主题、用 token | 全套 `--dsw-alias-*` + `color-mix` | ✅ |
+| 可见文案走 Client locale 服务 | 硬编码中文 59 行 | ❌ |
+| `meta.title/description/detail` + icon | 齐全，双语 | ✅ |
+| `files` 覆盖运行所需文件 | 覆盖产品文件；本地链接安装时不过滤 | ⚠️ |
+
+两条 ❌ 都是"为了在看不到源码的宿主里对齐视觉"而付出的代价 —— 规范明确禁止的做法，恰恰是它能长得像原生 UI 的原因。取舍需要显式记录（文档里目前没写）。
+
+---
+
+## 11. 可维护性
+
+**做得好的地方**
+
+- 注释质量高，且写的是"为什么"而不是"是什么"：为什么只搬区域节点、为什么 wheel 用 `pow`、为什么 revision 轮询不能比较持久化值（v13→v14 的踩坑记录直接留在注释里）。
+- 命名一致（`dide-` 前缀贯穿 CSS/DOM/日志）。
+- 错误处理几乎每个 `await` 都有 catch，`report()` 自身也包了 try，不会因为诊断挂掉插件。
+- `IdeBoundary` 错误边界把渲染异常收在插件内，不会白屏整个窗口——这一点比很多官方插件都稳。
+
+**做得不好的地方**
+
+- 2601 行单文件、20 个组件、8 个 store、6 个探针、258 行 CSS 全在一个闭包里；无模块、无类型、无测试。
+- 修改方式靠 `dev-vNN.cjs` 字符串补丁，锚点一漂移脚本即废；现在这些脚本已经是**只读历史**，但仍在包目录里冒充构建脚本。
+- `client.js.bak*` 17 份 + `pre-v4` + `column`，无法从文件名判断哪份是"上一个可用版本"。
+- 诊断代码与业务代码零隔离：想删日志就得改 30 处。
+- 没有 lint 配置：重复 props（C2）、未使用参数（`renderInline` 的 `blocks`）、重复 CSS 变量（C16）、失败的空规则（C17）、渲染期副作用（C19）都能被 ESLint 直接抓出来。
+
+---
+
+## 12. 改进路线
+
+### 12.1 立即（P0，半天量级）
+
+1. **删/收诊断**：给 `report` 加 `const DEBUG = false` 总开关；`probeHeader`/`probeStyles`/`measureLayout`/`scrollerChain` 整体删掉或移到 `dev-only` 分支；`/logs`、`/debug` 下线。
+2. **关掉 rev 自动重载**（C5），保留顶部"重载"按钮。
+3. **修 C1、C2**（各 2 行）：
+
+```js
+// C2：合并成一个 handler
+onPointerMove: (event) => {
+  if (event.buttons === 1) jumpMinimap(event)      // 拖动
+  const box = event.currentTarget.parentElement   // 悬浮唤醒
+  if (box && box.classList.contains('is-dim')) { … }
+}
+```
+
+4. **保存前三连校验**（C3 + H2）：
+
+```js
+async function saveTab(path) {
+  const tab = editorStore.get().tabs.find((t) => t.path === path)
+  if (!tab) return
+  if (tab.kind !== 'text' && tab.kind !== 'markdown') return
+  if (tab.truncated) { setMessage(`${tab.name} 过大已截断，禁止写回`); return }
+  if (tab.text.length > 4 * 1024 * 1024) { setMessage('超过 4MB，Host 会拒收'); return }
+  …
+}
+```
+
+### 12.2 近期（P1，1–2 天）
+
+5. 搜索 300 ms 防抖 + `AbortController`；Host 侧加并发池（`limit 4`）与每请求 5 s 预算（C6、H3）。
+6. `openIde` 前做 dirty 检查；关闭时把 tabs 暂存到 `sessionStorage`，重进时恢复（C7、C12）。
+7. 编辑器 `useMemo` 化四段 O(n) 计算；`renderLine` 改为"行号 → 命中区间"的预索引（C8）。
+8. minimap 缓存 key 去长度、重绘节流（C9）；`updateCaret` 改增量（C10）。
+9. `>20000` 行强制 plainMode（C4）；预览截断加提示（C14）。
+10. 图片改 object URL（C13）。
+
+### 12.3 中期（结构性，建议排一个专门的重构窗口）
+
+11. **拆文件**：`store.js` / `api.js` / `tree.js` / `editor.js` / `markdown.js` / `styles.js` / `apply.js`，用 esbuild 打成现在的 `window.__ModuleLoader__.load` 形态（`dsh-doc` 明确说"编译产物用部署自带的 Client 构建工具"）。
+12. **虚拟滚动**：只渲染可视区 ±40 行，彻底解决 C4/C8 与 2 万行上限。
+13. **搜索搬到 Worker 或 Host 异步任务**：`POST /search` 返回 jobId + 轮询/SSE 增量，替代现在的同步阻塞。
+14. **locale 化**：把 59 行中文抽进 `locale/zh.json` / `en.json`，用 Client locale 服务取词（规范硬要求）。
+15. **去掉 DOM 搬迁**：向 DSH 提"会话内容 slot"需求；在此之前至少把 `sweep` 从 400 ms 轮询改为 `MutationObserver`。
+16. **root 收敛**：Host 用 `session.cwd` 作唯一根，`write` 前 `realpath` 校验。
+
+---
+
+## 13. 复现与验证命令
+
+以下命令针对当前运行实例（`http://127.0.0.1:59386`），全部只读，不会改文件。
+
+```powershell
+$b = 'http://127.0.0.1:59386/dsh-ide/fs'
+
+# 存活与版本
+Invoke-RestMethod "$b/ping"                      # {ok:true, version:'0.1.0'}
+Invoke-RestMethod "$b/rev"                       # {ok:true, rev:'733f904609b9'}
+
+# 会话绑定
+Invoke-RestMethod "$b/session?sessionId="        # cwd = 当前 profile 目录（会话缺失时的回退）
+
+# 路径围栏：带 root 被拒
+Invoke-WebRequest "$b/tree?root=C%3A%5CUsers%5C38600%5Cdsh-plugins&path=C%3A%5CWindows"
+# → 403 outside workspace
+
+# 路径围栏：不带 root 直接读盘（H1 的证据）
+Invoke-RestMethod "$b/file?path=C%3A%5CWindows%5Cwin.ini"
+
+# 同源围栏
+Invoke-WebRequest "$b/ping" -Headers @{ Origin = 'https://evil.example' }
+# → 403 cross-site request rejected
+
+# 诊断日志（H4 的证据）
+Invoke-RestMethod "$b/logs" | ForEach-Object { $_.lines[-1] }
+(Get-Item "$env:TEMP\dsh-ide-client.log").Length
+```
+
+写冲突（会创建并删除一个临时文件）：
+
+```powershell
+$p = Join-Path (Get-Location) 'tmp-probe.txt'
+$w1 = Invoke-RestMethod "$b/write" -Method POST -ContentType 'application/json' `
+      -Body (@{ path = $p; text = 'hello' } | ConvertTo-Json)
+Invoke-RestMethod "$b/write" -Method POST -ContentType 'application/json' `
+      -Body (@{ path = $p; text = 'second'; version = '999:1' } | ConvertTo-Json)
+# → 400/409 file changed on disk，携带当前 version
+Remove-Item $p
+```
+
+---
+
+## 14. 延伸分析清单（给下一轮用）
+
+按"投入产出比"排序，每项都标了入口：
+
+1. **DOM 搬迁的稳定性压测**：连开连关 20 次 IDE、期间触发流式回答与工具调用，看占位注释是否泄漏、会话是否会掉进游离节点。入口：`client.js:464` `useChatRelocation`。
+2. **大文件行为矩阵**：1 KB / 1 MB / 4 MB / 8 MB / 20 MB × {txt, jsonl 单行超长, minified html, 二进制} → 记录可打开性、是否 plainMode、能否保存。入口：`openFile`/`saveTab`/`plainMode` 三个阈值。
+3. **搜索风暴实测**：在含 `node_modules` 的目录逐字输入 8 个字符，量 Host 进程 CPU 与请求数。入口：`client.js:963` + `index.js:196`。
+4. **主题矩阵**：亮/暗 × 缩放到 125%/150% × 窄窗口，验证 clamp 与 `.dide-search-results` 的 `top:68px`。入口：CSS §2189、`restoreLayout`。
+5. **`clientModules.graph()` 契约**：确认 `entries[].id` 与 `rev` 的稳定字段（`rev` 端点目前靠 `id.includes('dsh-ide')` 模糊匹配，改包名即失效）。入口：`index.js:13`。
+6. **`client.js.column` 分支考古**：若未来要走"不搬 DOM 的列布局"，那份 1345 行的快照是现成起点。入口：`client.js.column:363` `COLUMN_ATTR`。
+
+---
+
+## 15. 附录
+
+### A. 符号索引（`client.js`）
+
+| 符号 | 行 | 符号 | 行 |
+| --- | --- | --- | --- |
+| `report` | 6 | `IdeBoundary` | 535 |
+| `createStore` / `useStore` | 34 / 50 | `ImageView` | 561 |
+| `clampWidth` | 96 | `Icon` / `IdeGlyph` | 684 / 710 |
+| `findMatches` | 126 | `readChipStyle` / `useChipStyle` | 768 / 797 |
+| `get` / `post` | 170 / 181 | `IdeButton` / `IdeToggle` / `IdeLauncher` | 812 / 840 / 851 |
+| `loadDir` / `refreshTree` | 204 / 237 | `TreeRow` | 858 |
+| `openFile` / `saveTab` | 268 / 353 | `FilePane` | 925 |
+| `runSearch` | 379 | `highlightLine` | 977 |
+| `resolveSessionId` / `openIde` | 400 / 405 | `VScroll` | 1011 |
+| `useChatRelocation` | 464 | `EditorPane` | 1098 |
+| `probeHeader` / `probeStyles` | 1648 / 1709 | `measureLayout` | 1810 |
+| `scrollerChain` | 1755 | `ChatPane` / `Resizer` | 1840 / 1849 |
+| `renderMarkdown` | 1936 | `StatusBar` | 2037 |
+| `IdeShell` | 2087 | `injectCss` | 2448 |
+
+### B. 快捷键
+
+| 键 | 作用 | 注册处 |
+| --- | --- | --- |
+| `Ctrl+Shift+I` | 开关 IDE | `apply`（window capture） |
+| `Ctrl+S` | 保存当前标签 | `IdeShell`（仅 IDE 打开时） |
+| `Ctrl+F` | 文件内查找 | `IdeShell` |
+| `Ctrl+Alt+R` | 整页重载 | `IdeShell` |
+| `Esc` | 关闭文件内查找（**不再退出 IDE**） | `findBar` 输入框 |
+| `Enter` / `Shift+Enter` | 查找下一个 / 上一个 | `findBar` |
+| `Tab` | 插入 2 空格 | textarea |
+
+注：`docs/DETAIL.md` 第 13 行仍写"`Esc` 退出"，与实现不符（代码注释明确说"Esc 关闭整个模式会让用户以为 IDE 消失了，现在只能显式关闭"）。
+
+### C. 实测记录（2026-12-06）
+
+| 请求 | 结果 |
+| --- | --- |
+| `GET /ping` | 200 `{"ok":true,"version":"0.1.0"}` |
+| `GET /rev` | 200 `{"ok":true,"rev":"733f904609b9"}` |
+| `GET /session?sessionId=` | 200 `cwd=C:\Users\38600\.dsh\profiles\desktop` |
+| `GET /file?path=C:\Windows\win.ini`（无 root） | **200，回传完整内容** |
+| `GET /tree?root=…\dsh-plugins&path=C:\Windows` | 403 `outside workspace` |
+| `GET /ping` + `Origin: https://evil.example` | 403 `cross-site request rejected` |
+| `POST /write` 新文件 | 200，`version=1796560987154:5` |
+| `POST /write` 带过期 `version` | 409 `file changed on disk` |
+| `GET /logs` | 200，末条为 `probe`（`theme:light, rules:7187, .dide-code:absent`） |
+| 日志文件大小 | 460,051 B |
+
+`probe` 里 `.dide-code:absent` 属正常：测量发生在未打开任何文件时，编辑器 DOM 还不存在。这也说明**探针的时机依赖于用户操作，诊断结论容易被误读**——又一个该删的理由。
+
+---
+
+*报告完。所有行号基于当前 `client.js`（2601 行 / 110,412 B）与 `index.js`（418 行 / 12,751 B）。*
+
+---
+
+## 16. 修订记录
+
+### 16.1 2026-12-06 20:50 · 右侧栏视觉统一（按截图反馈）
+
+**问题**：缩略图（minimap）底色、其中的视口高亮、右侧滚动条三套灰度互不相同；滚动条是 `right:-7px` 的绝对定位浮层，正好压在会话分界线上。
+
+**根因**（修订前）：
+
+| 元素 | 颜色来源 |
+| --- | --- |
+| minimap 底色 | `--dide-plate`（label 4%） |
+| minimap 视口高亮 | canvas 内硬编码 `rgba(226,230,236,.055)` / `rgba(60,66,78,.04)` |
+| 滚动条滑块 | `--dide-ink-4`（label 15%）→ hover `--dide-ink-3`（28%） |
+| 滚动条位置 | `.dide-vscroll{position:absolute;right:-7px}`，压住 7px 分隔槽 |
+
+**改动**（`client.js`）：
+
+1. 新增一组 rail token，三处共用：
+   `--dide-rail-bg`、`--dide-rail-line`、`--dide-rail-fill`、`--dide-rail-edge`、`--dide-rail-fill-live`、`--dide-rail-edge-live`（`:2244-2251`，明暗主题各覆盖一次 `:2360-2372`）。
+2. minimap 底色/描边改用 rail token（`:2401`）。
+3. canvas 视口高亮不再硬编码，改为 `railInk()` 从 `--dide-rail-fill/--dide-rail-edge` 读回并**按主题缓存**（`:1626-1643`、`:1183`）——canvas 无法解析 `var()`，所以这两个 token 用字面 `rgba()` 定义，读写同源。
+4. 滚动条从绝对定位浮层改为 `.dide-edit-wrap` 内的第 4 个 flex 列（`order:3`、`width:10px`，`:2415-2424`），随代码区高度走，不再覆盖 tab 行与分界线；滑块用 `--dide-rail-fill` 填充 + `--dide-rail-edge` 描边，与视口高亮同款。
+5. 不足一屏时滑块 `opacity:0`（`:1030` 附近），避免留下一个"假滑块"。
+6. 右侧分隔线贴到中栏边缘：`.dide-resizer-right .dide-resizer-grip{margin:0 auto 0 0}`，与轨道零间距。
+
+**交互变化**：滚动条改为常显（原先滚动时才浮现），hover 只提亮滑块、轨道底色保持与 minimap 完全一致；minimap 的 `is-dim` 透明度由 `.3` 提到 `.55`，暗态下不再看起来像换了颜色。
+
+**实测**（headless Chromium 载入真实样式表，`getComputedStyle` + `getBoundingClientRect`）：
+
+| 断言 | 结果 |
+| --- | --- |
+| 轨道底色 == minimap 底色 | `color(srgb .1098 .1176 .1333 / .04)` == 同值 ✅ |
+| 滑块底色 == 视口高亮填充 | `rgba(60,66,78,.09)` == `rgba(60,66,78,.09)` ✅ |
+| 滑块描边 == 视口高亮描边 | `rgba(60,66,78,.22)` == 同值 ✅ |
+| 轨道右缘 == 分界线 x | 993 == 993，间距 0 ✅ |
+
+**行号漂移**：`client.js` 2601 → **2651 行**（113,335 B）。§7 缺陷表与 §15 符号索引仍以修订前为基准，定位请优先看符号名；受影响的新锚点：`StatusBar:2068`、`IdeShell:2118`、CSS 段 `2220`、`injectCss:2498`、`railInk:1627`。
+
+**本次未处理**（仍开放）：C1（`scrollerChain` 死代码）、C2（minimap 重复 `onPointerMove`，拖动仍失效）、C3–C6 及 Host 侧 H1–H3。
+
+### 16.2 2026-12-06 21:0x · 0.1.2：去底色、合并轨道、修拖动 + 一批缺陷
+
+**反馈驱动的视觉修正**
+
+| 反馈 | 处理 |
+| --- | --- |
+| 缩略图与滚动条之间不要分割线 | 去掉 `.dide-vscroll` 的 `border-left`，两条轨道并成一条；minimap 左侧那根 1px 线保留，用作与代码区的边界 |
+| 默认背景要白，不要淡灰 | `--dide-rail-bg` 删除，两个轨道都改 `background: transparent`；minimap hover 不再加底色，只改边框色 |
+| 按住高亮块拖动无效，只能滚页面 | C2 修复：canvas 上两个同名 `onPointerMove` 合并成一个（React 只保留后一个监听，前一个拖动逻辑被静默吃掉） |
+
+拖动链路的完整闭环现在是：`pointerdown` 捕获指针并定位 → `pointermove`（`buttons === 1`）持续调 `jumpMinimap` → `scrollTop` 改变触发 textarea 的 `scroll` → `syncMinimap` 单帧重绘视口块。指针捕获保证拖出 canvas 后仍然跟随。
+
+**顺带修复的缺陷**
+
+| 编号 | 处理 |
+| --- | --- |
+| C1 | `scrollerChain` 的 `let node = null` 改为从已搬迁节点起步，诊断函数不再空转 |
+| C3 | 截断文件置 `readOnly`、隐藏保存按钮、`saveTab` 直接拒绝写回（此前只是嘴上说"只读预览"） |
+| C4 | `plainMode` 增加 `lines.length > 20000` 条件——高亮层有 20000 行上限，超过后 textarea 的透明文字会画在空白上，看起来整个文件是空的 |
+| C5 | 删除 rev 自动重载；只更新状态栏与提示，换构建必须手动「重载」，不再丢未保存标签 |
+| C6 | 搜索加 220ms 防抖，一次停顿只扫一遍树（此前每敲一个字符就整树扫描一次） |
+| C7 | 重新进入 IDE 只在**工作目录变化**时清空标签页，关掉再开不会再丢未保存内容 |
+| H2 | 写入上限 4MB → 9MB（读取 8MB + JSON 封装余量），消除"能打开、存不回去" |
+| H4 | `report()` 加 `DEBUG` 总开关：正常使用不再写诊断日志，`probeHeader`/`probeStyles`/`measureLayout` 只在 DEBUG 下运行 |
+| H7 | `/ping` 的版本号改为读 `package.json`，不再与清单脱节 |
+| — | `drawMinimap` 不再每帧 `tab.text.split('\n')`（改用组件里已有的 `lines`），滚动大文件不再反复分配整份行数组 |
+| — | 删除重复的 `--dide-label-2` 声明与空的 `.dide-icon-btn-down{}` 规则；`VScroll` 补 `onPointerCancel` |
+
+**仓库整理（0.1.2 同时是一次仓库初始化）**
+
+- 删除 44 个文件：`client.js.bak` / `bak2`–`bak15` / `pre-v4` / `.column`、`index.js.bak3`、21 个 `dev-v*.cjs` 一次性补丁脚本、`dev-check` / `dev-rewrite-css` / `dev-switch-column`、`scan-mask.cjs`、`crop-gen.cjs`。
+- `dev-probe.cjs` 保留并升级为 `scripts/smoke.cjs`（`npm test`），断言 `apply()` 注册的三个槽位与预期一致。
+- `preview/` → `docs/preview/`（设计留档，不参与运行）。
+- 新增 `README.md`、`.gitignore`、`npm test`；`docs/DETAIL.md` 重写为与实现一致的端点/上限/快捷键说明。
+
+包内文件从 55 个降到 12 个，运行所需只剩 `index.js` + `client.js` + 清单 + locale + 图标。
+
+**当前行号基准**：`client.js` 2677 行 / 114,839 B，`index.js` 434 行 / 13,372 B。
+
+**仍开放**：H1（`root` 由客户端声明，需改为服务端以 `session.cwd` 收敛）、C8/C10（编辑器 O(n) 渲染与光标统计）、C15（界面文案未走 locale 服务）、C22–C24（探针定时器与 `window.__dshIde` 的清理）。
+
+

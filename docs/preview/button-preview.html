@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>DSH IDE 按钮 · 视觉稿</title>
+<style>
+  :root{
+    --bg:#15171c; --bg2:#1a1d23; --line:rgba(255,255,255,.10); --line2:rgba(255,255,255,.20);
+    --label:#e8eaee; --label2:#b9bec7; --label3:#8b9099; --accent:#4c8dff; --accent2:#6ea8ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--label);
+    font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;padding:26px 30px 34px}
+  h1{font-size:15px;font-weight:600;margin:0 0 4px}
+  p.sub{margin:0 0 22px;font-size:12px;color:var(--label3)}
+  .row{display:flex;align-items:center;gap:18px;margin:0 0 18px}
+  .cap{width:150px;flex:0 0 auto;font-size:11.5px;color:var(--label3)}
+  /* --- 按钮本体(与 client.js 中的 CSS 一致) --- */
+  .dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:8px;
+    cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
+    border:1px solid rgba(255,255,255,.13);
+    background:linear-gradient(180deg,rgba(255,255,255,.06),rgba(255,255,255,.015));
+    color:var(--label2);
+    transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
+  .dide-toggle:hover{background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));
+    border-color:rgba(255,255,255,.24);color:#fff}
+  .dide-toggle:active{transform:translateY(.5px)}
+  .dide-toggle:focus-visible{outline:none;box-shadow:0 0 0 2px rgba(76,141,255,.4)}
+  .dide-toggle-on{color:var(--accent2);
+    border-color:var(--accent);
+    background:linear-gradient(180deg,rgba(76,141,255,.24),rgba(76,141,255,.09));
+    box-shadow:inset 0 0 0 1px rgba(76,141,255,.18),0 0 12px rgba(76,141,255,.16)}
+  .dide-toggle-on:hover{background:linear-gradient(180deg,rgba(76,141,255,.32),rgba(76,141,255,.14))}
+  .dide-glyph{flex:0 0 auto;display:block}
+  .dide-dot{width:5px;height:5px;border-radius:50%;background:currentColor;box-shadow:0 0 6px currentColor}
+
+  /* 模拟会话头部 */
+  .header{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);
+    border-radius:10px;padding:9px 12px;width:760px}
+  .header .title{font-size:13px;color:var(--label);margin-right:auto}
+  .ghost{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:7px;
+    color:var(--label3);border:1px solid transparent}
+  .ghost:hover{background:rgba(255,255,255,.08);color:#fff}
+  .zoom{transform:scale(2);transform-origin:left center;margin:30px 0 0 0}
+  .zoombox{height:96px;display:flex;align-items:center}
+  .float-wrap{position:relative;height:64px;border:1px dashed var(--line);border-radius:10px;width:760px;
+    background:linear-gradient(180deg,#1b1e24,#15171c)}
+  .float-pos{position:absolute;top:9px;right:14px}
+  .dide-toggle-float{height:28px;padding:0 12px 0 10px;border-radius:9px;
+    -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
+    background:rgba(26,28,33,.9);border-color:rgba(255,255,255,.18);box-shadow:0 6px 20px rgba(0,0,0,.34)}
+</style>
+</head>
+<body>
+  <h1>DSH IDE 模式 · 入口按钮视觉稿</h1>
+  <p class="sub">位置：会话标题右侧、`⋯` 与右侧栏按钮之前。深色主题下取 --dsw-alias-* 变量，亮色主题自动跟随。</p>
+
+  <div class="row">
+    <div class="cap">默认</div>
+    <button class="dide-toggle" type="button">
+      <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+        <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".5"/>
+        <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+        <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+      </svg>
+      <span>IDE</span>
+    </button>
+    <div class="cap" style="width:auto">悬停</div>
+    <button class="dide-toggle" type="button" style="background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));border-color:rgba(255,255,255,.24);color:#fff">
+      <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+        <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".5"/>
+        <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+        <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+      </svg>
+      <span>IDE</span>
+    </button>
+    <div class="cap" style="width:auto">已开启</div>
+    <button class="dide-toggle dide-toggle-on" type="button">
+      <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+        <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".95"/>
+        <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+        <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+      </svg>
+      <span>IDE</span><span class="dide-dot"></span>
+    </button>
+  </div>
+
+  <div class="row" style="align-items:flex-start">
+    <div class="cap" style="padding-top:8px">放进会话头部</div>
+    <div class="header">
+      <span class="title">DSH IDE 模式插件开发</span>
+      <button class="dide-toggle" type="button">
+        <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+          <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+          <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".5"/>
+          <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+          <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+        </svg>
+        <span>IDE</span>
+      </button>
+      <span class="ghost">⋯</span>
+      <span class="ghost">▤</span>
+    </div>
+  </div>
+
+  <div class="row" style="align-items:flex-start">
+    <div class="cap" style="padding-top:8px">右上角浮标(兜底)</div>
+    <div class="float-wrap">
+      <div class="float-pos">
+        <button class="dide-toggle dide-toggle-float" type="button">
+          <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+            <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".5"/>
+            <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+            <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+          </svg>
+          <span>IDE</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div class="zoom">
+    <button class="dide-toggle dide-toggle-on" type="button">
+      <svg class="dide-glyph" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".95"/>
+        <rect x="2.6" y="3.6" width="3.05" height="8.8" rx="1.05" fill="currentColor" opacity=".95"/>
+        <line x1="7.05" y1="4.3" x2="12.6" y2="4.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".45"/>
+        <line x1="7.05" y1="7.4" x2="12.6" y2="7.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".3"/>
+      </svg>
+      <span>IDE</span><span class="dide-dot"></span>
+    </button>
+  </div>
+</body>
+</html>

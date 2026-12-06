@@ -1,0 +1,2677 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-ide',
+  factory(require) {
+    // Diagnostics: report every stage to the host half so a silent client-side
+    // failure is visible from /dsh-ide/fs/logs instead of a DevTools console.
+    // DEBUG is off in normal use: the probes below dump layout and style
+    // snapshots that are only worth their bandwidth while developing.
+    const DEBUG = false
+    function report(stage, detail) {
+      if (!DEBUG && !/fail|error|miss/i.test(String(stage))) return
+      try {
+        fetch('/dsh-ide/fs/log', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ stage, detail: detail ? String(detail && detail.stack ? detail.stack : detail) : '', at: new Date().toISOString() }),
+        }).catch(() => {})
+      } catch (ignored) {
+        // diagnostics must never break the plugin
+      }
+    }
+    report('factory-enter')
+
+    const React = require('react')
+    const h = React.createElement
+
+    const API = '/dsh-ide/fs'
+    const KEYWORDS = new Set([
+      'return', 'function', 'const', 'let', 'var', 'if', 'else', 'for', 'while', 'class', 'import', 'from',
+      'export', 'default', 'async', 'await', 'new', 'typeof', 'instanceof', 'interface', 'type', 'extends',
+      'implements', 'public', 'private', 'protected', 'static', 'void', 'null', 'undefined', 'true', 'false',
+      'this', 'super', 'yield', 'try', 'catch', 'finally', 'throw', 'switch', 'case', 'break', 'continue',
+      'def', 'elif', 'lambda', 'None', 'True', 'False', 'self', 'with', 'as', 'not', 'and', 'or', 'in', 'is',
+      'package', 'struct', 'func', 'go', 'defer', 'chan', 'map', 'range', 'enum', 'readonly', 'namespace',
+    ])
+
+    /* ------------------------------------------------------------------ store */
+
+    function createStore(initial) {
+      let state = initial
+      const listeners = new Set()
+      return {
+        get: () => state,
+        set(patch) {
+          state = typeof patch === 'function' ? { ...state, ...patch(state) } : { ...state, ...patch }
+          for (const fn of [...listeners]) fn()
+        },
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+      }
+    }
+
+    function useStore(store) {
+      const [, force] = React.useReducer((x) => x + 1, 0)
+      React.useEffect(() => store.subscribe(force), [store])
+      return store.get()
+    }
+
+    // The bundle revision this page actually loaded. Shown in the status bar so
+    // "did my edit land?" is answerable without a restart or a screenshot.
+    const revStore = createStore({ rev: '' })
+
+    const uiStore = createStore({
+      open: false,
+      sessionId: null,
+      root: null,
+      left: 268,
+      right: 468,
+      message: '',
+      busy: false,
+    })
+
+    const treeStore = createStore({ entries: {}, loading: {}, expanded: {}, hidden: false })
+
+    const editorStore = createStore({ tabs: [], active: null })
+
+    const searchStore = createStore({ query: '', results: [], scanning: false, scanned: 0 })
+
+    // In-file search (Ctrl+F inside the IDE).
+    const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
+    const caretStore = createStore({ line: 1, col: 1, sel: 0 })
+    const headerStore = createStore({ mounted: false })
+
+    /* --------------------------------------------------------------- layout */
+
+    const LAYOUT_KEY = 'dsh-ide:layout'
+    const OPEN_FLAG = 'dsh-ide:open'
+    const DEFAULT_LEFT = 268
+    const DEFAULT_RIGHT = 468
+    const MIN_LEFT = 180
+    const MIN_RIGHT = 320
+    const MIN_MID = 320
+
+    function viewportWidth() {
+      if (typeof window === 'undefined') return 1600
+      return window.innerWidth || 1600
+    }
+
+    function clampWidth(side, value) {
+      const ui = uiStore.get()
+      const sibling = side === 'left' ? ui.right : ui.left
+      const room = viewportWidth() - sibling - MIN_MID - 16
+      const min = side === 'left' ? MIN_LEFT : MIN_RIGHT
+      const max = Math.max(min, room)
+      return Math.round(Math.max(min, Math.min(value, max)))
+    }
+
+    function persistLayout() {
+      try {
+        const ui = uiStore.get()
+        window.localStorage.setItem(LAYOUT_KEY, JSON.stringify({ left: ui.left, right: ui.right }))
+      } catch {
+        /* storage can be unavailable; layout simply stops persisting */
+      }
+    }
+
+    function restoreLayout() {
+      try {
+        const raw = window.localStorage.getItem(LAYOUT_KEY)
+        if (!raw) return
+        const saved = JSON.parse(raw)
+        if (!saved || typeof saved.left !== 'number' || typeof saved.right !== 'number') return
+        uiStore.set({ left: saved.left, right: saved.right })
+      } catch {
+        /* ignore a malformed stored layout */
+      }
+    }
+
+    function findMatches(text, query, caseSensitive) {
+      if (!query) return []
+      const haystack = caseSensitive ? text : text.toLowerCase()
+      const needle = caseSensitive ? query : query.toLowerCase()
+      const hits = []
+      let from = 0
+      while (hits.length < 2000) {
+        const at = haystack.indexOf(needle, from)
+        if (at < 0) break
+        hits.push({ start: at, end: at + needle.length })
+        from = at + Math.max(needle.length, 1)
+      }
+      return hits
+    }
+
+    if (typeof window !== 'undefined') {
+      restoreLayout()
+      // A bundle reload (the app recreates client modules on its own schedule)
+      // must not throw the user out of IDE mode: keep trying to resolve the
+      // session for a few seconds, then reopen where they left off.
+      try {
+        report('reopen-flag', String(window.localStorage.getItem(OPEN_FLAG)) + '/' + String(window.sessionStorage.getItem(OPEN_FLAG)))
+        if (window.localStorage.getItem(OPEN_FLAG) === '1' || window.sessionStorage.getItem(OPEN_FLAG) === '1') {
+          let tries = 0
+          const attempt = () => {
+            if (uiStore.get().open) return
+            const sid = resolveSessionId()
+            if (sid) {
+              openIde(sid)
+              return
+            }
+            tries += 1
+            if (tries < 14) window.setTimeout(attempt, 700)
+            else report('reopen-miss', String(tries))
+          }
+          window.setTimeout(attempt, 700)
+        }
+      } catch {
+        /* private mode */
+      }
+    }
+
+    /* -------------------------------------------------------------------- api */
+
+    async function get(op, params) {
+      const query = new URLSearchParams()
+      for (const [key, value] of Object.entries(params || {})) {
+        if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
+      }
+      const response = await fetch(`${API}/${op}?${query.toString()}`, { credentials: 'same-origin' })
+      const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
+      if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`)
+      return data
+    }
+
+    async function post(payload) {
+      const response = await fetch(`${API}/write`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
+      if (!response.ok || data.ok === false) {
+        const error = new Error(data.error || `HTTP ${response.status}`)
+        error.status = response.status
+        error.version = data.version
+        throw error
+      }
+      return data
+    }
+
+    /* ------------------------------------------------------------------- tree */
+
+    function setMessage(message) {
+      uiStore.set({ message })
+    }
+
+    async function loadDir(dir, force) {
+      const state = treeStore.get()
+      if (!force && state.entries[dir]) return
+      treeStore.set((s) => ({ loading: { ...s.loading, [dir]: true } }))
+      try {
+        const data = await get('tree', {
+          path: dir,
+          root: uiStore.get().root || '',
+          hidden: treeStore.get().hidden ? '1' : '',
+        })
+        treeStore.set((s) => ({
+          entries: { ...s.entries, [dir]: data.entries },
+          loading: { ...s.loading, [dir]: false },
+        }))
+      } catch (error) {
+        treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
+        setMessage(`目录读取失败：${error.message}`)
+      }
+    }
+
+    function toggleDir(path) {
+      const state = treeStore.get()
+      const expanded = { ...state.expanded }
+      if (expanded[path]) {
+        delete expanded[path]
+        treeStore.set({ expanded })
+        return
+      }
+      expanded[path] = true
+      treeStore.set({ expanded })
+      void loadDir(path, false)
+    }
+
+    async function refreshTree() {
+      const root = uiStore.get().root
+      if (!root) return
+      treeStore.set({ entries: {}, loading: {}, expanded: { [root]: true } })
+      await loadDir(root, true)
+    }
+
+    /* ---------------------------------------------------------------- editor */
+
+    function activeTab() {
+      const state = editorStore.get()
+      return state.tabs.find((tab) => tab.path === state.active) || null
+    }
+
+    function isDirty(tab) {
+      return tab && tab.text !== tab.saved
+    }
+
+    function nameOf(path) {
+      return path.split(/[\\/]/).pop() || path
+    }
+
+    function extOf(path) {
+      const name = nameOf(path)
+      const dot = name.lastIndexOf('.')
+      return dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
+    }
+
+    const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
+    const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+
+    async function openFile(path) {
+      const state = editorStore.get()
+      if (state.tabs.some((tab) => tab.path === path)) {
+        editorStore.set({ active: path })
+        return
+      }
+      setMessage(`打开 ${nameOf(path)} …`)
+      const ext = extOf(path)
+      if (IMAGE_EXTS.has(ext)) {
+        try {
+          const data = await get('blob', { path, root: uiStore.get().root || '' })
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'image',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            dataUrl: 'data:' + data.mime + ';base64,' + data.base64,
+            size: data.size,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage('')
+        } catch (error) {
+          setMessage(`打开图片失败：${error.message}`)
+        }
+        return
+      }
+      try {
+        const data = await get('file', { path, root: uiStore.get().root || '' })
+        if (data.binary) {
+          // A NUL byte in the head means "show a notice", not "draw a blank tab".
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'binary',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            bytes: data.bytes || 0,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(`二进制文件不可见：${nameOf(path)}`)
+          return
+        }
+        const tab = {
+          path,
+          name: nameOf(path),
+          ext: ext,
+          kind: MD_EXTS.has(ext) ? 'markdown' : 'text',
+          text: data.text,
+          saved: data.text,
+          version: data.version,
+          truncated: Boolean(data.truncated),
+          loaded: data.loaded || (data.text ? data.text.length : 0),
+          bytes: data.bytes || 0,
+          // Markdown opens rendered, exactly like the VSCode preview, with the
+          // eye button switching to the source.
+          mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
+        }
+        editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+        setMessage(data.truncated ? `文件较大，仅读取了前 ${(data.loaded / 1048576).toFixed(1)}MB（共 ${(data.bytes / 1048576).toFixed(1)}MB）` : '')
+      } catch (error) {
+        setMessage(`打开失败：${error.message}`)
+      }
+    }
+
+    function closeTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (isDirty(tab) && !window.confirm(`${tab.name} 有未保存的改动，仍要关闭吗？`)) return
+      editorStore.set((s) => {
+        const tabs = s.tabs.filter((item) => item.path !== path)
+        const active = s.active === path ? (tabs.length ? tabs[tabs.length - 1].path : null) : s.active
+        return { tabs, active }
+      })
+    }
+
+    function patchTab(path, patch) {
+      editorStore.set((s) => ({
+        tabs: s.tabs.map((tab) => (tab.path === path ? { ...tab, ...patch(tab) } : tab)),
+      }))
+    }
+
+    async function saveTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab) return
+      // An image or binary tab has no editable body; writing it back would
+      // truncate the file to zero bytes.
+      if (tab.kind !== 'text' && tab.kind !== 'markdown') return
+      // A truncated tab only holds the head of the file; saving it would delete
+      // everything past MAX_READ_BYTES, so the write is refused outright.
+      if (tab.truncated) {
+        setMessage(`${tab.name} 只读取了前 ${(tab.loaded / 1048576).toFixed(1)}MB，已禁止写回`)
+        return
+      }
+      uiStore.set({ busy: true })
+      try {
+        const data = await post({ path, root: uiStore.get().root || '', text: tab.text, version: tab.version })
+        patchTab(path, (item) => ({ saved: item.text, version: data.version }))
+        setMessage(`已保存 ${tab.name}`)
+      } catch (error) {
+        if (error.status === 409) {
+          patchTab(path, () => ({ version: null }))
+          setMessage(`${tab.name} 在磁盘上已被改动，再次保存将覆盖`)
+        } else {
+          setMessage(`保存失败：${error.message}`)
+        }
+      } finally {
+        uiStore.set({ busy: false })
+      }
+    }
+
+    /* ----------------------------------------------------------------- search */
+
+    let searchToken = 0
+    let searchTimer = 0
+    async function runSearch(query) {
+      searchStore.set({ query })
+      const token = ++searchToken
+      window.clearTimeout(searchTimer)
+      if (query.trim().length < 2) {
+        searchStore.set({ results: [], scanning: false, scanned: 0 })
+        return
+      }
+      searchStore.set({ scanning: true })
+      // One scan per pause instead of one per keystroke: the host walks the tree
+      // per request, and typing a word used to queue that walk eight times.
+      searchTimer = window.setTimeout(() => {
+        void scanTree(query, token)
+      }, 220)
+    }
+
+    async function scanTree(query, token) {
+      try {
+        const data = await get('search', { root: uiStore.get().root || '', q: query, limit: 80 })
+        if (token !== searchToken) return
+        searchStore.set({ results: data.results, scanning: false, scanned: data.scanned })
+      } catch (error) {
+        if (token !== searchToken) return
+        searchStore.set({ results: [], scanning: false, scanned: 0 })
+        setMessage(`搜索失败：${error.message}`)
+      }
+    }
+
+    /* ------------------------------------------------------------------- open */
+
+    function resolveSessionId() {
+      const node = document.querySelector('[data-conversation-content][data-conversation-session]')
+      return node ? node.getAttribute('data-conversation-session') : null
+    }
+
+    async function openIde(sessionId) {
+      const sid = sessionId || resolveSessionId() || uiStore.get().sessionId
+      const previousRoot = uiStore.get().root
+      uiStore.set({ open: true, sessionId: sid })
+      // The renderer reloads itself when the bundle changes; remembering the
+      // switch means a reload lands back in IDE mode instead of dropping out.
+      try {
+        window.localStorage.setItem(OPEN_FLAG, '1')
+      } catch {
+        /* private mode */
+      }
+      treeStore.set({ entries: {}, loading: {}, expanded: {} })
+      try {
+        const info = await get('session', { sessionId: sid || '' })
+        // Only a different workspace invalidates the tabs: reopening the same
+        // one used to clear every unsaved edit on the floor for no reason.
+        if (info.cwd !== previousRoot) editorStore.set({ tabs: [], active: null })
+        uiStore.set({ root: info.cwd })
+        setMessage('')
+        await refreshTree()
+      } catch (error) {
+        setMessage(`工作目录解析失败：${error.message}`)
+      }
+    }
+
+    function closeIde() {
+      uiStore.set({ open: false })
+      try {
+        window.localStorage.setItem(OPEN_FLAG, '0')
+      } catch {
+        /* private mode */
+      }
+    }
+
+    /* --------------------------------------------------------------- relayout */
+
+    // IDE mode hosts the shipped conversation inside the right pane. One region
+    // node already contains the message flow AND the composer seat, so it moves
+    // whole and returns into a comment placeholder when the IDE closes; moving
+    // the pieces separately broke the sticky composer layout.
+    const CHAT_SELECTOR = '[data-conversation-content][data-conversation-session]'
+    const COMPOSER_SELECTOR = '[data-composer-seat]'
+
+    // Two app nodes are streamed into the right pane: the transcript region and,
+    // separately, the composer seat. They must not overlap: pinning the composer
+    // over the scroller covered streaming answers and blocked the wheel.
+    const RELOCATIONS = [
+      { key: 'content', selector: CHAT_SELECTOR, slot: 'content' },
+      { key: 'composer', selector: COMPOSER_SELECTOR, slot: 'composer' },
+    ]
+
+    function describeEl(el) {
+      if (!el || el.nodeType !== 1) return '?'
+      const cls = (el.className && typeof el.className === 'string' ? el.className : '')
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 3)
+        .join('.')
+      const rect = el.getBoundingClientRect()
+      return el.tagName.toLowerCase() + (cls ? '.' + cls : '') + ' {' + Math.round(rect.width) + 'x' + Math.round(rect.height) + '}'
+    }
+
+    function useChatRelocation(open, sessionId, refsRef) {
+      React.useEffect(() => {
+        if (!open) return undefined
+        let stopped = false
+        const moved = new Map()
+
+        const slotOf = (target) => {
+          const refs = refsRef.current || {}
+          const ref = refs[target.slot]
+          return (ref && ref.current) || null
+        }
+
+        const detach = (target) => {
+          const entry = moved.get(target.key)
+          if (!entry) return
+          moved.delete(target.key)
+          try {
+            entry.node.removeAttribute('data-dsh-ide-moved')
+            if (entry.placeholder && entry.placeholder.parentNode) {
+              entry.placeholder.parentNode.insertBefore(entry.node, entry.placeholder)
+            }
+            if (entry.placeholder) entry.placeholder.remove()
+          } catch {
+            /* the app already replaced the node */
+          }
+        }
+
+        const attach = (target) => {
+          const slot = slotOf(target)
+          if (!slot) return false
+          const node = document.querySelector(target.selector)
+          if (!node || slot.contains(node)) return false
+          const parent = node.parentNode
+          if (!parent) return false
+          const placeholder = document.createComment('dsh-ide-' + target.key)
+          parent.insertBefore(placeholder, node)
+          node.setAttribute('data-dsh-ide-moved', target.key)
+          slot.appendChild(node)
+          moved.set(target.key, { node, placeholder })
+          report('chat-attached', target.key + ' ' + describeEl(node))
+          return true
+        }
+
+        const sweep = () => {
+          for (const target of RELOCATIONS) {
+            const entry = moved.get(target.key)
+            const slot = slotOf(target)
+            if (entry && (!slot || !slot.contains(entry.node))) detach(target)
+            if (!moved.has(target.key)) attach(target)
+          }
+        }
+
+        sweep()
+        const timer = window.setInterval(() => {
+          if (stopped) return
+          sweep()
+        }, 400)
+
+        return () => {
+          stopped = true
+          window.clearInterval(timer)
+          for (const target of RELOCATIONS) detach(target)
+        }
+      }, [open, sessionId])
+    }
+
+    /* ------------------------------------------------------------- components */
+
+    // Anything rendered into a slot shares the app's React tree, so a render
+    // error would blank the whole window. This boundary keeps a bad render
+    // inside the plugin instead.
+    class IdeBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+      componentDidCatch(error) {
+        report('render-failed', error)
+      }
+      render() {
+        if (this.state.error) {
+          const message = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error)
+          return h('div', { className: 'dide-banner' }, `IDE 渲染出错：${message}`)
+        }
+        return this.props.children
+      }
+    }
+
+    function guard(Component) {
+      return function GuardedIdeSurface(props) {
+        return h(IdeBoundary, null, h(Component, props))
+      }
+    }
+
+    function ImageView(props) {
+      const tab = props.tab
+      // zoom 0 means "fit the window"; any other value is an explicit scale of
+      // the natural pixels. x/y pan both the image and the checkerboard, so the
+      // stage behaves like one infinite canvas.
+      const [view, setView] = React.useState({ zoom: 0, x: 0, y: 0 })
+      const [fit, setFit] = React.useState(0)
+      const stageRef = React.useRef(null)
+      const imgRef = React.useRef(null)
+      const dragRef = React.useRef(null)
+      const explicit = view.zoom > 0
+      const scale = view.zoom > 0 ? view.zoom : fit || 1
+
+      React.useEffect(() => {
+        setView({ zoom: 0, x: 0, y: 0 })
+        setFit(0)
+      }, [tab.path])
+
+      // The un-zoomed image is laid out by max-width/max-height, so the scale we
+      // must anchor the first wheel step to is the one CSS actually produced.
+      const measuredScale = () => {
+        const img = imgRef.current
+        if (!img || !img.naturalWidth) return fit || 1
+        const width = img.getBoundingClientRect().width
+        return width ? width / img.naturalWidth : fit || 1
+      }
+      const measureFit = () => {
+        const next = measuredScale()
+        if (next > 0) setFit(next)
+      }
+
+      const clampZoom = (value) => Math.min(8, Math.max(0.05, Math.round(value * 1000) / 1000))
+
+      const zoomAt = (factor, clientX, clientY) => {
+        setView((current) => {
+          const stage = stageRef.current
+          if (!stage) return current
+          const box = stage.getBoundingClientRect()
+          const base = current.zoom > 0 ? current.zoom : measuredScale()
+          const next = clampZoom(base * factor)
+          const k = next / base
+          if (k === 1) return current
+          const cx = clientX - box.left - box.width / 2
+          const cy = clientY - box.top - box.height / 2
+          return { zoom: next, x: cx - (cx - current.x) * k, y: cy - (cy - current.y) * k }
+        })
+      }
+
+      const zoomBy = (factor) => {
+        const box = stageRef.current ? stageRef.current.getBoundingClientRect() : null
+        zoomAt(factor, box ? box.left + box.width / 2 : 0, box ? box.top + box.height / 2 : 0)
+      }
+
+      const onWheel = (event) => {
+        if (event.target.closest && event.target.closest('.dide-zoom-bar')) return
+        event.preventDefault()
+        // pow() keeps the step proportional to the wheel delta: a 100px notch
+        // is ~1.16x, not a jarring 1.5x.
+        zoomAt(Math.pow(1.0015, -event.deltaY), event.clientX, event.clientY)
+      }
+
+      const onPointerDown = (event) => {
+        if (event.target.closest && event.target.closest('.dide-zoom-bar')) return
+        event.preventDefault()
+        dragRef.current = { x: event.clientX - view.x, y: event.clientY - view.y }
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId)
+        } catch {
+          /* capture is a nicety */
+        }
+      }
+      const onPointerMove = (event) => {
+        const origin = dragRef.current
+        if (!origin) return
+        setView((current) => ({ ...current, x: event.clientX - origin.x, y: event.clientY - origin.y }))
+      }
+      const onPointerUp = () => {
+        dragRef.current = null
+      }
+
+      return h(
+        'div',
+        {
+          className: 'dide-image-wrap' + (explicit ? ' dide-image-wrap-zoom' : ''),
+          ref: stageRef,
+          style: { '--pan-x': view.x + 'px', '--pan-y': view.y + 'px' },
+          onWheel: onWheel,
+          onPointerDown: onPointerDown,
+          onPointerMove: onPointerMove,
+          onPointerUp: onPointerUp,
+          onDoubleClick: () => setView({ zoom: 0, x: 0, y: 0 }),
+        },
+        h('img', {
+          className: 'dide-image',
+          ref: imgRef,
+          src: tab.dataUrl,
+          alt: tab.name,
+          draggable: false,
+          onLoad: measureFit,
+          style: explicit
+            ? { transform: `translate(${view.x}px, ${view.y}px) scale(${scale})`, maxWidth: 'none', maxHeight: 'none' }
+            : { maxWidth: '100%', maxHeight: '100%' },
+        }),
+        h(
+          'div',
+          { className: 'dide-zoom-bar', onPointerDown: (event) => event.stopPropagation() },
+          h('button', { type: 'button', className: 'dide-icon-btn', title: '缩小 (滚轮)', onClick: () => zoomBy(1 / 1.25) }, h(Icon, { name: 'minus' })),
+          h('span', { className: 'dide-zoom-label' }, Math.round(scale * 100) + '%'),
+          h('button', { type: 'button', className: 'dide-icon-btn', title: '放大 (滚轮)', onClick: () => zoomBy(1.25) }, h(Icon, { name: 'plus' })),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-zoom-fit',
+              title: '适应窗口 (双击图片)',
+              onClick: () => setView({ zoom: 0, x: 0, y: 0 }),
+            },
+            '适应',
+          ),
+        ),
+      )
+    }
+
+    function Icon(props) {
+      const paths = {
+        chevron: 'M9 6l6 6-6 6',
+        folder: 'M3 7a2 2 0 012-2h3.6l1.7 2H19a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z',
+        file: 'M6 3h8l4 4v14H6zM14 3v5h4',
+        plus: 'M12 5v14M5 12h14',
+        minus: 'M5 12h14',
+        refresh: 'M20 12a8 8 0 11-2.3-5.6M20 4v5h-5',
+        save: 'M5 4h11l3 3v13H5zM8 4v6h7V4M8 20v-6h8v6',
+        close: 'M6 6l12 12M18 6L6 18',
+        columns: 'M4 5h16v14H4zM10 5v14M15 5v14',
+        search: 'M11 18a7 7 0 100-14 7 7 0 000 14zM16.5 16.5L21 21',
+        eye: 'M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6zM12 15a3 3 0 100-6 3 3 0 000 6z',
+        edit: 'M4 20h4l10-10-4-4L4 16zM14 6l4 4',
+        image: 'M4 5h16v14H4zM4 15l4.5-4.5 3.5 3.5 3-3L20 15M9 9.5a1 1 0 100-2 1 1 0 000 2',
+        markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
+      }
+      return h(
+        'svg',
+        { className: 'dide-icon', viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: paths[props.name] || paths.file }),
+      )
+    }
+
+    // Layout glyph: a rounded frame with the left column filled in, so the
+    // control reads as "IDE layout" rather than a generic panel icon.
+    function IdeGlyph(props) {
+      const active = !!(props && props.active)
+      return h(
+        'svg',
+        {
+          className: 'dide-glyph',
+          viewBox: '0 0 16 16',
+          width: 15,
+          height: 15,
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        h('rect', {
+          x: 1.75,
+          y: 2.75,
+          width: 12.5,
+          height: 10.5,
+          rx: 2.1,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.3,
+          opacity: 0.95,
+        }),
+        h('rect', {
+          x: 2.6,
+          y: 3.6,
+          width: 3.05,
+          height: 8.8,
+          rx: 1.05,
+          fill: 'currentColor',
+          opacity: active ? 0.95 : 0.5,
+        }),
+        h('line', {
+          x1: 7.05,
+          y1: 4.3,
+          x2: 12.6,
+          y2: 4.3,
+          stroke: 'currentColor',
+          strokeWidth: 1.1,
+          strokeLinecap: 'round',
+          opacity: 0.45,
+        }),
+        h('line', {
+          x1: 7.05,
+          y1: 7.4,
+          x2: 12.6,
+          y2: 7.4,
+          stroke: 'currentColor',
+          strokeWidth: 1.1,
+          strokeLinecap: 'round',
+          opacity: 0.3,
+        }),
+      )
+    }
+
+    // The entry button has to look exactly like the app's own header chips, so
+    // its colour, radius, height and font come from a live reference element
+    // (the 创造模式 chip first, then the "更多操作" button) instead of a guess.
+    function readChipStyle() {
+      const candidates = ['[class*="headerActions"] > *', '[class*="headerMenuButton"]']
+      for (const selector of candidates) {
+        const node = document.querySelector(selector)
+        if (!node) continue
+        try {
+          const cs = window.getComputedStyle(node)
+          const bg = cs.backgroundColor || ''
+          const match = /rgba?\(([^)]+)\)/.exec(bg)
+          const parts = match ? match[1].split(',').map((item) => parseFloat(item)) : []
+          const alpha = parts.length >= 4 ? parts[3] : 1
+          if (!bg || bg === 'transparent' || !(alpha >= 0.04)) continue
+          return {
+            backgroundColor: bg,
+            borderRadius: cs.borderRadius,
+            color: cs.color,
+            fontSize: cs.fontSize,
+            height: cs.height,
+            paddingLeft: cs.paddingLeft,
+            paddingRight: cs.paddingRight,
+            gap: cs.columnGap === 'normal' ? '6px' : cs.columnGap,
+          }
+        } catch {
+          /* reference not measurable yet, try the next one */
+        }
+      }
+      return null
+    }
+
+    function useChipStyle() {
+      const [chip, setChip] = React.useState(null)
+      React.useEffect(() => {
+        let timer = 0
+        const read = () => {
+          const next = readChipStyle()
+          setChip((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+        }
+        read()
+        timer = window.setInterval(read, 1000)
+        return () => window.clearInterval(timer)
+      }, [])
+      return chip
+    }
+
+    function IdeButton(props) {
+      const open = useStore(uiStore).open
+      const chip = useChipStyle()
+      return h(
+        'button',
+        {
+          type: 'button',
+          className:
+            'dide-toggle' +
+            (open ? ' dide-toggle-on' : '') +
+            (chip ? ' dide-toggle-mirror' : '') +
+            (props && props.floating ? ' dide-toggle-float' : ''),
+          style: chip || undefined,
+          'aria-label': 'IDE 模式 (Ctrl+Shift+I)',
+          'aria-pressed': open ? 'true' : 'false',
+          onClick: (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            if (uiStore.get().open) closeIde()
+            else void openIde((props && props.sessionId) || null)
+          },
+        },
+        h(IdeGlyph, { active: open }),
+        h('span', { className: 'dide-toggle-label' }, 'IDE'),
+        open ? h('span', { className: 'dide-live-dot' }) : null,
+      )
+    }
+
+    function IdeToggle(props) {
+      const sessionId = (props && props.sessionId) || null
+      React.useEffect(() => {
+        headerStore.set({ mounted: true })
+        return () => headerStore.set({ mounted: false })
+      }, [])
+      return h(IdeButton, { sessionId, floating: false })
+    }
+
+    // Last-resort entry point: shows a small pill top-right whenever the header
+    // seat has not rendered (for example after a host header refactor).
+    function IdeLauncher() {
+      const ui = useStore(uiStore)
+      const header = useStore(headerStore)
+      if (ui.open || header.mounted) return null
+      return h(IdeButton, { floating: true })
+    }
+
+    function TreeRow({ entry, depth }) {
+      const tree = useStore(treeStore)
+      const expanded = Boolean(tree.expanded[entry.path])
+      const loading = Boolean(tree.loading[entry.path])
+      const active = useStore(editorStore).active === entry.path
+      const children = tree.entries[entry.path]
+      return h(
+        'div',
+        { className: 'dide-node' },
+        h(
+          'div',
+          {
+            className: 'dide-row' + (active ? ' dide-row-active' : ''),
+            style: { paddingLeft: 6 + depth * 12 + 'px' },
+            title: entry.path,
+            onClick: () => {
+              if (entry.dir) toggleDir(entry.path)
+              else void openFile(entry.path)
+            },
+            onDoubleClick: () => {
+              if (entry.dir) toggleDir(entry.path)
+            },
+          },
+          h(
+            'span',
+            { className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : '') },
+            h(Icon, { name: 'chevron' }),
+          ),
+          h('span', { className: 'dide-row-icon' }, h(Icon, { name: entry.dir ? 'folder' : 'file' })),
+          h('span', { className: 'dide-row-name' }, entry.name),
+          loading ? h('span', { className: 'dide-row-loading' }, '…') : null,
+        ),
+        entry.dir && expanded && children
+          ? h('div', { className: 'dide-children' }, children.map((child) => h(TreeRow, { key: child.path, entry: child, depth: depth + 1 })))
+          : null,
+      )
+    }
+
+    function SearchResults() {
+      const search = useStore(searchStore)
+      const root = useStore(uiStore).root
+      if (!search.query.trim()) return null
+      return h(
+        'div',
+        { className: 'dide-search-results' },
+        h(
+          'div',
+          { className: 'dide-search-meta' },
+          search.scanning ? '搜索中…' : `${search.results.length} 处匹配 / 扫描 ${search.scanned} 个文件`,
+        ),
+        search.results.map((hit, index) =>
+          h(
+            'div',
+            {
+              key: hit.path + ':' + hit.line + ':' + index,
+              className: 'dide-hit',
+              title: hit.path + ':' + hit.line,
+              onClick: () => void openFile(hit.path),
+            },
+            h('span', { className: 'dide-hit-path' }, hit.path.startsWith(root || '') ? hit.path.slice((root || '').length + 1) : hit.path),
+            h('span', { className: 'dide-hit-line' }, ':' + hit.line),
+            h('div', { className: 'dide-hit-text' }, hit.text.trim().slice(0, 160)),
+          ),
+        ),
+      )
+    }
+
+    function FilePane() {
+      const ui = useStore(uiStore)
+      const tree = useStore(treeStore)
+      const rootEntries = ui.root ? tree.entries[ui.root] : null
+      return h(
+        'div',
+        { className: 'dide-files' },
+        h(
+          'div',
+          { className: 'dide-files-head' },
+          h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : '未绑定工作目录'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-icon-btn' + (tree.hidden ? ' dide-icon-btn-on' : ''),
+              title: tree.hidden ? '隐藏隐藏文件' : '显示隐藏文件',
+              onClick: () => {
+                treeStore.set((s) => ({ hidden: !s.hidden, entries: {} }))
+                void refreshTree()
+              },
+            },
+            h(Icon, { name: 'eye' }),
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'dide-icon-btn', title: '刷新', onClick: () => void refreshTree() },
+            h(Icon, { name: 'refresh' }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-search-box' },
+          h(Icon, { name: 'search' }),
+          h('input', {
+            className: 'dide-search-input',
+            placeholder: '搜索文件内容…',
+            value: useStore(searchStore).query,
+            onChange: (event) => void runSearch(event.target.value),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'dide-tree' },
+          rootEntries
+            ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+            : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+        ),
+        h(SearchResults),
+      )
+    }
+
+    function highlightLine(line) {
+      const parts = []
+      const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|#[^\n]*)|(\b\d[\d._]*\b)|([A-Za-z_$][\w$]*)/g
+      let last = 0
+      let match = re.exec(line)
+      while (match) {
+        if (match.index > last) parts.push(line.slice(last, match.index))
+        const nextChar = line.charAt(match.index + match[0].length)
+        const cls = match[1]
+          ? 'str'
+          : match[2]
+            ? 'com'
+            : match[3]
+              ? 'num'
+              : KEYWORDS.has(match[4])
+                ? 'kw'
+                : nextChar === '('
+                  ? 'fn'
+                  : null
+        parts.push(
+          cls
+            ? h('span', { key: 'k' + match.index, className: 'dide-tk-' + cls }, match[0])
+            : match[0],
+        )
+        last = match.index + match[0].length
+        match = re.exec(line)
+      }
+      if (last < line.length) parts.push(line.slice(last))
+      return parts
+    }
+
+    // Thin overlay scrollbar. Position comes from the textarea's own scroll
+    // event and is written straight to the DOM inside one rAF, so the thumb
+    // tracks the native scroll frame for frame instead of sampling it on a timer.
+    function VScroll(props) {
+      const target = props.targetRef
+      const barRef = React.useRef(null)
+      const thumbRef = React.useRef(null)
+      const dragging = React.useRef(false)
+
+      React.useEffect(() => {
+        const node = target.current
+        const bar = barRef.current
+        const thumb = thumbRef.current
+        if (!node || !bar || !thumb) return undefined
+        let frame = 0
+        let hide = 0
+        let reveal = false
+        const paint = () => {
+          frame = 0
+          const show = reveal
+          reveal = false
+          const max = node.scrollHeight - node.clientHeight
+          if (max < 8) {
+            bar.classList.remove('is-live')
+            thumb.style.opacity = '0'
+            return
+          }
+          thumb.style.opacity = '1'
+          const height = Math.max(28, (node.clientHeight / Math.max(1, node.scrollHeight)) * node.clientHeight)
+          const top = (node.scrollTop / max) * Math.max(0, node.clientHeight - height)
+          thumb.style.height = height + 'px'
+          thumb.style.transform = 'translateY(' + top + 'px)'
+          if (show) {
+            bar.classList.add('is-live')
+            window.clearTimeout(hide)
+            hide = window.setTimeout(() => bar.classList.remove('is-live'), 2600)
+          }
+        }
+        const schedule = (show) => {
+          if (show) reveal = true
+          if (!frame) frame = window.requestAnimationFrame(paint)
+        }
+        const onScroll = () => schedule(true)
+        node.addEventListener('scroll', onScroll, { passive: true })
+        const tick = window.setInterval(() => schedule(false), 600)
+        schedule(true)
+        return () => {
+          node.removeEventListener('scroll', onScroll)
+          window.clearInterval(tick)
+          if (frame) window.cancelAnimationFrame(frame)
+          window.clearTimeout(hide)
+        }
+      }, [target, props.flag])
+
+      const seek = (clientY) => {
+        const node = target.current
+        const bar = barRef.current
+        const thumb = thumbRef.current
+        if (!node || !bar || !thumb) return
+        const box = bar.getBoundingClientRect()
+        const span = Math.max(1, box.height - thumb.offsetHeight)
+        const ratio = Math.min(1, Math.max(0, (clientY - box.top - thumb.offsetHeight / 2) / span))
+        node.scrollTop = ratio * (node.scrollHeight - node.clientHeight)
+      }
+
+      return h(
+        'div',
+        {
+          className: 'dide-vscroll',
+          ref: barRef,
+          onPointerDown: (event) => {
+            event.preventDefault()
+            seek(event.clientY)
+            dragging.current = true
+            try {
+              event.currentTarget.setPointerCapture(event.pointerId)
+            } catch {
+              /* capture is a nicety */
+            }
+          },
+          onPointerMove: (event) => {
+            if (!dragging.current) return
+            seek(event.clientY)
+          },
+          onPointerUp: () => {
+            dragging.current = false
+          },
+          onPointerCancel: () => {
+            dragging.current = false
+          },
+        },
+        h('div', { className: 'dide-vscroll-thumb', ref: thumbRef }),
+      )
+    }
+
+    function EditorPane() {
+      const state = useStore(editorStore)
+      const ui = useStore(uiStore)
+      const find = useStore(findStore)
+      const tab = state.tabs.find((item) => item.path === state.active) || null
+      const textareaRef = React.useRef(null)
+      const gutterRef = React.useRef(null)
+      const highlightRef = React.useRef(null)
+      const minimapRef = React.useRef(null)
+      const minimapHoverRef = React.useRef(false)
+      const minimapLayerRef = React.useRef(null)
+      const tabsRef = React.useRef(null)
+
+      // Minimap: each line becomes one thin bar on a canvas (scaled text at 3px
+      // turned into mush), plus a viewport box. Click or drag scrolls the file.
+      const drawMinimap = (node) => {
+        const canvas = minimapRef.current
+        if (!canvas || !tab || tab.mode !== 'edit') return
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return
+        const dpr = window.devicePixelRatio || 1
+        // The component already holds the split lines; splitting the whole file
+        // again on every scroll frame was the reason big files scrolled badly.
+        const all = lines
+        const ROW = 2
+        // The strip is only as tall as what it draws: 30 lines -> 60px, never a
+        // full-height plate with 90% emptiness below the glyphs.
+        const strip = canvas.parentElement
+        const paneHeight = Math.max(1, Math.round(strip && strip.parentElement ? strip.parentElement.clientHeight : 0))
+        const want = Math.max(24, Math.min(paneHeight, Math.max(1, all.length) * ROW))
+        if (strip && Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
+        const width = Math.max(1, Math.round(canvas.clientWidth))
+        const height = Math.max(1, Math.round(canvas.clientHeight))
+        if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+          canvas.width = Math.round(width * dpr)
+          canvas.height = Math.round(height * dpr)
+        }
+        const dark = currentTheme !== 'light'
+        const limit = Math.min(all.length, 8000)
+        let longest = 1
+        for (let index = 0; index < limit; index += 1) {
+          if (all[index].length > longest) longest = all[index].length
+        }
+        // Real size, not stretched: 2px per line means a 30-line file fills 60px
+        // of the strip instead of being smeared over 900. Long lines are scaled
+        // horizontally so a 2000-char line still fits inside the 56px width.
+        const drawn = Math.min(height, Math.max(1, all.length) * ROW)
+        const sx = Math.min(1, (width - 4) / Math.max(1, Math.min(longest, 400) * 1.2))
+        // Re-typesetting thousands of 2px runs on every scroll frame is what made
+        // dragging stutter. The glyph layer is built once per (size, file, theme)
+        // and only blitted afterwards.
+        const key = width + 'x' + height + '|' + String(tab.path || '') + '|' + tab.text.length + '|' + dark + '|' + sx.toFixed(2)
+        let layer = minimapLayerRef.current
+        if (!layer || layer.key !== key) {
+          const off = document.createElement('canvas')
+          off.width = Math.round(width * dpr)
+          off.height = Math.round(height * dpr)
+          const octx = off.getContext('2d')
+          if (!octx) return
+          octx.setTransform(dpr * sx, 0, 0, dpr, 0, 0)
+          octx.textBaseline = 'top'
+          octx.font = '2px ' + MINIMAP_FONT
+          octx.globalAlpha = 0.62
+          for (let index = 0; index < limit; index += 1) {
+            const line = all[index]
+            if (!line || !line.trim()) continue
+            octx.fillStyle = miniInk(line, dark)
+            octx.fillText(line.slice(0, 400), 2 / sx, index * ROW)
+          }
+          layer = { key: key, canvas: off }
+          minimapLayerRef.current = layer
+        }
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        ctx.globalAlpha = minimapHoverRef.current ? 1 : 0.78
+        ctx.drawImage(layer.canvas, 0, 0)
+        ctx.globalAlpha = 1
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+        const scrollable = Math.max(1, node.scrollHeight - node.clientHeight)
+        const visibleRatio = Math.min(1, node.clientHeight / Math.max(1, node.scrollHeight))
+        const boxHeight = Math.max(12, drawn * visibleRatio)
+        const boxTop = (Math.min(scrollable, Math.max(0, node.scrollTop)) / scrollable) * Math.max(0, drawn - boxHeight)
+        // Same two colours as the scrollbar thumb, read from the rail tokens, so
+        // the viewport box and the thumb are visibly the same material.
+        const ink = railInk(dark)
+        ctx.fillStyle = ink.fill
+        ctx.fillRect(0, boxTop, width, boxHeight)
+        ctx.strokeStyle = ink.edge
+        ctx.lineWidth = 1
+        ctx.strokeRect(0.5, boxTop + 0.5, width - 1, Math.max(1, boxHeight - 1))
+      }
+
+      let minimapFrame = 0
+      const syncMinimap = (node) => {
+        if (!node) return
+        if (minimapFrame) return
+        minimapFrame = window.requestAnimationFrame(() => {
+          minimapFrame = 0
+          drawMinimap(node)
+        })
+      }
+
+      const jumpMinimap = (event) => {
+        const canvas = minimapRef.current
+        const node = textareaRef.current
+        if (!canvas || !node) return
+        const box = canvas.getBoundingClientRect()
+        const drawn = Math.min(canvas.clientHeight, Math.max(1, lines.length) * 2)
+        const visible = Math.min(1, node.clientHeight / Math.max(1, node.scrollHeight))
+        const boxHeight = Math.max(12, drawn * visible)
+        const track = Math.max(1, canvas.clientHeight - boxHeight)
+        const ratio = Math.min(1, Math.max(0, (event.clientY - box.top - boxHeight / 2) / track))
+        const scrollable = Math.max(0, node.scrollHeight - node.clientHeight)
+        node.scrollTop = Math.max(0, Math.min(scrollable, ratio * scrollable))
+        if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+        if (highlightRef.current) highlightRef.current.scrollTop = node.scrollTop
+        syncMinimap(node)
+      }
+
+      React.useEffect(() => {
+        if (tab && tab.mode === 'edit' && textareaRef.current) drawMinimap(textareaRef.current)
+      }, [tab && tab.path, tab && tab.mode, tab && tab.text ? tab.text.length : 0])
+
+      // Wheel over a crowded tab strip scrolls it sideways instead of doing
+      // nothing (the strip has no vertical overflow to consume the delta).
+      React.useEffect(() => {
+        const strip = tabsRef.current
+        if (!strip) return undefined
+        const onWheel = (event) => {
+          if (!event.deltaY && !event.deltaX) return
+          const before = strip.scrollLeft
+          strip.scrollLeft = before + (event.deltaY || event.deltaX)
+          if (strip.scrollLeft !== before) event.preventDefault()
+        }
+        strip.addEventListener('wheel', onWheel, { passive: false })
+        return () => strip.removeEventListener('wheel', onWheel)
+      }, [state.tabs.length])
+
+      React.useEffect(() => {
+        const node = textareaRef.current
+        if (node) {
+          node.scrollTop = 0
+          node.scrollLeft = 0
+          if (highlightRef.current) {
+            highlightRef.current.scrollTop = 0
+            highlightRef.current.scrollLeft = 0
+          }
+          if (gutterRef.current) gutterRef.current.scrollTop = 0
+        }
+        if (tab && tab.mode === 'edit' && node) node.focus()
+      }, [tab && tab.path])
+
+      const lines = tab ? tab.text.split('\n') : []
+      // Highlighting is regex-heavy per line: a 6MB .jsonl with 2400-char lines
+      // froze the pane. Above these limits the pane drops to one plain text node.
+      let longestLine = 0
+      for (let index = 0; index < lines.length && index < 4000; index += 1) {
+        if (lines[index].length > longestLine) longestLine = lines[index].length
+      }
+      // Only genuinely huge data dumps lose highlighting. A 24KB HTML file
+      // with one long minified line must keep its colours. The line ceiling is
+      // separate: the highlight layer stops at 20000 lines, so past that the
+      // transparent textarea would be drawing over nothing and the file would
+      // look empty - long line counts go plain instead.
+      const plainMode = Boolean(
+        tab && (tab.text.length > 2000000 || lines.length > 20000 || (longestLine > 8000 && tab.text.length > 400000)),
+      )
+      const lineCount = Math.max(lines.length, 1)
+      const matches = tab ? findMatches(tab.text, find.query, find.caseSensitive) : []
+      const current = matches.length ? Math.min(Math.max(find.index, 0), matches.length - 1) : 0
+
+      const step = (delta) => {
+        const total = matches.length
+        if (!total) return
+        findStore.set({ index: (current + delta + total) % total })
+      }
+
+      // Reveal the current hit inside the textarea (edit mode).
+      React.useEffect(() => {
+        if (!tab || tab.mode !== 'edit' || !matches.length) return
+        const node = textareaRef.current
+        if (!node) return
+        const hit = matches[current]
+        if (!hit) return
+        node.focus()
+        node.setSelectionRange(hit.start, hit.end)
+        const lineIndex = tab.text.slice(0, hit.start).split('\n').length - 1
+        const target = Math.max(0, lineIndex * 20 - Math.round(node.clientHeight / 2))
+        node.scrollTop = target
+        if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+      }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
+
+      const lineStarts = []
+      if (tab) {
+        let at = 0
+        for (const line of lines) {
+          lineStarts.push(at)
+          at += line.length + 1
+        }
+      }
+
+      const renderLine = (text, offset) => {
+        if (!matches.length) return highlightLine(text)
+        const lineEnd = offset + text.length
+        const hits = matches.filter((hit) => hit.end > offset && hit.start < lineEnd)
+        if (!hits.length) return highlightLine(text)
+        const nodes = []
+        let cursor = 0
+        let key = 0
+        for (const hit of hits) {
+          const start = Math.max(0, hit.start - offset)
+          const end = Math.min(text.length, hit.end - offset)
+          if (start > cursor) nodes.push(h('span', { key: 'p' + key++ }, highlightLine(text.slice(cursor, start))))
+          nodes.push(h('mark', { key: 'm' + key++, className: 'dide-mark' }, text.slice(start, end)))
+          cursor = Math.max(cursor, end)
+        }
+        if (cursor < text.length) nodes.push(h('span', { key: 'p' + key++ }, highlightLine(text.slice(cursor))))
+        return nodes
+      }
+
+      const findBar =
+        find.open && tab
+          ? h(
+              'div',
+              { className: 'dide-find' },
+              h(Icon, { name: 'search' }),
+              h('input', {
+                className: 'dide-find-input',
+                autoFocus: true,
+                placeholder: '在文件内查找（Enter 下一个，Shift+Enter 上一个）',
+                value: find.query,
+                onChange: (event) => findStore.set({ query: event.target.value, index: 0 }),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    step(event.shiftKey ? -1 : 1)
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    findStore.set({ open: false })
+                  }
+                },
+              }),
+              h('span', { className: 'dide-find-count' }, matches.length ? `${current + 1}/${matches.length}` : '0/0'),
+              h(
+                'button',
+                { type: 'button', className: 'dide-icon-btn', title: '上一个 (Shift+Enter)', onClick: () => step(-1) },
+                h(Icon, { name: 'chevron' }),
+              ),
+              h(
+                'button',
+                { type: 'button', className: 'dide-icon-btn dide-icon-btn-down', title: '下一个 (Enter)', onClick: () => step(1) },
+                h(Icon, { name: 'chevron' }),
+              ),
+              h(
+                'label',
+                { className: 'dide-find-case', title: '区分大小写' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: find.caseSensitive,
+                  onChange: (event) => findStore.set({ caseSensitive: event.target.checked, index: 0 }),
+                }),
+                'Aa',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-icon-btn',
+                  title: '关闭查找 (Esc)',
+                  onClick: () => findStore.set({ open: false }),
+                },
+                h(Icon, { name: 'close' }),
+              ),
+            )
+          : null
+
+      return h(
+        'div',
+        { className: 'dide-editor' },
+        h(
+          'div',
+          { className: 'dide-tabs-row' },
+          h(
+            'div',
+            { className: 'dide-tabs', ref: tabsRef },
+            state.tabs.map((item) =>
+            h(
+              'div',
+              {
+                key: item.path,
+                className: 'dide-tab' + (item.path === state.active ? ' dide-tab-active' : ''),
+                title: item.path,
+                onClick: () => editorStore.set({ active: item.path }),
+              },
+              h(Icon, { name: item.kind === 'image' ? 'image' : item.kind === 'markdown' ? 'markdown' : 'file' }),
+                h('span', { className: 'dide-tab-name' }, item.name),
+                isDirty(item) ? h('span', { className: 'dide-dirty-dot' }) : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-tab-close',
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      closeTab(item.path)
+                    },
+                  },
+                  h(Icon, { name: 'close' }),
+                ),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dide-tabs-actions' },
+            tab && tab.kind !== 'binary'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn',
+                    title: tab.mode === 'edit' ? '切换到高亮预览' : '切换到编辑',
+                    onClick: () => patchTab(tab.path, (item) => ({ mode: item.mode === 'edit' ? 'preview' : 'edit' })),
+                  },
+                  h(Icon, { name: tab.mode === 'edit' ? 'eye' : 'edit' }),
+                )
+              : null,
+            tab
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn' + (find.open ? ' dide-icon-btn-strong' : ''),
+                    title: '文件内查找 (Ctrl+F)',
+                    onClick: () => findStore.set({ open: !find.open }),
+                  },
+                  h(Icon, { name: 'search' }),
+                )
+              : null,
+            tab && tab.kind !== 'binary' && !tab.truncated
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn' + (isDirty(tab) ? ' dide-icon-btn-strong' : ''),
+                    title: '保存 (Ctrl+S)',
+                    onClick: () => void saveTab(tab.path),
+                  },
+                  h(Icon, { name: 'save' }),
+                )
+              : null,
+          ),
+        ),
+        findBar,
+        tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
+        tab && tab.kind === 'binary'
+          ? h(
+              'div',
+              { className: 'dide-binary' },
+              h(Icon, { name: 'file' }),
+              h('div', { className: 'dide-binary-title' }, '二进制文件不可见'),
+              h('div', { className: 'dide-binary-sub' }, `${tab.name} · ${(tab.bytes / 1024).toFixed(1)} KB`),
+            )
+          : null,
+        tab && tab.kind !== 'image' && tab.kind === 'markdown' && tab.mode === 'preview'
+          ? h('div', { className: 'dide-md' }, renderMarkdown(tab.text))
+          : null,
+        tab && tab.kind !== 'image' && !(tab.kind === 'markdown' && tab.mode === 'preview')
+          ? tab.mode === 'preview'
+            ? h(
+                'div',
+                { className: 'dide-preview-wrap' },
+                h(
+                  'pre',
+                  { className: 'dide-preview' },
+                  lines.slice(0, 4000).map((line, index) =>
+                    h(
+                      'div',
+                      { key: index, className: 'dide-line' },
+                      h('span', { className: 'dide-ln' }, String(index + 1)),
+                      h('span', { className: 'dide-lc' }, renderLine(line, lineStarts[index] || 0)),
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                'div',
+                { className: 'dide-edit-wrap' },
+                h(
+                  'div',
+                  { className: 'dide-gutter', ref: gutterRef },
+                  plainMode
+                    ? null
+                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
+                    h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
+                  ),
+                ),
+                plainMode
+                  ? null
+                  : h(
+                  'div',
+                  { className: 'dide-minimap' },
+                  h('canvas', {
+                    className: 'dide-minimap-canvas',
+                    ref: minimapRef,
+                    onPointerDown: (event) => {
+                      event.preventDefault()
+                      try {
+                        event.currentTarget.setPointerCapture(event.pointerId)
+                      } catch {
+                        /* capture is a nicety, not a requirement */
+                      }
+                      jumpMinimap(event)
+                    },
+                    onPointerEnter: (event) => {
+                      minimapHoverRef.current = true
+                      const box = event.currentTarget.parentElement
+                      if (box) {
+                        box.classList.remove('is-dim')
+                        window.clearTimeout(Number(box.dataset.timer || 0))
+                        box.dataset.timer = String(window.setTimeout(() => box.classList.add('is-dim'), 1500))
+                      }
+                      if (textareaRef.current) drawMinimap(textareaRef.current)
+                    },
+                    onPointerMove: (event) => {
+                      // One handler for both jobs: React keeps a single listener
+                      // per event name, and a second onPointerMove here silently
+                      // replaced the drag below (which is why the box only
+                      // jumped on press and never followed the pointer).
+                      if (event.buttons === 1) jumpMinimap(event)
+                      const box = event.currentTarget.parentElement
+                      if (box && box.classList.contains('is-dim')) {
+                        box.classList.remove('is-dim')
+                        window.clearTimeout(Number(box.dataset.timer || 0))
+                        box.dataset.timer = String(window.setTimeout(() => box.classList.add('is-dim'), 1200))
+                      }
+                    },
+                    onPointerLeave: () => {
+                      minimapHoverRef.current = false
+                      if (textareaRef.current) drawMinimap(textareaRef.current)
+                    },
+                  }),
+                ),
+                h(
+                  'div',
+                  { className: 'dide-code' },
+                  h(
+                    'pre',
+                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
+                    plainMode
+                      ? tab.text
+                      : lines.slice(0, 20000).map((line, index) =>
+                          h(
+                            'div',
+                            { key: index, className: 'dide-hl-line' },
+                            find.open && matches.length ? renderLine(line, lineStarts[index] || 0) : highlightLine(line),
+                          ),
+                        ),
+                  ),
+                  h('textarea', {
+                    ref: textareaRef,
+                    className: 'dide-textarea',
+                    spellCheck: false,
+                    wrap: 'off',
+                    readOnly: Boolean(tab.truncated),
+                    value: tab.text,
+                    onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
+                    onScroll: (event) => {
+                      const node = event.target
+                      if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+                      if (highlightRef.current) {
+                        highlightRef.current.scrollTop = node.scrollTop
+                        highlightRef.current.scrollLeft = node.scrollLeft
+                      }
+                      syncMinimap(node)
+                    },
+                    onSelect: (event) => updateCaret(event.target, tab.text),
+                    onClick: (event) => updateCaret(event.target, tab.text),
+                    onKeyUp: (event) => updateCaret(event.target, tab.text),
+                    onMouseUp: (event) => {
+                      updateCaret(event.target, tab.text)
+                      syncMinimap(event.target)
+                    },
+                    onKeyDown: (event) => {
+                      if (event.key === 'Tab') {
+                        event.preventDefault()
+                        const node = event.target
+                        const start = node.selectionStart
+                        const end = node.selectionEnd
+                        const next = tab.text.slice(0, start) + '  ' + tab.text.slice(end)
+                        patchTab(tab.path, () => ({ text: next }))
+                        window.requestAnimationFrame(() => {
+                          node.selectionStart = start + 2
+                          node.selectionEnd = start + 2
+                          updateCaret(node, next)
+                        })
+                      }
+                    },
+                  }),
+                ),
+                // Sits inside the wrap so the rail starts at the code area's top
+                // edge and ends at its bottom, flush against the pane divider.
+                h(VScroll, { targetRef: textareaRef, flag: tab ? tab.path : '' }),
+              )
+          : null,
+        tab
+          ? null
+          : h('div', { className: 'dide-empty dide-empty-center' }, '从左侧选择文件开始编辑'),
+        tab && plainMode
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）')
+          : null,
+        tab && tab.truncated
+          ? h(
+              'div',
+              { className: 'dide-banner' },
+              `文件共 ${(tab.bytes / 1048576).toFixed(1)}MB，仅加载前 ${(tab.loaded / 1048576).toFixed(1)}MB（只读预览）`,
+            )
+          : null,
+      )
+    }
+
+    function bgOf(selector) {
+      const node = document.querySelector(selector)
+      return node ? window.getComputedStyle(node).backgroundColor : null
+    }
+    // Canvas text never resolves var(), so the stack is inlined here too.
+    const MINIMAP_FONT = "'Cascadia Code', Consolas, 'Microsoft YaHei', monospace"
+
+    let currentTheme = 'dark'
+
+    // The minimap viewport box is painted on canvas, which cannot resolve var(),
+    // so its two colours are read back from the very tokens the minimap strip
+    // and the scrollbar thumb use, and cached per theme. One source, three
+    // consumers: the box and the thumb can never drift apart again.
+    let railInkCache = { key: '', fill: '', edge: '' }
+    function railInk(dark) {
+      const key = dark ? 'dark' : 'light'
+      if (railInkCache.key === key) return railInkCache
+      let fill = dark ? 'rgba(226,230,236,0.10)' : 'rgba(60,66,78,0.09)'
+      let edge = dark ? 'rgba(226,230,236,0.22)' : 'rgba(60,66,78,0.22)'
+      try {
+        const root = document.querySelector('.dide-root')
+        const styles = root ? window.getComputedStyle(root) : null
+        const readFill = styles ? styles.getPropertyValue('--dide-rail-fill').trim() : ''
+        const readEdge = styles ? styles.getPropertyValue('--dide-rail-edge').trim() : ''
+        if (readFill) fill = readFill
+        if (readEdge) edge = readEdge
+      } catch {
+        /* the literals above are the same values the stylesheet ships */
+      }
+      railInkCache = { key, fill, edge }
+      return railInkCache
+    }
+
+    // Dominant colour of a line for the minimap; cheap on purpose.
+    function miniInk(line, dark) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('--') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
+        return dark ? 'rgba(106,153,85,0.9)' : 'rgba(0,128,0,0.85)'
+      }
+      if (trimmed.startsWith('"') || trimmed.startsWith("'") || trimmed.startsWith('`')) {
+        return dark ? 'rgba(206,145,120,0.9)' : 'rgba(163,21,21,0.85)'
+      }
+      if (/^(import|from|def|class|function|const|let|var|if|else|for|while|return|export|async|await|try|catch|with|print)\b/.test(trimmed)) {
+        return dark ? 'rgba(197,134,192,0.9)' : 'rgba(175,0,219,0.85)'
+      }
+      if (/^[\d.,+-]+$/.test(trimmed.slice(0, 12))) {
+        return dark ? 'rgba(181,206,168,0.85)' : 'rgba(9,134,88,0.85)'
+      }
+      return dark ? 'rgba(196,204,216,0.75)' : 'rgba(96,104,118,0.7)'
+    }
+
+    function readTheme() {
+      try {
+        const bg = window.getComputedStyle(document.body).backgroundColor || ''
+        const parsed = /rgba?\(([^)]+)\)/.exec(bg)
+        const parts = parsed ? parsed[1].split(',').map((item) => parseFloat(item)) : []
+        if (parts.length < 3) return 'dark'
+        const lum = (0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]) / 255
+        return lum > 0.55 ? 'light' : 'dark'
+      } catch {
+        return 'dark'
+      }
+    }
+
+    // Computed-style probe: proves whether the editor layer rules are really live
+    // in the renderer instead of guessing from a screenshot.
+    function probeHeader() {
+      try {
+        const button = document.querySelector('.dide-toggle')
+        if (!button) {
+          report('header-probe', 'no-button')
+          return
+        }
+        const box = button.parentElement
+        const chain = []
+        let node = box
+        for (let depth = 0; depth < 3 && node; depth += 1) {
+          const style = window.getComputedStyle(node)
+          chain.push({
+            d: depth,
+            cls: String(node.className).slice(0, 44),
+            ox: style.overflowX,
+            sw: node.scrollWidth,
+            cw: node.clientWidth,
+            bg: style.backgroundImage.slice(0, 48),
+            sh: style.boxShadow.slice(0, 48),
+            mask: String(style.maskImage || style.webkitMaskImage || '').slice(0, 32),
+          })
+          node = node.parentElement
+        }
+        const siblings = Array.from(box ? box.children : []).map((child) => {
+          const style = window.getComputedStyle(child)
+          const rect = child.getBoundingClientRect()
+          return {
+            cls: String(child.className).slice(0, 34),
+            w: Math.round(rect.width),
+            x: Math.round(rect.left),
+            bg: style.backgroundImage.slice(0, 40),
+            sh: style.boxShadow.slice(0, 40),
+            bf: style.backdropFilter || style.webkitBackdropFilter || '',
+          }
+        })
+        const rect = button.getBoundingClientRect()
+        const offsets = [[8, -4], [24, -2], [44, 2], [10, 12], [30, 8], [-14, -2]]
+        const points = offsets.map((pair) => {
+          const x = Math.round(rect.right + pair[0])
+          const y = Math.round(rect.top + pair[1])
+          const hit = document.elementFromPoint(x, y)
+          if (!hit) return { x: x, y: y, hit: 'none' }
+          const style = window.getComputedStyle(hit)
+          return {
+            x: x,
+            y: y,
+            tag: hit.tagName.toLowerCase(),
+            cls: String(hit.className).slice(0, 40),
+            bgc: style.backgroundColor,
+            bgi: style.backgroundImage.slice(0, 40),
+            sh: style.boxShadow.slice(0, 40),
+            op: style.opacity,
+          }
+        })
+        report('header-probe', JSON.stringify({ chain: chain, siblings: siblings, points: points }))
+      } catch (error) {
+        report('header-probe-failed', String(error && error.message ? error.message : error))
+      }
+    }
+
+    function probeStyles() {
+      const info = {}
+      for (const selector of ['.dide-edit-wrap', '.dide-code', '.dide-hl', '.dide-textarea']) {
+        const node = document.querySelector(selector)
+        if (!node) {
+          info[selector] = 'absent'
+          continue
+        }
+        const cs = window.getComputedStyle(node)
+        const box = node.getBoundingClientRect()
+        info[selector] = [
+          node.tagName.toLowerCase(),
+          cs.display,
+          cs.position,
+          Math.round(box.width) + 'x' + Math.round(box.height),
+          cs.fontSize,
+          cs.webkitTextFillColor || cs.color,
+        ].join('|')
+      }
+      let rules = 0
+      let hit = 0
+      for (const sheet of Array.from(document.styleSheets || [])) {
+        try {
+          const list = Array.from(sheet.cssRules || [])
+          rules += list.length
+          for (const rule of list) {
+            if (rule.selectorText && rule.selectorText.indexOf('.dide-code') >= 0) hit += 1
+          }
+        } catch {
+          /* cross-origin sheet */
+        }
+      }
+      report('probe', JSON.stringify({ theme: readTheme(), rules: rules, dideCodeRules: hit, info: info }))
+    }
+
+    function rectOf(selector) {
+      const node = document.querySelector(selector)
+      if (!node) return null
+      const box = node.getBoundingClientRect()
+      return [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)]
+    }
+
+    // Numbers instead of a screenshot: the panes, the relocated conversation and
+    // the highlight overlay are measured and posted to the host log.
+    // Walks the moved transcript and reports every element that could own the
+    // scroll position, so streaming-scroll bugs are diagnosed from numbers.
+    function scrollerChain() {
+      const chain = []
+      const host = document.querySelector('[data-dsh-ide-moved="content"]')
+      if (host) {
+        const inner = Array.from(host.querySelectorAll('*')).slice(0, 160)
+        for (const kid of inner) {
+          const cs = window.getComputedStyle(kid)
+          if (kid.scrollHeight > kid.clientHeight + 1 || cs.overflowY !== 'visible' || kid.getAttribute('data-conversation-scroll') !== null) {
+            const cls = String(kid.className || '').split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+            chain.push(
+              kid.tagName.toLowerCase() + (cls ? '.' + cls : '') +
+              (kid.getAttribute('data-conversation-scroll') !== null ? '[scroll]' : '') +
+              ' c' + Math.round(kid.clientHeight) + '/s' + Math.round(kid.scrollHeight) +
+              ' ov' + cs.overflowY,
+            )
+          }
+          if (chain.length >= 8) break
+        }
+      }
+      let node = document.querySelector('[data-dsh-ide-moved="content"]')
+      const pick = (el) => {
+        const cs = window.getComputedStyle(el)
+        const cls = String(el.className || '').split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+        return (
+          el.tagName.toLowerCase() + (cls ? '.' + cls : '') +
+          ' c' + Math.round(el.clientHeight) + '/s' + Math.round(el.scrollHeight) +
+          ' top' + Math.round(el.scrollTop) +
+          ' ov' + cs.overflowY + ' pb' + cs.paddingBottom + ' pos' + cs.position
+        )
+      }
+      for (let depth = 0; node && depth < 4; depth += 1) {
+        chain.push(pick(node))
+        const child = Array.from(node.children || []).find((kid) => {
+          const cs = window.getComputedStyle(kid)
+          return kid.clientHeight > 0 && (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || kid.getAttribute('data-conversation-scroll') !== null)
+        })
+        node = child || null
+      }
+      return chain
+    }
+
+    function boxOf(selector) {
+      const el = document.querySelector(selector)
+      if (!el) return null
+      const box = el.getBoundingClientRect()
+      const cs = window.getComputedStyle(el)
+      return [
+        Math.round(box.x),
+        Math.round(box.y),
+        Math.round(box.width),
+        Math.round(box.height),
+        cs.display + '/' + cs.flexWrap,
+      ].join(',')
+    }
+
+    function measureLayout() {
+      const out = {
+        win: [window.innerWidth, window.innerHeight],
+        root: rectOf('.dide-root'),
+        left: rectOf('.dide-pane-left'),
+        mid: rectOf('.dide-pane-mid'),
+        right: rectOf('.dide-pane-right'),
+        chat: rectOf('[data-dsh-ide-moved="content"]'),
+        scroll: rectOf('[data-conversation-scroll]'),
+        composer: rectOf('[data-composer-seat]'),
+        hl: rectOf('.dide-hl'),
+        hlline: rectOf('.dide-hl-line'),
+        ta: rectOf('.dide-textarea'),
+        gutter: rectOf('.dide-gutter'),
+        status: rectOf('.dide-status'),
+        toggle: rectOf('[aria-label^="IDE 模式"]'),
+        toggleBg: bgOf('[aria-label^="IDE 模式"]'),
+        chipBg: bgOf('[class*="headerActions"] > *'),
+        moreBg: bgOf('[class*="headerMenuButton"]'),
+        scrollers: scrollerChain(),
+        tabs: boxOf('.dide-tabs'),
+        actions: boxOf('.dide-tabs-actions'),
+        find: boxOf('.dide-find'),
+        findInput: boxOf('.dide-find-input'),
+        minimap: boxOf('.dide-minimap'),
+      }
+      report('measure', JSON.stringify(out))
+      return out
+    }
+
+    function ChatPane({ contentRef, composerRef }) {
+      return h(
+        'div',
+        { className: 'dide-chat' },
+        h('div', { className: 'dide-chat-body', ref: contentRef }),
+        h('div', { className: 'dide-chat-foot', ref: composerRef }),
+      )
+    }
+
+    function Resizer({ side }) {
+      const readWidth = () => uiStore.get()[side]
+      const write = (value) => {
+        uiStore.set({ [side]: clampWidth(side, value) })
+        persistLayout()
+      }
+      const onPointerDown = (event) => {
+        if (event.button !== undefined && event.button !== 0) return
+        event.preventDefault()
+        const startX = event.clientX
+        const start = readWidth()
+        const move = (moveEvent) => {
+          const delta = moveEvent.clientX - startX
+          uiStore.set({ [side]: clampWidth(side, side === 'left' ? start + delta : start - delta) })
+        }
+        const up = () => {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+          persistLayout()
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }
+      return h(
+        'div',
+        {
+          className: 'dide-resizer dide-resizer-' + side,
+          title: (side === 'left' ? '拖拽调整文件树宽度' : '拖拽调整会话宽度') + '，双击复位',
+          onPointerDown,
+          onDoubleClick: () => write(side === 'left' ? DEFAULT_LEFT : DEFAULT_RIGHT),
+        },
+        h('span', { className: 'dide-resizer-grip' }),
+      )
+    }
+
+    const LANG_NAMES = {
+      js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', jsx: 'JavaScript',
+      ts: 'TypeScript', tsx: 'TypeScript', json: 'JSON', md: 'Markdown',
+      html: 'HTML', htm: 'HTML', css: 'CSS', scss: 'SCSS', less: 'Less',
+      py: 'Python', sh: 'Shell', bash: 'Shell', ps1: 'PowerShell',
+      yml: 'YAML', yaml: 'YAML', toml: 'TOML', rs: 'Rust', go: 'Go',
+      java: 'Java', c: 'C', h: 'C', cpp: 'C++', cc: 'C++', hpp: 'C++',
+      sql: 'SQL', xml: 'XML', svg: 'SVG', vue: 'Vue', txt: '纯文本',
+    }
+
+    function langName(filePath) {
+      const ext = extOf(filePath || '')
+      return LANG_NAMES[ext] || (ext ? ext.toUpperCase() : '纯文本')
+    }
+
+    // Caret position drives the status bar, so it is tracked outside the editor
+    // component to keep re-renders cheap.
+    function updateCaret(node, text) {
+      if (!node) return
+      const at = typeof node.selectionStart === 'number' ? node.selectionStart : 0
+      const before = text.slice(0, at)
+      const line = before.split('\n').length
+      const col = at - before.lastIndexOf('\n')
+      const end = typeof node.selectionEnd === 'number' ? node.selectionEnd : at
+      const sel = Math.abs(end - at)
+      const prev = caretStore.get()
+      if (prev.line !== line || prev.col !== col || prev.sel !== sel) caretStore.set({ line, col, sel })
+    }
+
+    /* A deliberately small markdown renderer: headings, fenced code, lists,
+       quotes, rules, tables and the inline spans a note actually uses. */
+    function renderInline(text, keyPrefix, blocks) {
+      const nodes = []
+      const pattern = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\(([^)\s]+)\)/g
+      let cursor = 0
+      let hit = pattern.exec(text)
+      let index = 0
+      const push = (node) => nodes.push(node)
+      while (hit) {
+        if (hit.index > cursor) push(text.slice(cursor, hit.index))
+        const key = keyPrefix + '-' + index++
+        if (hit[1] !== undefined) push(h('code', { key: key }, hit[1]))
+        else if (hit[2] !== undefined) push(h('strong', { key: key }, hit[2]))
+        else if (hit[3] !== undefined) push(h('em', { key: key }, hit[3]))
+        else if (hit[4] !== undefined) push(h('a', { key: key, href: hit[5], target: '_blank', rel: 'noreferrer' }, hit[4]))
+        cursor = hit.index + hit[0].length
+        hit = pattern.exec(text)
+      }
+      if (cursor < text.length) push(text.slice(cursor))
+      return nodes.length ? nodes : [text]
+    }
+
+    function renderMarkdown(text) {
+      const lines = String(text || '').split('\n')
+      const blocks = []
+      let index = 0
+      let key = 0
+      const nextKey = () => 'md' + key++
+
+      while (index < lines.length) {
+        const line = lines[index]
+
+        if (/^```/.test(line)) {
+          const body = []
+          index += 1
+          while (index < lines.length && !/^```/.test(lines[index])) {
+            body.push(lines[index])
+            index += 1
+          }
+          index += 1
+          blocks.push(h('pre', { key: nextKey() }, h('code', null, body.join('\n'))))
+          continue
+        }
+
+        const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+        if (heading) {
+          const level = Math.min(6, heading[1].length)
+          blocks.push(h('h' + level, { key: nextKey() }, renderInline(heading[2], 'h' + key, blocks)))
+          index += 1
+          continue
+        }
+
+        if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+          blocks.push(h('hr', { key: nextKey() }))
+          index += 1
+          continue
+        }
+
+        if (/^\s*\|/.test(line) && index + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[index + 1])) {
+          const header = line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim())
+          index += 2
+          const rows = []
+          while (index < lines.length && /^\s*\|/.test(lines[index])) {
+            rows.push(lines[index].trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim()))
+            index += 1
+          }
+          blocks.push(
+            h(
+              'table',
+              { key: nextKey() },
+              h('thead', null, h('tr', null, header.map((cell, cellIndex) => h('th', { key: 'th' + cellIndex }, renderInline(cell, 'th' + key, blocks))))),
+              h('tbody', null, rows.map((row, rowIndex) =>
+                h('tr', { key: 'tr' + rowIndex }, row.map((cell, cellIndex) => h('td', { key: 'td' + cellIndex }, renderInline(cell, 'td' + key, blocks)))),
+              )),
+            ),
+          )
+          continue
+        }
+
+        if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+          const ordered = /^\s*\d+[.)]\s+/.test(line)
+          const items = []
+          while (index < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[index])) {
+            const body = lines[index].replace(/^\s*([-*+]|\d+[.)])\s+/, '')
+            items.push(h('li', { key: nextKey() }, renderInline(body, 'li' + key, blocks)))
+            index += 1
+          }
+          blocks.push(h(ordered ? 'ol' : 'ul', { key: nextKey() }, items))
+          continue
+        }
+
+        if (/^\s*>/.test(line)) {
+          const body = []
+          while (index < lines.length && /^\s*>/.test(lines[index])) {
+            body.push(lines[index].replace(/^\s*>\s?/, ''))
+            index += 1
+          }
+          blocks.push(h('blockquote', { key: nextKey() }, renderInline(body.join(' '), 'bq' + key, blocks)))
+          continue
+        }
+
+        if (!line.trim()) {
+          index += 1
+          continue
+        }
+
+        const paragraph = []
+        while (index < lines.length && lines[index].trim() && !/^(#{1,6}\s|```|\s*\||\s*>|\s*([-*+]|\d+[.)])\s+)/.test(lines[index])) {
+          paragraph.push(lines[index])
+          index += 1
+        }
+        if (!paragraph.length) paragraph.push(lines[index++])
+        blocks.push(h('p', { key: nextKey() }, renderInline(paragraph.join(' '), 'p' + key, blocks)))
+      }
+
+      return blocks
+    }
+
+    function countLines(text) {
+      if (!text) return 0
+      return text.split('\n').length
+    }
+
+    function StatusBar() {
+      const ui = useStore(uiStore)
+      const editor = useStore(editorStore)
+      const caret = useStore(caretStore)
+      const build = useStore(revStore)
+      const tab = editor.tabs.find((item) => item.path === editor.active) || null
+      const text = tab ? tab.text || '' : ''
+      const info = tab
+        ? {
+            left: [
+              '行 ' + caret.line + '，列 ' + caret.col,
+              '共 ' + countLines(text) + ' 行',
+              text.length + ' 字符',
+              caret.sel ? '选中 ' + caret.sel : '',
+            ].filter(Boolean),
+            right: [
+              tab.kind === 'image' ? '图片' : langName(tab.path),
+              tab.kind === 'image' ? Math.round((tab.size || 0) / 1024) + ' KB' : 'UTF-8',
+              '空格: 2',
+              tab.mode === 'preview' ? '预览' : '编辑',
+              isDirty(tab) ? '未保存' : '',
+              build.rev ? 'rev ' + build.rev : '',
+            ].filter(Boolean),
+          }
+        : { left: ['未打开文件'], right: build.rev ? ['rev ' + build.rev] : [] }
+      const left = info.left
+      const right = info.right
+      const group = (items, keyPrefix, className) =>
+        h(
+          'div',
+          { className: className || 'dide-status-group' },
+          items.map((item, index) =>
+            h(
+              'span',
+              { key: keyPrefix + index, className: 'dide-status-item' },
+              index ? h('span', { className: 'dide-status-sep' }, '·') : null,
+              h('span', null, item),
+            ),
+          ),
+        )
+      return h(
+        'div',
+        { className: 'dide-status' },
+        group(left, 'l'),
+        h('span', { className: 'dide-status-spacer' }),
+        ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? '处理中…' : ui.message) : null,
+        group(right, 'r', 'dide-status-group dide-status-group-right'),
+      )
+    }
+
+    function IdeShell() {
+      const ui = useStore(uiStore)
+      const contentRef = React.useRef(null)
+      const composerRef = React.useRef(null)
+      const refsRef = React.useRef({})
+      refsRef.current.content = contentRef
+      refsRef.current.composer = composerRef
+      useChatRelocation(ui.open, ui.sessionId, refsRef)
+      const active = activeTab()
+      const crumb = (active && active.path) || ui.root || ''
+      const [theme, setTheme] = React.useState(readTheme)
+
+      currentTheme = theme
+
+      React.useEffect(() => {
+        const timer = window.setInterval(() => {
+          const next = readTheme()
+          setTheme((prev) => (prev === next ? prev : next))
+        }, 1500)
+        return () => window.clearInterval(timer)
+      }, [])
+
+      React.useEffect(() => {
+        if (!ui.open || !DEBUG) return undefined
+        const timer = window.setTimeout(measureLayout, 1500)
+        const probeTimer = window.setTimeout(probeStyles, 2200)
+        return () => {
+          window.clearTimeout(timer)
+          window.clearTimeout(probeTimer)
+        }
+      }, [ui.open])
+
+      React.useEffect(() => {
+        if (!ui.open) return undefined
+        const onKey = (event) => {
+          // Esc used to close the whole mode, which made an accidental keypress
+          // look like the IDE "disappeared". Closing is now explicit only.
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            const active = activeTab()
+            if (active) {
+              event.preventDefault()
+              void saveTab(active.path)
+            }
+          }
+          if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === 'r') {
+            event.preventDefault()
+            window.location.reload()
+            return
+          }
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+            event.preventDefault()
+            findStore.set({ open: true })
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        return () => window.removeEventListener('keydown', onKey, true)
+      }, [ui.open])
+
+      if (!ui.open) return null
+
+      return h(
+        'div',
+        { className: 'dide-root', 'data-dide-theme': theme },
+        h(
+          'div',
+          { className: 'dide-topbar' },
+          h('span', { className: 'dide-brand' }, 'IDE'),
+          h('span', { className: 'dide-crumb', title: crumb }, crumb),
+          h('span', { className: 'dide-topbar-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn',
+              title: '重载客户端以加载最新代码（Ctrl+Alt+R）；IDE 会自动回到打开状态',
+              onClick: () => window.location.reload(),
+            },
+            '重载',
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'dide-top-btn dide-top-btn-close', onClick: () => closeIde() },
+            '退出 IDE',
+            h('kbd', { className: 'dide-kbd' }, 'Esc'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-main' },
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: ui.left + 'px' } }, h(FilePane)),
+          h(Resizer, { side: 'left' }),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
+          h(Resizer, { side: 'right' }),
+          h(
+            'div',
+            { className: 'dide-pane dide-pane-right', style: { width: (Number(ui.right) || DEFAULT_RIGHT) + 'px' } },
+            h(ChatPane, { contentRef, composerRef }),
+          ),
+        ),
+      )
+    }
+
+    /* -------------------------------------------------------------------- css */
+
+    const CSS = `
+/* Local palette layer: every value comes from a real app token (see the Theme
+   inspect provider), with color-mix only where a derived shade is needed, so
+   light and dark themes both work. */
+.dide-root,.dide-toggle{
+  --dide-accent:var(--dsw-alias-brand-primary,#4c8dff);
+  --dide-label:var(--dsw-alias-label-primary,#e8eaed);
+  --dide-label-2:var(--dsw-alias-label-secondary,#b9bec7);
+  --dide-label-3:color-mix(in srgb,var(--dsw-alias-label-secondary,#b9bec7) 76%,transparent);
+  --dide-ink-1:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 72%,transparent);
+  --dide-ink-2:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 46%,transparent);
+  --dide-ink-3:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 28%,transparent);
+  --dide-ink-4:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 15%,transparent);
+  --dide-plate:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 4%,transparent);
+  --dide-border:var(--dide-ink-4);
+  --dide-border-2:var(--dide-ink-3);
+  --dide-surface:var(--dsw-alias-bg-layer-1,#1a1d23);
+  --dide-surface-2:var(--dsw-alias-bg-layer-2,#15181d);
+  --dide-hover:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 6%,transparent);
+  --dide-hover-2:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 11%,transparent)
+}
+.dide-root{--dide-check:rgba(127,127,127,.10);
+  /* One shared palette for the right-hand chrome: the minimap strip, its
+     viewport box and the custom scrollbar read the same values, and both strips
+     stay transparent so the editor background shows through with no divider. */
+  --dide-rail-line:var(--dide-ink-4);
+  --dide-rail-fill:rgba(226,230,236,.10);--dide-rail-edge:rgba(226,230,236,.22);
+  --dide-rail-fill-live:rgba(226,230,236,.18);--dide-rail-edge-live:rgba(226,230,236,.30);
+  --dide-mono:'Cascadia Code','Cascadia Mono',Consolas,'Microsoft YaHei','Microsoft YaHei UI','PingFang SC',monospace;
+  position:fixed;inset:var(--dsh-windows-titlebar-height,0px) 0 0 0;z-index:60;display:flex;flex-direction:column;
+  background:var(--dsw-alias-bg-base,#101216);color:var(--dide-label);font-family:inherit;font-size:13px;line-height:1.5;
+  -webkit-font-smoothing:antialiased}
+.dide-topbar{display:flex;align-items:center;gap:9px;padding:0 10px 0 12px;height:34px;flex:none;
+  border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2)}
+.dide-brand{font-weight:600;font-size:11.5px;letter-spacing:.6px;color:var(--dide-label);
+  padding:2px 6px;border-radius:5px;background:var(--dide-hover)}
+.dide-crumb{color:var(--dide-label-3);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%;
+  font-variant-numeric:tabular-nums}
+.dide-topbar-spacer{flex:1}
+.dide-top-btn{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid var(--dide-border);
+  color:var(--dide-label-2);border-radius:6px;padding:3px 9px;font-size:12px;font-family:inherit;cursor:pointer;line-height:1.35}
+.dide-top-btn:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-top-btn-close:hover{border-color:var(--dide-border-2)}
+.dide-kbd{font:inherit;font-size:10.5px;line-height:1;padding:2px 4px;border-radius:4px;
+  border:1px solid var(--dide-border);color:var(--dide-label-3)}
+.dide-main{flex:1;display:flex;min-height:0}
+.dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
+.dide-pane-left{flex:none;background:var(--dide-surface-2)}
+.dide-pane-mid{flex:1;background:var(--dsw-alias-bg-base,#101216)}
+.dide-pane-right{flex:none;background:var(--dsw-alias-bg-base,#101216)}
+.dide-resizer{flex:none;width:7px;cursor:col-resize;background:transparent;position:relative;flex-shrink:0}
+.dide-resizer-grip{display:block;width:1px;height:100%;margin:0 auto;border-radius:1px;
+  background:var(--dide-border);transition:background .12s ease,width .12s ease}
+.dide-resizer:hover .dide-resizer-grip,.dide-resizer:active .dide-resizer-grip{background:var(--dide-accent);width:2px}
+.dide-find{display:flex;align-items:center;gap:8px;flex:none;width:100%;box-sizing:border-box;padding:5px 10px;
+  border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2)}
+.dide-find-input{flex:1 1 240px;width:auto;min-width:80px;padding:4px 8px;border-radius:5px;font-size:12px;font-family:inherit;
+  border:1px solid var(--dide-border);background:transparent;outline:none;color:var(--dide-label)}
+.dide-find-input:focus{border-color:var(--dide-accent)}
+.dide-find-count{font-size:11.5px;color:var(--dide-label-3);min-width:46px;text-align:right;font-variant-numeric:tabular-nums}
+.dide-find-case{display:inline-flex;align-items:center;gap:3px;font-size:11px;cursor:pointer;color:var(--dide-label-3)}
+.dide-find-case input{margin:0}
+.dide-mark{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e6b450) 34%,transparent);color:inherit;border-radius:2px}
+button[title^="上一个"] .dide-icon{transform:rotate(-90deg)}
+button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
+.dide-files{display:flex;flex-direction:column;min-height:0;flex:1;position:relative}
+.dide-files-head{display:flex;align-items:center;gap:2px;padding:7px 8px 5px 10px}
+.dide-files-title{font-weight:600;font-size:11.5px;letter-spacing:.3px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;flex:1;color:var(--dide-label-2);text-transform:none}
+.dide-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:none;border-radius:5px;
+  background:transparent;color:var(--dide-label-3);cursor:pointer}
+.dide-icon-btn:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-icon-btn-on{color:var(--dide-accent)}
+.dide-icon-btn-strong{color:var(--dide-accent)}
+.dide-search-box{display:flex;align-items:center;gap:6px;margin:0 8px 6px;padding:4px 8px;border-radius:6px;
+  border:1px solid var(--dide-border);color:var(--dide-label-3)}
+.dide-search-box:focus-within{border-color:var(--dide-accent)}
+.dide-search-input{flex:1;min-width:0;background:transparent;border:none;outline:none;color:var(--dide-label);font-size:12px;font-family:inherit}
+.dide-search-input::placeholder{color:var(--dide-label-3)}
+.dide-tree{flex:1;overflow:auto;padding:2px 6px 12px}
+.dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
+.dide-row:hover{background:var(--dide-hover)}
+.dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
+.dide-row-active .dide-row-name{color:var(--dide-label)}
+.dide-caret{display:inline-flex;transition:transform .12s ease;color:var(--dide-label-3)}
+.dide-caret-open{transform:rotate(90deg)}
+.dide-caret-hidden{visibility:hidden}
+.dide-row-icon{display:inline-flex;color:var(--dide-label-3)}
+.dide-row-name{overflow:hidden;text-overflow:ellipsis;font-size:12.5px;color:var(--dide-label-2)}
+.dide-row-loading{color:var(--dide-label-3)}
+.dide-search-results{position:absolute;inset:0;top:68px;background:var(--dide-surface-2);overflow:auto;padding:6px}
+.dide-search-meta{font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px}
+.dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
+.dide-hit:hover{background:var(--dide-hover)}
+.dide-hit-path{font-size:12px;color:var(--dide-accent)}
+.dide-hit-line{font-size:11px;color:var(--dide-label-3)}
+.dide-hit-text{font-family:var(--dide-mono);font-size:11.5px;color:var(--dide-label-2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-editor{display:flex;flex-direction:column;min-height:0;flex:1}
+.dide-tabs-row{display:flex;align-items:center;flex:none;flex-wrap:nowrap;overflow:hidden;
+  border-bottom:1px solid var(--dide-border)}
+.dide-tabs{display:flex;align-items:center;gap:2px;min-height:34px;padding:0 6px;flex:1;min-width:0;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+.dide-tabs::-webkit-scrollbar{height:0}
+.dide-tab{display:flex;align-items:center;gap:5px;padding:4px 6px 4px 8px;border-radius:6px 6px 0 0;cursor:pointer;
+  color:var(--dide-label-2);font-size:12.5px;max-width:220px;border:1px solid transparent;border-bottom:none}
+.dide-tab:hover{background:var(--dide-hover)}
+.dide-tab-active{background:var(--dide-hover);color:var(--dide-label);border-color:var(--dide-border)}
+.dide-tab-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dide-dirty-dot{width:6px;height:6px;border-radius:50%;background:var(--dide-accent);flex:none}
+.dide-tab-close{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;padding:0;border:none;border-radius:4px;
+  background:transparent;color:inherit;opacity:.55;cursor:pointer}
+.dide-tab-close:hover{opacity:1;background:var(--dide-hover-2)}
+.dide-tabs-actions{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding:0 6px 0 8px;
+  border-left:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
+.dide-edit-wrap{flex:1;display:flex;min-height:0;overflow:hidden}
+.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;
+  font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
+  color:var(--dide-label-3);user-select:none}
+.dide-gutter-line{height:20px}
+.dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
+.dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
+  margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
+  font-family:var(--dide-mono);
+  font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
+.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden}
+.dide-hl::-webkit-scrollbar{width:0;height:0}
+.dide-hl-line{height:20px;white-space:pre}
+.dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
+.dide-banner-quiet{color:var(--dide-label-3)}
+.dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}
+.dide-textarea::selection{background:color-mix(in srgb,var(--dide-accent) 34%,transparent)}
+.dide-preview-wrap{flex:1;min-height:0;overflow:auto}
+.dide-preview{margin:0;padding:8px 12px;font-family:var(--dide-mono);font-size:12.5px;line-height:20px}
+.dide-line{display:flex;gap:12px}
+.dide-ln{flex:none;width:38px;text-align:right;color:var(--dide-label-3);user-select:none}
+.dide-lc{white-space:pre-wrap;word-break:break-word}
+/* VSCode default palettes; the renderer reports which one is live. */
+.dide-root[data-dide-theme="dark"]{
+  --dide-tk-str:#ce9178;--dide-tk-com:#6a9955;--dide-tk-num:#b5cea8;--dide-tk-kw:#c586c0;
+  --dide-tk-fn:#dcdcaa;--dide-tk-tag:#569cd6;--dide-tk-attr:#9cdcfe;--dide-tk-var:#9cdcfe;
+  --dide-rail-fill:rgba(226,230,236,.10);--dide-rail-edge:rgba(226,230,236,.22);
+  --dide-rail-fill-live:rgba(226,230,236,.18);--dide-rail-edge-live:rgba(226,230,236,.30)
+}
+.dide-root[data-dide-theme="light"]{
+  --dide-tk-str:#a31515;--dide-tk-com:#008000;--dide-tk-num:#098658;--dide-tk-kw:#af00db;
+  --dide-tk-fn:#795e26;--dide-tk-tag:#800000;--dide-tk-attr:#e50000;--dide-tk-var:#0070c1;
+  --dide-rail-fill:rgba(60,66,78,.09);--dide-rail-edge:rgba(60,66,78,.22);
+  --dide-rail-fill-live:rgba(60,66,78,.16);--dide-rail-edge-live:rgba(60,66,78,.30)
+}
+.dide-tk-str{color:var(--dide-tk-str)}.dide-tk-com{color:var(--dide-tk-com);font-style:italic}
+.dide-tk-num{color:var(--dide-tk-num)}.dide-tk-kw{color:var(--dide-tk-kw)}
+.dide-tk-fn{color:var(--dide-tk-fn)}.dide-tk-tag{color:var(--dide-tk-tag)}
+.dide-tk-attr{color:var(--dide-tk-attr)}.dide-tk-var{color:var(--dide-tk-var)}
+.dide-chat{display:flex;flex-direction:column;min-height:0;flex:1;position:relative}
+.dide-chat-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;padding-top:2px}
+.dide-chat-foot{flex:none;display:flex;flex-direction:column;min-height:0;
+  border-top:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
+.dide-chat-foot:empty,.dide-chat-body:empty{display:none}
+[data-dsh-ide-moved="content"]{position:relative!important;inset:auto!important;width:100%!important;max-width:100%!important;
+  height:100%!important;max-height:none!important;flex:1 1 auto!important;min-height:0!important;margin:0!important;
+  padding:0!important;border:none!important;border-radius:0!important;box-shadow:none!important;transform:none!important;
+  overflow:auto!important;background:transparent!important}
+[data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow:auto!important}
+[data-dsh-ide-moved="composer"]{position:static!important;inset:auto!important;width:100%!important;max-width:100%!important;
+  height:auto!important;max-height:none!important;min-height:0!important;margin:0!important;border:none!important;
+  box-shadow:none!important;transform:none!important;background:transparent!important}
+.dide-status{display:flex;align-items:center;gap:16px;height:26px;flex:none;padding:0 14px;font-size:11.5px;
+  color:var(--dide-label-3);border-top:1px solid var(--dide-border);background:var(--dide-surface-2);
+  font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
+.dide-status-group{display:flex;align-items:center;gap:14px;overflow:hidden}
+.dide-status-group-right{margin-left:auto}
+.dide-status-item{color:var(--dide-label-3)}
+.dide-status-spacer{flex:1}
+.dide-status-sep{color:var(--dide-border-2);user-select:none}
+.dide-status-strong{color:var(--dide-label-2)}
+.dide-status-msg{color:var(--dide-label-3);overflow:hidden;text-overflow:ellipsis;max-width:220px}
+/* Transparent on purpose: the minimap and the scrollbar share the editor's own
+   background, so no plate tint and no divider between them - the two strips read
+   as one continuous rail, and only their contents (glyphs, box, thumb) show. */
+.dide-minimap{flex:none;width:56px;order:2;position:relative;overflow:hidden;cursor:pointer;touch-action:none;align-self:flex-start;
+  border-left:1px solid var(--dide-rail-line);
+  background:transparent;
+  transition:border-color .2s ease,opacity .5s ease}
+.dide-minimap.is-dim{opacity:.55}
+.dide-minimap:hover{border-left-color:var(--dide-rail-edge)}
+.dide-minimap-canvas{display:block;width:100%;height:100%;touch-action:none}
+.dide-pane-mid,.dide-edit-wrap{min-width:0;overflow:hidden}
+.dide-pane-mid{overflow:visible}
+.dide-editor{position:relative;overflow:visible}
+/* The scrollbar is a flex sibling of the code column, not an absolute overlay:
+   it owns its 10px column, so the rail hugs the pane divider instead of drawing
+   over it, and it reuses the minimap's palette down to the same pixels. */
+.dide-vscroll{position:relative;flex:none;order:3;align-self:stretch;width:10px;
+  background:transparent;border:none;
+  cursor:pointer;touch-action:none;overflow:hidden}
+.dide-vscroll-thumb{position:absolute;left:1px;right:1px;border-radius:4px;
+  background:var(--dide-rail-fill);border:1px solid var(--dide-rail-edge);
+  transition:background .15s ease,border-color .15s ease,opacity .2s ease}
+.dide-vscroll.is-live .dide-vscroll-thumb,.dide-vscroll:hover .dide-vscroll-thumb{
+  background:var(--dide-rail-fill-live);border-color:var(--dide-rail-edge-live)}
+/* The divider hairline sits on the mid pane's edge, so the scrollbar rail ends
+   where the line begins instead of leaving a 3px gap. */
+.dide-resizer-right .dide-resizer-grip{margin:0 auto 0 0}
+.dide-textarea{scrollbar-width:none}
+.dide-textarea::-webkit-scrollbar{width:0;height:0}
+.dide-image-wrap{flex:1;min-height:0;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;
+  background-image:
+    linear-gradient(45deg,var(--dide-check) 25%,transparent 25%,transparent 75%,var(--dide-check) 75%),
+    linear-gradient(45deg,var(--dide-check) 25%,transparent 25%,transparent 75%,var(--dide-check) 75%);
+  background-size:22px 22px;
+  background-position:var(--pan-x,0px) var(--pan-y,0px),calc(var(--pan-x,0px) + 11px) calc(var(--pan-y,0px) + 11px);
+  background-color:var(--dsw-alias-bg-base,transparent)}
+.dide-image{max-width:100%;max-height:100%;object-fit:contain;image-rendering:auto;user-select:none}
+.dide-image-wrap-zoom{align-items:center;justify-content:center;cursor:grab}
+.dide-image-wrap-zoom:active{cursor:grabbing}
+.dide-zoom-bar{position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:2px;padding:3px 4px;
+  border-radius:8px;border:1px solid var(--dide-border);background:var(--dsw-alias-bg-layer-1);box-shadow:0 4px 14px rgba(0,0,0,.14)}
+.dide-zoom-label{min-width:40px;text-align:center;font-size:11.5px;color:var(--dide-label-2);font-variant-numeric:tabular-nums}
+.dide-zoom-fit{padding:2px 7px;border:none;border-radius:5px;background:transparent;color:var(--dide-label-2);
+  font-family:inherit;font-size:11.5px;cursor:pointer}
+.dide-zoom-fit:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-binary{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  color:var(--dide-label-3);background:var(--dsw-alias-bg-base,transparent)}
+.dide-binary svg{width:26px;height:26px;opacity:.6}
+.dide-binary-title{font-size:13px;color:var(--dide-label-2)}
+.dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
+.dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
+.dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}
+.dide-md h1{font-size:1.55em;border-bottom:1px solid var(--dide-border);padding-bottom:6px}
+.dide-md h2{font-size:1.3em;border-bottom:1px solid var(--dide-border);padding-bottom:4px}
+.dide-md h3{font-size:1.12em}.dide-md h4{font-size:1em}
+.dide-md p{margin:8px 0}
+.dide-md ul,.dide-md ol{margin:8px 0;padding-left:22px}
+.dide-md li{margin:3px 0}
+.dide-md blockquote{margin:10px 0;padding:2px 12px;border-left:3px solid var(--dide-border-2);color:var(--dide-label-2)}
+.dide-md hr{border:none;border-top:1px solid var(--dide-border);margin:16px 0}
+.dide-md code{padding:1px 5px;border-radius:4px;background:var(--dide-hover);
+  font-family:var(--dide-mono);font-size:.92em}
+.dide-md pre{margin:10px 0;padding:10px 12px;border-radius:6px;overflow:auto;background:var(--dide-surface-2);
+  border:1px solid var(--dide-border);font-family:var(--dide-mono);
+  font-size:11.5px;line-height:1.6;white-space:pre}
+.dide-md pre code{padding:0;background:transparent;font-size:inherit}
+.dide-md a{color:var(--dide-accent);text-decoration:none}
+.dide-md a:hover{text-decoration:underline}
+.dide-md table{border-collapse:collapse;margin:10px 0;font-size:12px}
+.dide-md th,.dide-md td{border:1px solid var(--dide-border);padding:5px 10px;text-align:left}
+.dide-md th{background:var(--dide-surface-2);font-weight:600}
+.dide-empty{padding:12px;color:var(--dide-label-3);font-size:12px}
+.dide-empty-center{display:flex;align-items:center;justify-content:center;flex:1}
+.dide-banner{padding:4px 12px;font-size:11.5px;color:var(--dsw-alias-state-error-primary,#ff6b6b);
+  border-top:1px solid var(--dide-border)}
+.dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
+  cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
+  border:1px solid var(--dide-border);background:var(--dide-hover);color:var(--dide-label-2);
+  transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
+.dide-toggle:hover{background:var(--dide-hover-2);border-color:var(--dide-border-2);color:var(--dide-label)}
+.dide-toggle:active{transform:translateY(.5px)}
+.dide-toggle:focus-visible{outline:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--dide-accent) 45%,transparent)}
+.dide-toggle-mirror{border-color:transparent;background:transparent}
+.dide-toggle-on{color:var(--dide-accent);border-color:var(--dide-accent);
+  background:color-mix(in srgb,var(--dide-accent) 18%,transparent);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dide-accent) 25%,transparent)}
+.dide-toggle-on:hover{background:color-mix(in srgb,var(--dide-accent) 26%,transparent)}
+.dide-glyph{flex:0 0 auto;display:block}
+.dide-toggle-label{font-weight:500}
+.dide-node{display:block}
+.dide-children{display:block}
+.dide-live-dot{width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+.dide-toggle-float{position:fixed;top:9px;right:14px;z-index:46;height:28px;padding:0 12px 0 10px;border-radius:9px;
+  -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
+  background:var(--dsw-alias-bg-overlay,#1a1d23);border-color:var(--dide-border-2);
+  box-shadow:0 6px 20px color-mix(in srgb,#000 30%,transparent)}
+`
+
+    function injectCss(ctx) {
+      // `ctx.styles` throws unless the service is declared in `inject`; `get()`
+      // is safe either way, so the styles service is only used when present.
+      let styles = null
+      try {
+        styles = typeof ctx.get === 'function' ? ctx.get('styles') : null
+      } catch {
+        styles = null
+      }
+      if (styles && typeof styles.insert === 'function') {
+        try {
+          styles.insert(CSS)
+          return
+        } catch {
+          /* fall through to a plain style tag */
+        }
+      }
+      if (document.getElementById('dsh-ide-styles')) return
+      const style = document.createElement('style')
+      style.id = 'dsh-ide-styles'
+      style.textContent = CSS
+      document.head.appendChild(style)
+    }
+
+    /* ------------------------------------------------------------------ apply */
+
+    return {
+      name: 'dsh-ide',
+      // Only `slots` is a real client service; `styles` is not provided in the
+      // renderer (injecting it would leave the fiber pending forever), so the
+      // stylesheet goes in through a plain <style> tag unless `styles` shows up.
+      inject: ['slots'],
+      apply(ctx) {
+        try {
+          report('apply-enter')
+          injectCss(ctx)
+          report('css-ok')
+
+          ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register({ name: 'shell.overlay', id: 'dsh-ide-shell', order: 20 }, guard(IdeShell)),
+          )
+          report('slot-shell-ok')
+
+          // Fallback pill in the top-right corner, shown only while the header
+          // seat has not rendered its own button.
+          ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register({ name: 'shell.overlay', id: 'dsh-ide-launcher', order: 21 }, guard(IdeLauncher)),
+          )
+          report('slot-launcher-ok')
+
+          // The utilities list renders immediately before the shipped "更多操作"
+          // button, so a last-ordered utility lands directly to its left.
+          ctx.slots.inject('conversation.session.header.utilities', () =>
+            ctx.slots.register(
+              { name: 'conversation.session.header.utilities', id: 'dsh-ide-toggle', order: 999 },
+              guard(IdeToggle),
+            ),
+          )
+          report('slot-toggle-ok')
+
+          // Console escape hatch, so the IDE is reachable even if a host build
+          // renames the header seat.
+          if (typeof window !== 'undefined') {
+            window.__dshIde = {
+              open: (sessionId) => openIde(sessionId),
+              close: () => closeIde(),
+              state: () => uiStore.get(),
+              measure: () => measureLayout(),
+            }
+          }
+
+          const onKey = (event) => {
+            if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'i') {
+              event.preventDefault()
+              if (uiStore.get().open) closeIde()
+              else void openIde()
+            }
+          }
+          if (typeof window !== 'undefined') {
+            window.addEventListener('keydown', onKey, true)
+            ctx.effect(() => () => window.removeEventListener('keydown', onKey, true))
+          }
+          // Build watcher: the status bar must say which bundle this page really
+          // loaded, and a newer build on disk is announced instead of applied.
+          // Auto-reloading here threw away every unsaved tab, so it is gone: the
+          // top-bar "重载" button is the only way to swap builds.
+          if (typeof window !== 'undefined' && typeof performance !== 'undefined') {
+            let loadedRev = null
+            try {
+              for (const entry of performance.getEntriesByType('resource')) {
+                const name = String((entry && entry.name) || '')
+                if (!name.includes('dsh-ide/client.js')) continue
+                const match = /[?&]rev=([^&,]+)/.exec(name)
+                if (match) {
+                  loadedRev = match[1]
+                  break
+                }
+              }
+            } catch {
+              loadedRev = null
+            }
+            {
+              // The boot manifest may batch this bundle into
+              // plugins/??a.js,b.js&rev=…, so the URL cannot be trusted to
+              // carry our revision: fall back to the first revision observed.
+              let seen = null
+              const check = () => {
+                fetch('/dsh-ide/fs/rev', { cache: 'no-store' })
+                  .then((response) => (response.ok ? response.json() : null))
+                  .then((data) => {
+                    const rev = data && data.rev
+                    if (!rev) return
+                    const short = rev.slice(0, 8)
+                    if (seen === null) {
+                      seen = short
+                      revStore.set({ rev: String(loadedRev || short).slice(0, 8) })
+                      return
+                    }
+                    if (short === seen) return
+                    seen = short
+                    if (uiStore.get().open) uiStore.set({ message: '有新构建 ' + short + '，点右上角「重载」生效' })
+                  })
+                  .catch(() => {})
+              }
+              const timer = window.setInterval(check, 5000)
+              const onFocus = () => check()
+              window.addEventListener('focus', onFocus)
+              ctx.effect(() => () => {
+                window.clearInterval(timer)
+                window.removeEventListener('focus', onFocus)
+              })
+              check()
+            }
+          }
+
+          report('apply-done')
+          if (DEBUG) window.setTimeout(probeHeader, 2500)
+        } catch (error) {
+          report('apply-failed', error)
+          throw error
+        }
+      },
+    }
+  },
+})

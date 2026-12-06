@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "IDE 模式",
+    "description": "左侧文件树、中间编辑器、右侧 DSH 会话三栏并列。",
+    "detail": "docs/DETAIL.md"
+  }
+}

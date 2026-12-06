@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "IDE mode",
+    "description": "File tree, editor and the live session side by side.",
+    "detail": "docs/DETAIL.md"
+  }
+}
