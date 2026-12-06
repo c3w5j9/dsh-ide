@@ -1223,21 +1223,32 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         let stopped = false
         const moved = new Map()
-        // Reparenting can drop a scrollTop, so the region's position is read back
-        // before the move and written after (only for the very same node).
-        const readScroll = (node) => ({
-          top: node.scrollTop,
-          inner: [...node.querySelectorAll('[data-conversation-scroll]')].map((el) => el.scrollTop),
-        })
+        // Reparenting can drop a scrollTop. Positions are sampled from real
+        // scroll events (never at detach time, where a fresh mount may already
+        // have reset them to 0) and written back after the move, with retries so
+        // a late layout pass cannot leave the pane at the top.
+        const readScroll = (node) => {
+          const snapshot = new Map()
+          const all = [node, ...node.querySelectorAll('*')]
+          for (const el of all) {
+            if (el.scrollTop > 0) snapshot.set(el, el.scrollTop)
+          }
+          return snapshot
+        }
         const writeScroll = (node) => {
           const saved = chatScroll.get(node)
-          if (!saved) return
-          chatScroll.delete(node)
-          node.scrollTop = saved.top
-          const inner = [...node.querySelectorAll('[data-conversation-scroll]')]
-          inner.forEach((el, index) => {
-            if (typeof saved.inner[index] === 'number') el.scrollTop = saved.inner[index]
-          })
+          if (!saved || !saved.size) return
+          const apply = () => {
+            for (const [el, top] of saved) {
+              if (el !== node && !node.contains(el)) continue
+              if (Math.abs(el.scrollTop - top) < 2) continue
+              el.scrollTop = top
+            }
+          }
+          apply()
+          window.requestAnimationFrame(apply)
+          window.setTimeout(apply, 120)
+          window.setTimeout(apply, 420)
         }
 
         const slotOf = (target) => {
@@ -1249,7 +1260,8 @@ window.__ModuleLoader__.load({
         const detach = (target) => {
           const entry = moved.get(target.key)
           if (!entry) return
-          chatScroll.set(entry.node, readScroll(entry.node))
+          if (entry.onScroll) entry.node.removeEventListener('scroll', entry.onScroll, true)
+          if (entry.cancel) entry.cancel()
           moved.delete(target.key)
           try {
             entry.node.removeAttribute('data-dsh-ide-moved')
@@ -1272,8 +1284,32 @@ window.__ModuleLoader__.load({
           const placeholder = document.createComment('dsh-ide-' + target.key)
           parent.insertBefore(placeholder, node)
           node.setAttribute('data-dsh-ide-moved', target.key)
+          // First open has no history: remember where the app itself was
+          // scrolled before the reparent, then replay it after the move.
+          const before = readScroll(node)
+          if (before.size) chatScroll.set(node, before)
           slot.appendChild(node)
-          moved.set(target.key, { node, placeholder })
+          // Track the real scroll positions from the element's own scroll events
+          // (capture phase sees inner scrollers too), so a remount restores the
+          // last place the user actually read.
+          let frame = 0
+          const onScroll = () => {
+            if (frame) return
+            frame = window.requestAnimationFrame(() => {
+              frame = 0
+              const snapshot = readScroll(node)
+              if (snapshot.size) chatScroll.set(node, snapshot)
+            })
+          }
+          node.addEventListener('scroll', onScroll, true)
+          moved.set(target.key, {
+            node,
+            placeholder,
+            onScroll,
+            cancel: () => {
+              if (frame) window.cancelAnimationFrame(frame)
+            },
+          })
           writeScroll(node)
           report('chat-attached', target.key + ' ' + describeEl(node))
           return true
