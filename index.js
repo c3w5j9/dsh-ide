@@ -209,13 +209,35 @@ async function walkFiles(root, out, depth) {
   }
 }
 
-async function searchIn(root, query, limit) {
-  const needle = query.toLowerCase()
+async function searchIn(root, query, limit, options) {
+  const nameOnly = Boolean(options && options.nameOnly)
+  const caseSensitive = Boolean(options && options.caseSensitive)
+  const regex = Boolean(options && options.regex)
+  let match
+  if (regex) {
+    let pattern
+    try {
+      pattern = new RegExp(query, caseSensitive ? '' : 'i')
+    } catch (error) {
+      throw new Error(`无效的正则表达式：${error instanceof Error ? error.message : String(error)}`)
+    }
+    match = (text) => pattern.test(text)
+  } else if (caseSensitive) {
+    match = (text) => text.includes(query)
+  } else {
+    const needle = query.toLowerCase()
+    match = (text) => text.toLowerCase().includes(needle)
+  }
   const files = []
   await walkFiles(root, files, 0)
   const results = []
   for (const file of files) {
     if (results.length >= limit) break
+    const relative = nodePath.relative(root, file)
+    if (nameOnly) {
+      if (match(relative)) results.push({ path: file, line: 0, text: relative })
+      continue
+    }
     let text
     try {
       text = await fsp.readFile(file, 'utf8')
@@ -225,7 +247,7 @@ async function searchIn(root, query, limit) {
     if (text.includes('\u0000')) continue
     const lines = text.split('\n')
     for (let i = 0; i < lines.length; i += 1) {
-      if (!lines[i].toLowerCase().includes(needle)) continue
+      if (!match(lines[i])) continue
       results.push({ path: file, line: i + 1, text: lines[i].slice(0, 400) })
       if (results.length >= limit) break
     }
@@ -392,7 +414,81 @@ async function handle(ctx, req, res) {
         return
       }
       const limit = Math.min(Number(params.get('limit') ?? 80) || 80, 200)
-      send(res, 200, { ok: true, root, ...(await searchIn(root, query, limit)) })
+      const options = {
+        nameOnly: params.get('mode') === 'name',
+        caseSensitive: params.get('case') === '1',
+        regex: params.get('regex') === '1',
+      }
+      send(res, 200, { ok: true, root, ...(await searchIn(root, query, limit, options)) })
+      return
+    }
+
+    // File index for the quick-open palette (names only, no contents).
+    if (op === 'files') {
+      const root = abs(params.get('root') ?? process.cwd())
+      const found = []
+      await walkFiles(root, found, 0)
+      send(res, 200, {
+        ok: true,
+        root,
+        files: found.map((file) => nodePath.relative(root, file)),
+      })
+      return
+    }
+
+    if (op === 'stat') {
+      const target = abs(params.get('path') ?? '')
+      const stats = await fsp.stat(target)
+      send(res, 200, {
+        ok: true,
+        path: target,
+        version: versionOf(stats),
+        size: stats.size,
+        mtimeMs: Math.round(stats.mtimeMs),
+      })
+      return
+    }
+
+    // Tree mutations: mkdir / create / rename / remove. Every path is checked
+    // against the caller's root exactly like the read ops.
+    if (op === 'mkdir' || op === 'create' || op === 'rename' || op === 'remove') {
+      if (req.method !== 'POST') {
+        send(res, 405, { ok: false, error: 'POST required' })
+        return
+      }
+      const body = await readBody(req)
+      const root = body.root ? abs(body.root) : null
+      const target = abs(body.path ?? '')
+      if (root && !inside(root, target)) {
+        send(res, 403, { ok: false, error: 'outside workspace' })
+        return
+      }
+      if (op === 'mkdir') {
+        await fsp.mkdir(target)
+        send(res, 200, { ok: true, path: target })
+        return
+      }
+      if (op === 'create') {
+        // 'wx' refuses to overwrite an existing file; the UI surfaces the error.
+        const handle = await fsp.open(target, 'wx')
+        await handle.close()
+        send(res, 200, { ok: true, path: target, version: versionOf(await fsp.stat(target)) })
+        return
+      }
+      if (op === 'rename') {
+        const next = abs(body.to ?? '')
+        if (root && !inside(root, next)) {
+          send(res, 403, { ok: false, error: 'outside workspace' })
+          return
+        }
+        await fsp.rename(target, next)
+        send(res, 200, { ok: true, path: next, from: target })
+        return
+      }
+      const stats = await fsp.stat(target)
+      if (stats.isDirectory()) await fsp.rmdir(target)
+      else await fsp.unlink(target)
+      send(res, 200, { ok: true, path: target })
       return
     }
 

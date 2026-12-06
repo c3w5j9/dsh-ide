@@ -947,6 +947,27 @@ Remove-Item $p
 - **会话**：`chatScroll: Map<node,{top,inner[]}>`，`detach()` 记录、`attach()` 回填，且以**节点本身**为键——换会话后是新节点，不会继承上一条对话的位置。
 - **已知边界**：状态只有一个槽位（按 `root` 校验），在两个工作区之间来回切时只保留最后关闭的那个；`sessionStorage` 关窗即弃。
 
+### 16.10 2026-12-06 22:5x · 0.3.0：功能补齐与界面细化
+
+**宿主新增接口**（需要重启 DSH 生效）：`stat`、`files`（快速打开索引）、`mkdir` / `create` / `rename` / `remove`（文件树写操作），以及 `search` 的 `mode=name`、`case=1`、`regex=1` 参数。写操作沿用读写相同的 `root` 围栏，`create` 用 `wx` 打开以免覆盖已有文件，`remove` 对目录只用 `rmdir`（非空就失败）。
+
+**功能**：
+
+| 项 | 实现 |
+| --- | --- |
+| 从对话打开文件 | 注册 `contextMenu.content` key `file`（宿主 `renderSlot('contextMenu.content', {target, dismiss}, {entryKey: target.kind})`），右键交付文件卡片出现「在 IDE 中打开」；跨工作区时先 `openWorkspaceItem` 再 `openFile` |
+| Ctrl+P | `GET /files` 建索引（30 秒缓存，`walkFiles` 上限 4000），客户端子序列打分排序，↑↓/Enter 操作 |
+| 写操作 | 树头部「＋」与行右键菜单；`prompt` 收名字，成功后就地刷新目录、打开新文件、清掉被删/改名文件的标签 |
+| 外部改动 | 3 秒轮询 `GET /stat`：干净的标签 `reloadTab`，脏标签打 `stale` 标记并显示带「重新载入 / 保留」按钮的横幅 |
+| 标签操作 | 中键关闭、HTML5 拖拽重排、右键「关闭 / 关闭其他 / 全部关闭」，退出 IDE 前对脏标签二次确认 |
+| 编辑器 | Enter 继承缩进（遇 `{([` 多缩两格）、`PAIRS` 括号引号配对（有选区时包裹）、`Ctrl+/` 按扩展名选注释符并整块切换 |
+| 搜索 | 三个开关（文件名 / Aa / .\*），结果按文件分组并显示命中数，最近 8 条搜索存 `localStorage` |
+
+**美化**：标签活动态改为主色下划线 + 溢出时右侧 `mask-image` 渐隐；文件树加按扩展名着色的圆点与 `--dide-depth` 缩进引导线；状态栏把「未保存 / 磁盘已变 / 只读 / 预览」做成彩色徽标；拖动分栏时显示跟随光标的宽度数字；引导页补「最近打开」（取自状态快照）。
+
+**注意**：宿主半不热更，`/files`、`/stat` 与写操作在 DSH 重启前会返回 404，客户端已按"失败只提示不崩"处理。
+
+
 
 
 

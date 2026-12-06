@@ -93,7 +93,7 @@ const proxy = new Proxy(base, {
 try {
   mod.apply(proxy)
   console.log('apply OK; registered seats =', JSON.stringify(regs))
-  const expected = ['shell.overlay', 'shell.overlay', 'conversation.session.header.utilities']
+  const expected = ['shell.overlay', 'shell.overlay', 'conversation.session.header.utilities', 'contextMenu.content']
   if (JSON.stringify(regs) !== JSON.stringify(expected)) {
     console.log('SEAT MISMATCH, expected', JSON.stringify(expected))
     process.exit(1)

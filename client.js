@@ -78,7 +78,20 @@ window.__ModuleLoader__.load({
 
     const editorStore = createStore({ tabs: [], active: null })
 
-    const searchStore = createStore({ query: '', results: [], scanning: false, scanned: 0 })
+    const searchStore = createStore({
+      query: '',
+      results: [],
+      scanning: false,
+      scanned: 0,
+      mode: 'content',
+      caseSensitive: false,
+      regex: false,
+      history: readSearchHistory(),
+    })
+
+    // Shared popup menu (tree rows, tabs) and the Ctrl+P palette.
+    const menuStore = createStore({ open: false, x: 0, y: 0, items: [] })
+    const paletteStore = createStore({ open: false, query: '', active: 0, files: [], loading: false })
 
     // Folder picker: browse the disk, then bind the IDE to the chosen directory.
     const pickerStore = createStore({ open: false, path: '', entries: [], loading: false, error: '', busy: false })
@@ -99,6 +112,7 @@ window.__ModuleLoader__.load({
     // IDE state that must survive closing the mode (and a page reload): which
     // workspace, which tabs, which folders were open, where each scroller sat.
     const STATE_KEY = 'dsh-ide:state'
+    const SEARCH_KEY = 'dsh-ide:search-history'
     const editorScroll = new Map()
     // Conversation scroll, keyed by the moved node itself: a re-mounted region
     // from another session must not inherit the previous one's position.
@@ -373,6 +387,33 @@ window.__ModuleLoader__.load({
       })
     }
 
+    let tabDragPath = null
+
+    function reorderTabs(from, to) {
+      if (!from || !to || from === to) return
+      editorStore.set((state) => {
+        const tabs = [...state.tabs]
+        const fromIndex = tabs.findIndex((tab) => tab.path === from)
+        const toIndex = tabs.findIndex((tab) => tab.path === to)
+        if (fromIndex < 0 || toIndex < 0) return {}
+        const [moved] = tabs.splice(fromIndex, 1)
+        tabs.splice(toIndex, 0, moved)
+        return { tabs }
+      })
+    }
+
+    function closeOtherTabs(keepPath) {
+      const dirty = editorStore.get().tabs.filter((tab) => tab.path !== keepPath && isDirty(tab))
+      if (dirty.length && !window.confirm(`${dirty.length} 个标签有未保存的修改，仍要关闭吗？`)) return
+      editorStore.set((state) => ({ tabs: state.tabs.filter((tab) => tab.path === keepPath), active: keepPath }))
+    }
+
+    function closeAllTabs() {
+      const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
+      if (dirty.length && !window.confirm(`${dirty.length} 个标签有未保存的修改，仍要关闭吗？`)) return
+      editorStore.set({ tabs: [], active: null })
+    }
+
     function patchTab(path, patch) {
       editorStore.set((s) => ({
         tabs: s.tabs.map((tab) => (tab.path === path ? { ...tab, ...patch(tab) } : tab)),
@@ -412,6 +453,34 @@ window.__ModuleLoader__.load({
 
     let searchToken = 0
     let searchTimer = 0
+
+    function readSearchHistory() {
+      try {
+        const raw = JSON.parse(window.localStorage.getItem(SEARCH_KEY) || '[]')
+        return Array.isArray(raw) ? raw.filter((item) => typeof item === 'string').slice(0, 8) : []
+      } catch {
+        return []
+      }
+    }
+
+    function rememberSearch(query) {
+      const value = String(query || '').trim()
+      if (value.length < 2) return
+      const next = [value, ...readSearchHistory().filter((item) => item !== value)].slice(0, 8)
+      try {
+        window.localStorage.setItem(SEARCH_KEY, JSON.stringify(next))
+      } catch {
+        /* storage unavailable */
+      }
+      searchStore.set({ history: next })
+    }
+
+    function setSearchOption(patch) {
+      searchStore.set(patch)
+      const query = searchStore.get().query
+      if (query.trim().length >= 2) void runSearch(query)
+    }
+
     async function runSearch(query) {
       searchStore.set({ query })
       const token = ++searchToken
@@ -429,10 +498,19 @@ window.__ModuleLoader__.load({
     }
 
     async function scanTree(query, token) {
+      const options = searchStore.get()
       try {
-        const data = await get('search', { root: uiStore.get().root || '', q: query, limit: 80 })
+        const data = await get('search', {
+          root: uiStore.get().root || '',
+          q: query,
+          limit: 80,
+          mode: options.mode === 'name' ? 'name' : '',
+          case: options.caseSensitive ? '1' : '',
+          regex: options.regex ? '1' : '',
+        })
         if (token !== searchToken) return
         searchStore.set({ results: data.results, scanning: false, scanned: data.scanned })
+        rememberSearch(query)
       } catch (error) {
         if (token !== searchToken) return
         searchStore.set({ results: [], scanning: false, scanned: 0 })
@@ -539,6 +617,8 @@ window.__ModuleLoader__.load({
     }
 
     function closeIde() {
+      const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
+      if (dirty.length && !window.confirm(`${dirty.length} 个文件有未保存的修改，仍要退出 IDE 吗？`)) return
       saveIdeState()
       uiStore.set({ open: false })
       try {
@@ -864,6 +944,231 @@ window.__ModuleLoader__.load({
       treeStore.set({ expanded })
       await Promise.all(dirs.map((dir) => loadDir(dir.path, false)))
     }
+
+    /* --------------------------------------------------------------- file ops */
+
+    function joinPath(dir, name) {
+      const sep = dir.includes('\\') ? '\\' : '/'
+      return dir.replace(/[\\/]+$/, '') + sep + name
+    }
+
+    function refreshAfterWrite(dir) {
+      const target = dir || uiStore.get().root
+      if (target) void loadDir(target, true)
+    }
+
+    async function createEntry(dir, kind) {
+      const base = dir || uiStore.get().root
+      if (!base) return
+      const name = window.prompt(kind === 'dir' ? '新文件夹名称' : '新文件名', kind === 'dir' ? '新建文件夹' : 'untitled.txt')
+      if (!name || !name.trim()) return
+      const path = joinPath(base, name.trim())
+      try {
+        await postTo(kind === 'dir' ? 'mkdir' : 'create', { path, root: uiStore.get().root || '' })
+        refreshAfterWrite(base)
+        setMessage(`已创建 ${name.trim()}`)
+        if (kind === 'file') void openFile(path)
+      } catch (error) {
+        setMessage(`创建失败：${error.message}`)
+      }
+    }
+
+    async function renameEntry(entry) {
+      const name = window.prompt('重命名为', entry.name)
+      if (!name || !name.trim() || name.trim() === entry.name) return
+      const next = joinPath(parentPath(entry.path), name.trim())
+      try {
+        await postTo('rename', { path: entry.path, to: next, root: uiStore.get().root || '' })
+        editorStore.set((state) => ({
+          tabs: state.tabs.filter((tab) => tab.path !== entry.path),
+          active: state.active === entry.path ? null : state.active,
+        }))
+        refreshAfterWrite(parentPath(entry.path))
+        setMessage(`已重命名为 ${name.trim()}`)
+      } catch (error) {
+        setMessage(`重命名失败：${error.message}`)
+      }
+    }
+
+    async function deleteEntry(entry) {
+      if (!window.confirm(`删除 ${entry.name}？此操作不可撤销。`)) return
+      try {
+        await postTo('remove', { path: entry.path, root: uiStore.get().root || '' })
+        editorStore.set((state) => ({
+          tabs: state.tabs.filter((tab) => tab.path !== entry.path),
+          active: state.active === entry.path ? null : state.active,
+        }))
+        treeStore.set((state) => {
+          const entries = { ...state.entries }
+          delete entries[entry.path]
+          return { entries }
+        })
+        refreshAfterWrite(parentPath(entry.path))
+        setMessage(`已删除 ${entry.name}`)
+      } catch (error) {
+        setMessage(`删除失败（目录需为空）：${error.message}`)
+      }
+    }
+
+    function openMenu(x, y, items) {
+      menuStore.set({ open: true, x, y, items })
+    }
+
+    function closeMenu() {
+      menuStore.set({ open: false, items: [] })
+    }
+
+    function openRowMenu(event, entry) {
+      event.preventDefault()
+      event.stopPropagation()
+      const dir = entry.dir ? entry.path : parentPath(entry.path)
+      openMenu(event.clientX, event.clientY, [
+        { label: '新建文件', run: () => void createEntry(dir, 'file') },
+        { label: '新建文件夹', run: () => void createEntry(dir, 'dir') },
+        { label: '重命名', run: () => void renameEntry(entry) },
+        { label: '删除', run: () => void deleteEntry(entry) },
+      ])
+    }
+
+    /* ------------------------------------------------------------- quick open */
+
+    const fileIndexCache = { root: null, at: 0, files: [] }
+
+    async function loadFileIndex(force) {
+      const root = uiStore.get().root
+      if (!root) return []
+      if (!force && fileIndexCache.root === root && Date.now() - fileIndexCache.at < 30000) return fileIndexCache.files
+      const data = await get('files', { root })
+      fileIndexCache.root = root
+      fileIndexCache.at = Date.now()
+      fileIndexCache.files = Array.isArray(data.files) ? data.files : []
+      return fileIndexCache.files
+    }
+
+    async function openPalette() {
+      paletteStore.set({ open: true, query: '', active: 0, loading: true, files: [] })
+      try {
+        const files = await loadFileIndex(false)
+        paletteStore.set({ files, loading: false })
+      } catch (error) {
+        paletteStore.set({ loading: false })
+        setMessage(`索引失败：${error.message}`)
+      }
+    }
+
+    function closePalette() {
+      paletteStore.set({ open: false })
+    }
+
+    // Subsequence score: every query character must appear in order; earlier
+    // matches and exact substrings win.
+    function fuzzyRank(path, query) {
+      const lower = path.toLowerCase()
+      const needle = query.toLowerCase()
+      let at = 0
+      for (const char of needle) {
+        at = lower.indexOf(char, at)
+        if (at < 0) return -1
+        at += 1
+      }
+      const exact = lower.lastIndexOf(needle)
+      return exact >= 0 ? exact : lower.length
+    }
+
+    function chooseQuickFile(relative) {
+      const root = uiStore.get().root
+      if (!root) return
+      const sep = root.includes('\\') ? '\\' : '/'
+      const path = root.replace(/[\\/]+$/, '') + sep + relative.split(/[\\/]/).join(sep)
+      closePalette()
+      void openFile(path)
+    }
+
+    /* --------------------------------------------------------- external edits */
+
+    async function reloadTab(path) {
+      try {
+        const data = await get('file', { path, root: uiStore.get().root || '' })
+        const text = data.binary ? '' : data.text
+        patchTab(path, () => ({
+          text,
+          saved: text,
+          version: data.version,
+          truncated: Boolean(data.truncated),
+          loaded: data.loaded || text.length,
+          bytes: data.bytes || 0,
+          stale: false,
+        }))
+        setMessage(`已重新载入 ${nameOf(path)}`)
+      } catch (error) {
+        setMessage(`重新载入失败：${error.message}`)
+      }
+    }
+
+    // Agent edits land on disk while the editor is open; poll the cheap stat op
+    // and either reload silently (clean tab) or flag it (dirty tab).
+    let watchTimer = 0
+    function startFileWatch() {
+      window.clearInterval(watchTimer)
+      watchTimer = window.setInterval(async () => {
+        if (document.hidden || !uiStore.get().open) return
+        const tabs = editorStore.get().tabs.filter((tab) => (tab.kind === 'text' || tab.kind === 'markdown') && tab.version)
+        for (const tab of tabs) {
+          try {
+            const data = await get('stat', { path: tab.path })
+            if (data.version === tab.version) continue
+            if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
+            else await reloadTab(tab.path)
+          } catch {
+            /* vanished or locked: leave the tab as it is */
+          }
+        }
+      }, 3000)
+    }
+
+    /* ------------------------------------------------------------ editor keys */
+
+    const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'", '`': '`' }
+
+    function commentToken(ext) {
+      if (['py', 'sh', 'bash', 'zsh', 'yml', 'yaml', 'toml', 'ps1', 'rb', 'conf', 'ini'].includes(ext)) return '#'
+      if (ext === 'sql') return '--'
+      return '//'
+    }
+
+    function escapeRegExp(value) {
+      return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+
+    function toggleComment(tab, node) {
+      if (!tab) return
+      const token = commentToken(tab.ext)
+      const start = node.selectionStart
+      const end = node.selectionEnd
+      const from = tab.text.lastIndexOf('\n', start - 1) + 1
+      let to = tab.text.indexOf('\n', end)
+      if (to < 0) to = tab.text.length
+      const block = tab.text.slice(from, to)
+      const lines = block.split('\n')
+      const meaningful = lines.filter((line) => line.trim())
+      const commented = meaningful.length > 0 && meaningful.every((line) => line.trim().startsWith(token))
+      const next = lines
+        .map((line) => {
+          if (!line.trim()) return line
+          if (commented) return line.replace(new RegExp('^(\\s*)' + escapeRegExp(token) + ' ?'), '$1')
+          return line.replace(/^(\s*)/, `$1${token} `)
+        })
+        .join('\n')
+      const updated = tab.text.slice(0, from) + next + tab.text.slice(to)
+      patchTab(tab.path, () => ({ text: updated }))
+      window.requestAnimationFrame(() => {
+        node.selectionStart = from
+        node.selectionEnd = from + next.length
+        updateCaret(node, updated)
+      })
+    }
+
+
 
     /* --------------------------------------------------------------- relayout */
 
@@ -1362,6 +1667,47 @@ window.__ModuleLoader__.load({
       return h(IdeButton, { floating: true })
     }
 
+    // Coloured dot per file family: the tree gains information without a second
+    // icon set.
+    const FILE_COLORS = {
+      py: '#3572a5',
+      js: '#e0c53c',
+      mjs: '#e0c53c',
+      cjs: '#e0c53c',
+      ts: '#3178c6',
+      tsx: '#3178c6',
+      jsx: '#61dafb',
+      json: '#cbcb41',
+      md: '#519aba',
+      markdown: '#519aba',
+      html: '#e34c26',
+      css: '#8a63d2',
+      scss: '#c6538c',
+      yml: '#cb171e',
+      yaml: '#cb171e',
+      toml: '#9c4221',
+      sh: '#4eaa25',
+      ps1: '#012456',
+      png: '#a074c4',
+      jpg: '#a074c4',
+      jpeg: '#a074c4',
+      gif: '#a074c4',
+      svg: '#ffb13b',
+      webp: '#a074c4',
+      ico: '#a074c4',
+      sql: '#dad8d8',
+      go: '#00add8',
+      rs: '#dea584',
+      java: '#b07219',
+      txt: '#8b949e',
+    }
+
+    function fileColor(name) {
+      const dot = name.lastIndexOf('.')
+      const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
+      return FILE_COLORS[ext] || 'var(--dide-label-3)'
+    }
+
     function TreeRow({ entry, depth }) {
       const tree = useStore(treeStore)
       const expanded = Boolean(tree.expanded[entry.path])
@@ -1375,8 +1721,9 @@ window.__ModuleLoader__.load({
           'div',
           {
             className: 'dide-row' + (active ? ' dide-row-active' : ''),
-            style: { paddingLeft: 6 + depth * 12 + 'px' },
+            style: { paddingLeft: 6 + depth * 12 + 'px', '--dide-depth': String(depth) },
             title: entry.path,
+            onContextMenu: (event) => openRowMenu(event, entry),
             onClick: () => {
               if (entry.dir) toggleDir(entry.path)
               else void openFile(entry.path)
@@ -1390,7 +1737,13 @@ window.__ModuleLoader__.load({
             { className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : '') },
             h(Icon, { name: 'chevron' }),
           ),
-          h('span', { className: 'dide-row-icon' }, h(Icon, { name: entry.dir ? 'folder' : 'file' })),
+          h(
+            'span',
+            { className: 'dide-row-icon' },
+            entry.dir
+              ? h(Icon, { name: 'folder' })
+              : h('span', { className: 'dide-file-dot', style: { background: fileColor(entry.name) } }),
+          ),
           h('span', { className: 'dide-row-name' }, entry.name),
           loading ? h('span', { className: 'dide-row-loading' }, '…') : null,
         ),
@@ -1400,10 +1753,62 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function relativeTo(path, root) {
+      if (!root) return path
+      return path.toLowerCase().startsWith(root.toLowerCase()) ? path.slice(root.length + 1) : path
+    }
+
     function SearchResults() {
       const search = useStore(searchStore)
       const root = useStore(uiStore).root
-      if (!search.query.trim()) return null
+      if (!search.query.trim()) {
+        if (!search.history.length) return null
+        return h(
+          'div',
+          { className: 'dide-search-results dide-search-history' },
+          h('div', { className: 'dide-search-meta' }, '最近搜索'),
+          h(
+            'div',
+            { className: 'dide-search-tags' },
+            search.history.map((item) =>
+              h('button', { key: item, type: 'button', className: 'dide-chip', onClick: () => void runSearch(item) }, item),
+            ),
+          ),
+        )
+      }
+      // Group by file: a flat list loses the shape of a multi-file result set.
+      const groups = new Map()
+      for (const hit of search.results) {
+        const list = groups.get(hit.path) || []
+        list.push(hit)
+        groups.set(hit.path, list)
+      }
+      const rows = []
+      for (const [path, hits] of groups) {
+        rows.push(
+          h(
+            'div',
+            { key: 'g:' + path, className: 'dide-hit-group', title: path },
+            h('span', { className: 'dide-hit-group-name' }, relativeTo(path, root)),
+            h('span', { className: 'dide-hit-count' }, String(hits.length)),
+          ),
+        )
+        for (const hit of hits) {
+          rows.push(
+            h(
+              'div',
+              {
+                key: path + ':' + hit.line + ':' + (hit.text || '').length,
+                className: 'dide-hit',
+                title: path + (hit.line ? ':' + hit.line : ''),
+                onClick: () => void openFile(path),
+              },
+              hit.line ? h('span', { className: 'dide-hit-line' }, ':' + hit.line) : null,
+              h('div', { className: 'dide-hit-text' }, (hit.text || '').trim().slice(0, 160)),
+            ),
+          )
+        }
+      }
       return h(
         'div',
         { className: 'dide-search-results' },
@@ -1412,26 +1817,14 @@ window.__ModuleLoader__.load({
           { className: 'dide-search-meta' },
           search.scanning ? '搜索中…' : `${search.results.length} 处匹配 / 扫描 ${search.scanned} 个文件`,
         ),
-        search.results.map((hit, index) =>
-          h(
-            'div',
-            {
-              key: hit.path + ':' + hit.line + ':' + index,
-              className: 'dide-hit',
-              title: hit.path + ':' + hit.line,
-              onClick: () => void openFile(hit.path),
-            },
-            h('span', { className: 'dide-hit-path' }, hit.path.startsWith(root || '') ? hit.path.slice((root || '').length + 1) : hit.path),
-            h('span', { className: 'dide-hit-line' }, ':' + hit.line),
-            h('div', { className: 'dide-hit-text' }, hit.text.trim().slice(0, 160)),
-          ),
-        ),
+        rows,
       )
     }
 
     function FilePane() {
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
+      const search = useStore(searchStore)
       const treeRef = React.useRef(null)
       const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
@@ -1441,6 +1834,24 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dide-files-head' },
           h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : '未绑定工作目录'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-icon-btn',
+              title: '新建文件 / 文件夹（右键行可重命名、删除）',
+              onClick: (event) => {
+                const dir = ui.root
+                if (!dir) return
+                const box = event.currentTarget.getBoundingClientRect()
+                openMenu(Math.round(box.left), Math.round(box.bottom + 4), [
+                  { label: '新建文件', run: () => void createEntry(dir, 'file') },
+                  { label: '新建文件夹', run: () => void createEntry(dir, 'dir') },
+                ])
+              },
+            },
+            h(Icon, { name: 'plus' }),
+          ),
           h(
             'button',
             {
@@ -1466,10 +1877,44 @@ window.__ModuleLoader__.load({
           h(Icon, { name: 'search' }),
           h('input', {
             className: 'dide-search-input',
-            placeholder: '搜索文件内容…',
-            value: useStore(searchStore).query,
+            placeholder: search.mode === 'name' ? '搜索文件名…' : '搜索文件内容…',
+            value: search.query,
             onChange: (event) => void runSearch(event.target.value),
           }),
+        ),
+        h(
+          'div',
+          { className: 'dide-search-filters' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
+              title: '只匹配文件名',
+              onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
+            },
+            '文件名',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
+              title: '区分大小写',
+              onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
+            },
+            'Aa',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
+              title: '正则表达式',
+              onClick: () => setSearchOption({ regex: !search.regex }),
+            },
+            '.*',
+          ),
         ),
         h(
           'div',
@@ -1749,6 +2194,24 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const strip = tabsRef.current
         if (!strip) return undefined
+        // Fade the right edge only while the strip actually overflows.
+        const sync = () => strip.classList.toggle('is-overflow', strip.scrollWidth > strip.clientWidth + 2)
+        sync()
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(sync)
+          observer.observe(strip)
+        }
+        window.addEventListener('resize', sync)
+        return () => {
+          if (observer) observer.disconnect()
+          window.removeEventListener('resize', sync)
+        }
+      }, [state.tabs.length])
+
+      React.useEffect(() => {
+        const strip = tabsRef.current
+        if (!strip) return undefined
         const onWheel = (event) => {
           if (!event.deltaY && !event.deltaX) return
           const before = strip.scrollLeft
@@ -1917,7 +2380,36 @@ window.__ModuleLoader__.load({
                 key: item.path,
                 className: 'dide-tab' + (item.path === state.active ? ' dide-tab-active' : ''),
                 title: item.path,
+                draggable: true,
                 onClick: () => editorStore.set({ active: item.path }),
+                onAuxClick: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  closeTab(item.path)
+                },
+                onContextMenu: (event) => {
+                  event.preventDefault()
+                  const others = state.tabs.filter((tab) => tab.path !== item.path)
+                  openMenu(event.clientX, event.clientY, [
+                    { label: '关闭', run: () => closeTab(item.path) },
+                    { label: `关闭其他（${others.length}）`, run: () => closeOtherTabs(item.path) },
+                    { label: '全部关闭', run: () => closeAllTabs() },
+                  ])
+                },
+                onDragStart: (event) => {
+                  tabDragPath = item.path
+                  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+                },
+                onDragOver: (event) => {
+                  event.preventDefault()
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+                },
+                onDrop: (event) => {
+                  event.preventDefault()
+                  const from = tabDragPath
+                  tabDragPath = null
+                  reorderTabs(from, item.path)
+                },
               },
               h(Icon, { name: item.kind === 'image' ? 'image' : item.kind === 'markdown' ? 'markdown' : 'file' }),
                 h('span', { className: 'dide-tab-name' }, item.name),
@@ -2115,9 +2607,9 @@ window.__ModuleLoader__.load({
                       syncMinimap(event.target)
                     },
                     onKeyDown: (event) => {
+                      const node = event.target
                       if (event.key === 'Tab') {
                         event.preventDefault()
-                        const node = event.target
                         const start = node.selectionStart
                         const end = node.selectionEnd
                         const next = tab.text.slice(0, start) + '  ' + tab.text.slice(end)
@@ -2125,6 +2617,44 @@ window.__ModuleLoader__.load({
                         window.requestAnimationFrame(() => {
                           node.selectionStart = start + 2
                           node.selectionEnd = start + 2
+                          updateCaret(node, next)
+                        })
+                        return
+                      }
+                      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === '/') {
+                        event.preventDefault()
+                        toggleComment(tab, node)
+                        return
+                      }
+                      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                        const start = node.selectionStart
+                        const end = node.selectionEnd
+                        const before = tab.text.slice(0, start)
+                        const line = before.slice(before.lastIndexOf('\n') + 1)
+                        const indent = (/^\s*/.exec(line) || [''])[0]
+                        const opener = /[{([]$/.test(before.replace(/\s+$/, ''))
+                        const insert = '\n' + indent + (opener ? '  ' : '')
+                        event.preventDefault()
+                        const next = tab.text.slice(0, start) + insert + tab.text.slice(end)
+                        patchTab(tab.path, () => ({ text: next }))
+                        window.requestAnimationFrame(() => {
+                          node.selectionStart = node.selectionEnd = start + insert.length
+                          updateCaret(node, next)
+                        })
+                        return
+                      }
+                      const closer = PAIRS[event.key]
+                      if (closer && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                        const start = node.selectionStart
+                        const end = node.selectionEnd
+                        event.preventDefault()
+                        const selected = tab.text.slice(start, end)
+                        const insert = event.key + selected + closer
+                        const next = tab.text.slice(0, start) + insert + tab.text.slice(end)
+                        patchTab(tab.path, () => ({ text: next }))
+                        const caret = start + 1 + selected.length
+                        window.requestAnimationFrame(() => {
+                          node.selectionStart = node.selectionEnd = caret
                           updateCaret(node, next)
                         })
                       }
@@ -2139,6 +2669,19 @@ window.__ModuleLoader__.load({
         tab
           ? null
           : h(WelcomePane),
+        tab && tab.stale
+          ? h(
+              'div',
+              { className: 'dide-banner dide-banner-warn' },
+              '磁盘上的文件已改变（可能是会话里的修改）。',
+              h('button', { type: 'button', className: 'dide-banner-btn', onClick: () => void reloadTab(tab.path) }, '重新载入'),
+              h(
+                'button',
+                { type: 'button', className: 'dide-banner-btn', onClick: () => patchTab(tab.path, () => ({ stale: false })) },
+                '保留当前内容',
+              ),
+            )
+          : null,
         tab && plainMode
           ? h('div', { className: 'dide-banner dide-banner-quiet' }, '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）')
           : null,
@@ -2166,6 +2709,11 @@ window.__ModuleLoader__.load({
       const entries = ui.root ? tree.entries[ui.root] || [] : []
       const files = entries.filter((entry) => !entry.dir).slice(0, 10)
       const empty = Boolean(ui.root) && entries.length === 0 && !tree.loading[ui.root]
+      const saved = readIdeState()
+      const recent = (saved && Array.isArray(saved.tabs) ? saved.tabs : [])
+        .map((tab) => tab && tab.path)
+        .filter((path) => typeof path === 'string')
+        .slice(0, 6)
       const shortcuts = [
         ['Ctrl+Shift+I', '开关 IDE'],
         ['Ctrl+S', '保存当前标签'],
@@ -2200,6 +2748,24 @@ window.__ModuleLoader__.load({
           ),
           h('button', { type: 'button', className: 'dide-top-btn', onClick: openWorkspaceMenu }, '打开工作区'),
         ),
+        recent.length
+          ? h(
+              'div',
+              { className: 'dide-welcome-section' },
+              h('div', { className: 'dide-welcome-label' }, '最近打开'),
+              h(
+                'div',
+                { className: 'dide-welcome-chips' },
+                recent.map((path) =>
+                  h(
+                    'button',
+                    { key: path, type: 'button', className: 'dide-chip', title: path, onClick: () => void openFile(path) },
+                    nameOf(path),
+                  ),
+                ),
+              ),
+            )
+          : null,
         files.length
           ? h(
               'div',
@@ -2517,17 +3083,29 @@ window.__ModuleLoader__.load({
         event.preventDefault()
         const startX = event.clientX
         const start = readWidth()
+        // A number following the cursor says what the grip only hints at.
+        const tip = document.createElement('div')
+        tip.className = 'dide-drag-tip'
+        tip.textContent = Math.round(start) + 'px'
+        tip.style.transform = `translate(${event.clientX + 14}px, ${event.clientY + 16}px)`
+        document.body.appendChild(tip)
         const move = (moveEvent) => {
           const delta = moveEvent.clientX - startX
-          uiStore.set({ [side]: clampWidth(side, side === 'left' ? start + delta : start - delta) })
+          const value = clampWidth(side, side === 'left' ? start + delta : start - delta)
+          uiStore.set({ [side]: value })
+          tip.textContent = value + 'px'
+          tip.style.transform = `translate(${moveEvent.clientX + 14}px, ${moveEvent.clientY + 16}px)`
         }
         const up = () => {
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
+          window.removeEventListener('pointercancel', up)
+          tip.remove()
           persistLayout()
         }
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
+        window.addEventListener('pointercancel', up)
       }
       return h(
         'div',
@@ -2713,12 +3291,19 @@ window.__ModuleLoader__.load({
               tab.kind === 'image' ? '图片' : langName(tab.path),
               tab.kind === 'image' ? Math.round((tab.size || 0) / 1024) + ' KB' : 'UTF-8',
               '空格: 2',
-              tab.mode === 'preview' ? '预览' : '编辑',
-              isDirty(tab) ? '未保存' : '',
               build.rev ? 'rev ' + build.rev : '',
             ].filter(Boolean),
           }
         : { left: ['未打开文件'], right: build.rev ? ['rev ' + build.rev] : [] }
+      // State that matters at a glance, as coloured chips instead of faint text.
+      const badges = tab
+        ? [
+            isDirty(tab) ? { text: '未保存', kind: 'warn' } : null,
+            tab.stale ? { text: '磁盘已变', kind: 'warn' } : null,
+            tab.truncated ? { text: '只读', kind: 'error' } : null,
+            tab.mode === 'preview' ? { text: '预览', kind: 'muted' } : null,
+          ].filter(Boolean)
+        : []
       const left = info.left
       const right = info.right
       const group = (items, keyPrefix, className) =>
@@ -2739,6 +3324,15 @@ window.__ModuleLoader__.load({
         { className: 'dide-status' },
         group(left, 'l'),
         h('span', { className: 'dide-status-spacer' }),
+        badges.length
+          ? h(
+              'div',
+              { className: 'dide-status-badges' },
+              badges.map((badge) =>
+                h('span', { key: badge.text, className: 'dide-badge dide-badge-' + badge.kind }, badge.text),
+              ),
+            )
+          : null,
         ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? '处理中…' : ui.message) : null,
         group(right, 'r', 'dide-status-group dide-status-group-right'),
       )
@@ -2956,6 +3550,147 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ------------------------------------------------------ popups & palette */
+
+    function ContextMenu() {
+      const menu = useStore(menuStore)
+      if (!menu.open) return null
+      return h(
+        'div',
+        {
+          className: 'dide-menu-mask',
+          onPointerDown: closeMenu,
+          onContextMenu: (event) => {
+            event.preventDefault()
+            closeMenu()
+          },
+        },
+        h(
+          'div',
+          { className: 'dide-menu', style: { left: menu.x + 'px', top: menu.y + 'px' }, onPointerDown: (event) => event.stopPropagation() },
+          menu.items.map((item, index) =>
+            h(
+              'button',
+              { key: item.label + index, type: 'button', className: 'dide-menu-item', onClick: () => { closeMenu(); item.run() } },
+              item.label,
+            ),
+          ),
+        ),
+      )
+    }
+
+    function QuickOpen() {
+      const palette = useStore(paletteStore)
+      const inputRef = React.useRef(null)
+      if (!palette.open) return null
+      const query = palette.query.trim()
+      const ranked = query
+        ? palette.files
+            .map((file) => ({ file, score: fuzzyRank(file, query) }))
+            .filter((item) => item.score >= 0)
+            .sort((left, right) => left.score - right.score)
+            .slice(0, 40)
+        : palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
+      const active = Math.min(Math.max(palette.active, 0), Math.max(0, ranked.length - 1))
+      return h(
+        'div',
+        { className: 'dide-picker-mask', onPointerDown: closePalette },
+        h(
+          'div',
+          { className: 'dide-palette', onPointerDown: (event) => event.stopPropagation() },
+          h('input', {
+            ref: inputRef,
+            className: 'dide-palette-input',
+            autoFocus: true,
+            spellCheck: false,
+            placeholder: '按文件名跳转（↑↓ 选择，Enter 打开，Esc 关闭）',
+            value: palette.query,
+            onChange: (event) => paletteStore.set({ query: event.target.value, active: 0 }),
+            onKeyDown: (event) => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                paletteStore.set({ active: Math.min(active + 1, ranked.length - 1) })
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                paletteStore.set({ active: Math.max(active - 1, 0) })
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                const pick = ranked[active]
+                if (pick) chooseQuickFile(pick.file)
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                closePalette()
+              }
+            },
+          }),
+          h(
+            'div',
+            { className: 'dide-palette-list' },
+            palette.loading
+              ? h('div', { className: 'dide-picker-note' }, '建立索引…')
+              : ranked.length
+                ? ranked.map((item, index) =>
+                    h(
+                      'div',
+                      {
+                        key: item.file,
+                        className: 'dide-palette-row' + (index === active ? ' is-active' : ''),
+                        title: item.file,
+                        onMouseEnter: () => paletteStore.set({ active: index }),
+                        onClick: () => chooseQuickFile(item.file),
+                      },
+                      item.file,
+                    ),
+                  )
+                : h('div', { className: 'dide-picker-note' }, query ? '没有匹配的文件' : '先打开一个工作区'),
+          ),
+          h(
+            'div',
+            { className: 'dide-picker-foot' },
+            h('span', { className: 'dide-picker-current' }, `${palette.files.length} 个文件 · Ctrl+P`),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePalette }, '关闭'),
+          ),
+        ),
+      )
+    }
+
+    // Slot row for a delivered file card (`contextMenu.content` keyed by 'file').
+    function IdeFileContextAction(props) {
+      const target = props && props.target
+      const dismiss = props && props.dismiss
+      const path = target && target.kind === 'file' && target.value ? target.value.path : null
+      if (typeof path !== 'string' || !path) return null
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dide-menu-item dide-menu-item-slot',
+          onClick: () => {
+            if (typeof dismiss === 'function') dismiss()
+            void openPathFromSession(path)
+          },
+        },
+        '在 IDE 中打开',
+      )
+    }
+
+    async function openPathFromSession(path) {
+      if (!uiStore.get().open) await openIde()
+      const root = uiStore.get().root
+      if (root && path.toLowerCase().startsWith(root.toLowerCase())) {
+        await openFile(path)
+        return
+      }
+      const workspace = readWorkspaceList().find((item) => path.toLowerCase().startsWith(item.path.toLowerCase()))
+      if (workspace) {
+        await openWorkspaceItem(workspace)
+        await openFile(path)
+        return
+      }
+      setMessage(`无法在 IDE 中定位：${path}`)
+    }
+
     function IdeShell() {
       const ui = useStore(uiStore)
       const contentRef = React.useRef(null)
@@ -3006,6 +3741,10 @@ window.__ModuleLoader__.load({
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
             event.preventDefault()
             findStore.set({ open: true })
+          }
+          if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
+            event.preventDefault()
+            void openPalette()
           }
         }
         window.addEventListener('keydown', onKey, true)
@@ -3081,6 +3820,8 @@ window.__ModuleLoader__.load({
         ),
         h(FolderPicker),
         h(WorkspaceMenu),
+        h(ContextMenu),
+        h(QuickOpen),
       )
     }
 
@@ -3228,7 +3969,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-row-icon{display:inline-flex;color:var(--dide-label-3)}
 .dide-row-name{overflow:hidden;text-overflow:ellipsis;font-size:12.5px;color:var(--dide-label-2)}
 .dide-row-loading{color:var(--dide-label-3)}
-.dide-search-results{position:absolute;inset:0;top:68px;background:var(--dide-surface-2);overflow:auto;padding:6px}
+.dide-search-results{position:absolute;inset:0;top:96px;background:var(--dide-surface-2);overflow:auto;padding:6px}
 .dide-search-meta{font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px}
 .dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
 .dide-hit:hover{background:var(--dide-hover)}
@@ -3444,6 +4185,78 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
   -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
   background:var(--dsw-alias-bg-overlay,#1a1d23);border-color:var(--dide-border-2);
   box-shadow:0 6px 20px color-mix(in srgb,#000 30%,transparent)}
+
+/* ---- tabs: active underline + overflow fade ---- */
+.dide-tab{position:relative}
+.dide-tab-active::after{content:'';position:absolute;left:8px;right:8px;bottom:0;height:2px;border-radius:2px;background:var(--dide-accent)}
+.dide-tabs.is-overflow{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);
+  mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+
+/* ---- tree: file dots + indent guides ---- */
+.dide-file-dot{display:inline-block;width:7px;height:7px;border-radius:50%;opacity:.85}
+.dide-row{position:relative}
+.dide-row::before{content:'';position:absolute;left:9px;top:2px;bottom:2px;width:calc(var(--dide-depth,0) * 12px);
+  background-image:repeating-linear-gradient(to right,var(--dide-ink-4) 0 1px,transparent 1px 12px);
+  pointer-events:none}
+
+/* ---- status badges ---- */
+.dide-status-badges{display:flex;align-items:center;gap:6px;flex:none}
+.dide-badge{padding:1px 7px;border-radius:999px;font-size:10.5px;line-height:1.55;border:1px solid transparent;
+  white-space:nowrap}
+.dide-badge-warn{color:var(--dsw-alias-state-warn-primary,#e6b450);
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e6b450) 16%,transparent);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e6b450) 34%,transparent)}
+.dide-badge-error{color:var(--dsw-alias-state-error-primary,#ff6b6b);
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ff6b6b) 14%,transparent);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ff6b6b) 32%,transparent)}
+.dide-badge-muted{color:var(--dide-label-3);background:var(--dide-plate);border-color:var(--dide-border)}
+
+/* ---- resizer readout ---- */
+.dide-drag-tip{position:fixed;left:0;top:0;z-index:130;padding:2px 7px;border-radius:5px;background:var(--dide-surface);
+  border:1px solid var(--dide-border-2);color:var(--dide-label-2);font-size:11.5px;pointer-events:none;
+  font-variant-numeric:tabular-nums;box-shadow:0 4px 14px rgba(0,0,0,.2)}
+
+/* ---- popup menu ---- */
+.dide-menu-mask{position:fixed;inset:0;z-index:95}
+.dide-menu{position:fixed;min-width:170px;padding:4px;border-radius:8px;border:1px solid var(--dide-border-2);
+  background:var(--dide-surface);box-shadow:0 14px 36px rgba(0,0,0,.32)}
+.dide-menu-item{display:block;width:100%;text-align:left;padding:6px 9px;border:none;border-radius:5px;
+  background:transparent;color:var(--dide-label-2);font-family:inherit;font-size:12.5px;cursor:pointer}
+.dide-menu-item:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-menu-item-slot{color:var(--dide-label)}
+.dide-menu-item-slot::before{content:'⌘ ';color:var(--dide-label-3)}
+
+/* ---- Ctrl+P palette ---- */
+.dide-palette{width:min(680px,86vw);max-height:70vh;display:flex;flex-direction:column;gap:8px;padding:12px;
+  border-radius:10px;border:1px solid var(--dide-border-2);background:var(--dide-surface);
+  box-shadow:0 20px 56px rgba(0,0,0,.38)}
+.dide-palette-input{width:100%;box-sizing:border-box;padding:7px 10px;border-radius:7px;border:1px solid var(--dide-border);
+  background:var(--dide-surface-2);color:var(--dide-label);font-family:inherit;font-size:13px;outline:none}
+.dide-palette-input:focus{border-color:var(--dide-accent)}
+.dide-palette-list{flex:1;min-height:200px;max-height:48vh;overflow:auto;border:1px solid var(--dide-border);
+  border-radius:6px;padding:4px}
+.dide-palette-row{padding:5px 8px;border-radius:5px;font-size:12.5px;color:var(--dide-label-2);cursor:pointer;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.dide-palette-row.is-active{background:color-mix(in srgb,var(--dide-accent) 16%,transparent);color:var(--dide-label)}
+
+/* ---- search filters + grouped hits ---- */
+.dide-search-filters{display:flex;gap:6px;margin:0 8px 6px}
+.dide-chip-toggle{padding:2px 7px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
+  color:var(--dide-label-3);font-family:inherit;font-size:11px;cursor:pointer}
+.dide-chip-toggle.is-on{color:var(--dide-accent);border-color:var(--dide-accent);
+  background:color-mix(in srgb,var(--dide-accent) 14%,transparent)}
+.dide-hit-group{display:flex;align-items:center;gap:8px;padding:6px 6px 2px;margin-top:4px;
+  border-top:1px solid var(--dide-border);font-size:11.5px;color:var(--dide-label-3)}
+.dide-hit-group:first-child{border-top:none;margin-top:0}
+.dide-hit-group-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dide-accent)}
+.dide-hit-count{flex:none;font-variant-numeric:tabular-nums}
+.dide-search-tags{display:flex;flex-wrap:wrap;gap:6px;padding:2px 4px 8px}
+
+/* ---- banners with actions ---- */
+.dide-banner-warn{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-state-warn-primary,#e6b450)}
+.dide-banner-btn{padding:2px 8px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
+  color:inherit;font-family:inherit;font-size:11.5px;cursor:pointer}
+.dide-banner-btn:hover{background:var(--dide-hover)}
 `
 
     function injectCss(ctx) {
@@ -3506,6 +4319,17 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
             ),
           )
           report('slot-toggle-ok')
+
+          // Right-click on a delivered file card in the conversation: one more
+          // way into the editor, next to the app's own open/reveal entries.
+          ctx.slots.inject('contextMenu.content', () =>
+            ctx.slots.register({ name: 'contextMenu.content', key: 'file' }, guard(IdeFileContextAction)),
+          )
+          report('slot-file-action-ok')
+
+          // Watch open tabs for on-disk changes (agent edits) while the IDE runs.
+          startFileWatch()
+          ctx.effect(() => () => window.clearInterval(watchTimer))
 
           // Console escape hatch, so the IDE is reachable even if a host build
           // renames the header seat.
