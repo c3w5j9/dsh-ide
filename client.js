@@ -531,9 +531,12 @@ window.__ModuleLoader__.load({
       // Bring the conversation along: the app switches to a session that belongs
       // to this workspace, exactly like clicking it in the sidebar. Without this
       // the tree moved but the right pane stayed in the old workspace.
-      if (registered && registered.workspace && registered.workspace.id) {
-        await followWorkspace(registered.workspace.id, title, path)
-      }
+      // WorkspaceView carries `workspaceId` (see the controller projection), not
+      // `id`; reading the wrong field silently skipped the session switch.
+      const view = registered && registered.workspace ? registered.workspace : null
+      const workspaceId = view ? view.workspaceId || view.id : null
+      if (workspaceId) await followWorkspace(workspaceId, title, path)
+      else if (view) setMessage(`${prefix}${title}（未拿到工作区 id，会话未切换）`)
     }
 
     // Wait for the app to mount the session that belongs to the new workspace.
@@ -551,7 +554,10 @@ window.__ModuleLoader__.load({
     // workspace and shows it in the main panel.
     async function followWorkspace(workspaceId, title, path) {
       const uiWorkspace = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('uiWorkspace') : null
-      if (!uiWorkspace || typeof uiWorkspace.openWorkspace !== 'function') return
+      if (!uiWorkspace || typeof uiWorkspace.openWorkspace !== 'function') {
+        setMessage(`已切换到 ${title}，但当前版本没有 uiWorkspace.openWorkspace，会话未切换`)
+        return
+      }
       const wasOpen = uiStore.get().open
       const previous = uiStore.get().sessionId
       try {

@@ -901,4 +901,12 @@ Remove-Item $p
 
 **当前行号基准**：`client.js` 约 3000 行，`index.js` 434 行。
 
+### 16.4 2026-12-06 21:1x · 0.1.4：工作区切换没生效的根因
+
+- **现象**：树切到了新目录、工作区也登记成功，右栏会话纹丝不动，状态栏只显示"已切换到工作区：X"，没有成功也没有失败提示。
+- **根因**：`WorkspaceView` 的标识字段是 **`workspaceId`**（`dsh-api-workspace-controller` 的 `workspaceView()`：`{ workspaceId, path, title, sessionIds, ... }`），代码却写成 `registered.workspace.id`。该表达式恒为 `undefined`，于是 `if (id) followWorkspace(...)` 被静默跳过——连 `catch` 都没进，所以只有前半句提示。
+- **修复**：改读 `view.workspaceId || view.id`；拿不到 id 时明确提示"会话未切换"；`uiWorkspace` 缺失时同样明说，不再有静默分支。
+- **教训**：跨包读字段必须以对方的投影定义为准，不能按直觉猜 `id`；`if (x.y) doSomething()` 这种守卫会把"没执行"伪装成"执行了但没效果"，排查成本极高。守卫分支应当有可见的出口。
+
+
 
