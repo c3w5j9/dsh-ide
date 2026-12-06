@@ -937,6 +937,17 @@ Remove-Item $p
 - **诊断**：打开 IDE 时向 `/dsh-ide/fs/log` 写一条一次性 `chat-layout` 记录（viewport/chat/body/foot/content/seat 的矩形 + blank 判定），用于在无法登录 HTTP 端的情况下核对真实几何。
 - **验证限制**：HTTP 端有签名 Cookie 鉴权（`dsh web authentication required`），无头浏览器无法登录，所以这一条只能靠截图几何推断 + 本地样式稿验证，未做真实 DOM 实测。
 
+### 16.9 2026-12-06 22:2x · 0.2.0：IDE 状态记忆
+
+- **需求**：切回普通界面 / 再进 IDE / 整页重载之后，工作区、标签页、树展开、各处滚动位置都不能丢。
+- **实现**：`saveIdeState()` 在 `closeIde()` 与 `beforeunload` 时抓一份快照写 `sessionStorage['dsh-ide:state']`：`{ sessionId, root, expanded, treeScroll, active, tabs[{path,mode}] }`；`openIde()` 读取后按 `root` 匹配决定是否恢复。
+- **标签**：只存路径不存正文（`tabs.slice(0,12)`），恢复时用 `openFile()` 重新读盘，再恢复 `mode` 与活动标签；未保存内容不落存储，避免"以为保存了"。
+- **树**：`refreshTree(keepExpanded)` 改为保留展开集合（此前每次刷新都塌回根目录），恢复时按快照展开并重新加载这些目录；滚动位置在渲染后 160 ms 写回。
+- **编辑器**：`editorScroll: Map<path,{top,left}>`，`onScroll` 记录、切标签时回填（以前是强制归零）。
+- **会话**：`chatScroll: Map<node,{top,inner[]}>`，`detach()` 记录、`attach()` 回填，且以**节点本身**为键——换会话后是新节点，不会继承上一条对话的位置。
+- **已知边界**：状态只有一个槽位（按 `root` 校验），在两个工作区之间来回切时只保留最后关闭的那个；`sessionStorage` 关窗即弃。
+
+
 
 
 

@@ -96,6 +96,13 @@ window.__ModuleLoader__.load({
 
     const LAYOUT_KEY = 'dsh-ide:layout'
     const OPEN_FLAG = 'dsh-ide:open'
+    // IDE state that must survive closing the mode (and a page reload): which
+    // workspace, which tabs, which folders were open, where each scroller sat.
+    const STATE_KEY = 'dsh-ide:state'
+    const editorScroll = new Map()
+    // Conversation scroll, keyed by the moved node itself: a re-mounted region
+    // from another session must not inherit the previous one's position.
+    const chatScroll = new Map()
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
     const MIN_LEFT = 180
@@ -250,11 +257,17 @@ window.__ModuleLoader__.load({
       void loadDir(path, false)
     }
 
-    async function refreshTree() {
+    // Reloads the tree while keeping the folders that were open. `keepExpanded`
+    // overrides the remembered set (used when restoring a reloaded session).
+    async function refreshTree(keepExpanded) {
       const root = uiStore.get().root
       if (!root) return
-      treeStore.set({ entries: {}, loading: {}, expanded: { [root]: true } })
+      const base = keepExpanded && typeof keepExpanded === 'object' ? keepExpanded : treeStore.get().expanded
+      const expanded = { ...base, [root]: true }
+      treeStore.set({ entries: {}, loading: {}, expanded })
       await loadDir(root, true)
+      const extra = Object.keys(expanded).filter((dir) => dir !== root)
+      if (extra.length) await Promise.all(extra.map((dir) => loadDir(dir, true)))
     }
 
     /* ---------------------------------------------------------------- editor */
@@ -434,9 +447,58 @@ window.__ModuleLoader__.load({
       return node ? node.getAttribute('data-conversation-session') : null
     }
 
+    function readIdeState() {
+      try {
+        return JSON.parse(window.sessionStorage.getItem(STATE_KEY) || 'null')
+      } catch {
+        return null
+      }
+    }
+
+    // Snapshot taken while the overlay is still mounted, so the DOM can still be
+    // measured. Cheap enough to run on every close.
+    function saveIdeState() {
+      const editor = editorStore.get()
+      const tree = treeStore.get()
+      const treeNode = document.querySelector('.dide-tree')
+      try {
+        window.sessionStorage.setItem(
+          STATE_KEY,
+          JSON.stringify({
+            sessionId: uiStore.get().sessionId,
+            root: uiStore.get().root,
+            expanded: tree.expanded,
+            treeScroll: treeNode ? treeNode.scrollTop : 0,
+            active: editor.active,
+            tabs: editor.tabs.map((tab) => ({ path: tab.path, mode: tab.mode })),
+          }),
+        )
+      } catch {
+        /* private mode: state simply stops persisting */
+      }
+    }
+
+    // Reopen the remembered tabs from disk (paths only), then restore their view
+    // mode and the tab that was active.
+    async function restoreTabs(saved) {
+      const items = Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []
+      for (const item of items) {
+        if (!item || typeof item.path !== 'string') continue
+        await openFile(item.path)
+        const tab = editorStore.get().tabs.find((entry) => entry.path === item.path)
+        if (tab && (item.mode === 'preview' || item.mode === 'edit') && tab.mode !== item.mode) {
+          patchTab(item.path, () => ({ mode: item.mode }))
+        }
+      }
+      if (saved && saved.active && editorStore.get().tabs.some((tab) => tab.path === saved.active)) {
+        editorStore.set({ active: saved.active })
+      }
+    }
+
     async function openIde(sessionId) {
       const sid = sessionId || resolveSessionId() || uiStore.get().sessionId
       const previous = { sessionId: uiStore.get().sessionId, root: uiStore.get().root }
+      const saved = readIdeState()
       uiStore.set({ open: true, sessionId: sid })
       // The renderer reloads itself when the bundle changes; remembering the
       // switch means a reload lands back in IDE mode instead of dropping out.
@@ -449,21 +511,35 @@ window.__ModuleLoader__.load({
       try {
         const info = await get('session', { sessionId: sid || '' })
         // Same session and the user picked a folder themselves: keep their
-        // choice instead of snapping back to the session cwd.
-        const root = previous.root && previous.sessionId === sid ? previous.root : info.cwd
+        // choice instead of snapping back to the session cwd. After a reload the
+        // remembered workspace wins over the session cwd.
+        const remembered = saved && saved.sessionId === sid && saved.root ? saved.root : null
+        const root = previous.root && previous.sessionId === sid ? previous.root : remembered || info.cwd
         // Only a different workspace invalidates the tabs: reopening the same
         // one used to clear every unsaved edit on the floor for no reason.
         if (root !== previous.root) editorStore.set({ tabs: [], active: null })
         uiStore.set({ root })
         setMessage('')
-        await refreshTree()
-        await expandFirstLevel(root)
+        const restore = saved && saved.root === root ? saved : null
+        await refreshTree(restore ? restore.expanded : null)
+        if (restore) {
+          if (!editorStore.get().tabs.length) await restoreTabs(restore)
+          if (typeof restore.treeScroll === 'number' && restore.treeScroll > 0) {
+            window.setTimeout(() => {
+              const node = document.querySelector('.dide-tree')
+              if (node) node.scrollTop = restore.treeScroll
+            }, 160)
+          }
+        } else {
+          await expandFirstLevel(root)
+        }
       } catch (error) {
         setMessage(`工作目录解析失败：${error.message}`)
       }
     }
 
     function closeIde() {
+      saveIdeState()
       uiStore.set({ open: false })
       try {
         window.localStorage.setItem(OPEN_FLAG, '0')
@@ -822,6 +898,22 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         let stopped = false
         const moved = new Map()
+        // Reparenting can drop a scrollTop, so the region's position is read back
+        // before the move and written after (only for the very same node).
+        const readScroll = (node) => ({
+          top: node.scrollTop,
+          inner: [...node.querySelectorAll('[data-conversation-scroll]')].map((el) => el.scrollTop),
+        })
+        const writeScroll = (node) => {
+          const saved = chatScroll.get(node)
+          if (!saved) return
+          chatScroll.delete(node)
+          node.scrollTop = saved.top
+          const inner = [...node.querySelectorAll('[data-conversation-scroll]')]
+          inner.forEach((el, index) => {
+            if (typeof saved.inner[index] === 'number') el.scrollTop = saved.inner[index]
+          })
+        }
 
         const slotOf = (target) => {
           const refs = refsRef.current || {}
@@ -832,6 +924,7 @@ window.__ModuleLoader__.load({
         const detach = (target) => {
           const entry = moved.get(target.key)
           if (!entry) return
+          chatScroll.set(entry.node, readScroll(entry.node))
           moved.delete(target.key)
           try {
             entry.node.removeAttribute('data-dsh-ide-moved')
@@ -856,6 +949,7 @@ window.__ModuleLoader__.load({
           node.setAttribute('data-dsh-ide-moved', target.key)
           slot.appendChild(node)
           moved.set(target.key, { node, placeholder })
+          writeScroll(node)
           report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }
@@ -1668,13 +1762,16 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const node = textareaRef.current
         if (node) {
-          node.scrollTop = 0
-          node.scrollLeft = 0
+          // Each tab remembers where it was left; only a first visit starts at
+          // the top.
+          const remembered = editorScroll.get(tab && tab.path) || { top: 0, left: 0 }
+          node.scrollTop = remembered.top
+          node.scrollLeft = remembered.left
           if (highlightRef.current) {
-            highlightRef.current.scrollTop = 0
-            highlightRef.current.scrollLeft = 0
+            highlightRef.current.scrollTop = remembered.top
+            highlightRef.current.scrollLeft = remembered.left
           }
-          if (gutterRef.current) gutterRef.current.scrollTop = 0
+          if (gutterRef.current) gutterRef.current.scrollTop = remembered.top
         }
         if (tab && tab.mode === 'edit' && node) node.focus()
       }, [tab && tab.path])
@@ -2002,6 +2099,7 @@ window.__ModuleLoader__.load({
                     onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
                     onScroll: (event) => {
                       const node = event.target
+                      if (tab) editorScroll.set(tab.path, { top: node.scrollTop, left: node.scrollLeft })
                       if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
                       if (highlightRef.current) {
                         highlightRef.current.scrollTop = node.scrollTop
@@ -2911,7 +3009,12 @@ window.__ModuleLoader__.load({
           }
         }
         window.addEventListener('keydown', onKey, true)
-        return () => window.removeEventListener('keydown', onKey, true)
+        // A reload (Ctrl+Alt+R or a crash) must land back in the same place too.
+        window.addEventListener('beforeunload', saveIdeState)
+        return () => {
+          window.removeEventListener('keydown', onKey, true)
+          window.removeEventListener('beforeunload', saveIdeState)
+        }
       }, [ui.open])
 
       if (!ui.open) return null
