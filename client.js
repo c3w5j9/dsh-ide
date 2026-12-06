@@ -867,6 +867,24 @@ window.__ModuleLoader__.load({
             if (entry && (!slot || !slot.contains(entry.node))) detach(target)
             if (!moved.has(target.key)) attach(target)
           }
+          layoutBlank()
+        }
+
+        // A session with no transcript renders its hero inside the composer seat,
+        // which made our fixed-height footer swallow half the pane and squeeze the
+        // transcript into a strip. When the seat is that tall, let it own the pane.
+        const layoutBlank = () => {
+          const chat = document.querySelector('.dide-chat')
+          if (!chat) return
+          const seat = document.querySelector(COMPOSER_SELECTOR)
+          const content = document.querySelector('[data-dsh-ide-moved="content"]')
+          const chatHeight = chat.getBoundingClientRect().height
+          const seatHeight = seat ? seat.getBoundingClientRect().height : 0
+          const contentHeight = content ? content.getBoundingClientRect().height : 0
+          // Tall seat + short transcript = the empty new-session page. A long
+          // composer draft alone must never hide an existing conversation.
+          const blank = chatHeight > 0 && seatHeight > chatHeight * 0.45 && contentHeight < chatHeight * 0.55
+          chat.classList.toggle('dide-chat-blank', blank)
         }
 
         sweep()
@@ -3127,6 +3145,10 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-chat-foot{flex:none;display:flex;flex-direction:column;min-height:0;
   border-top:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
 .dide-chat-foot:empty,.dide-chat-body:empty{display:none}
+/* New-session state: the hero lives inside the composer seat, so the seat takes
+   the whole pane and centres itself instead of splitting it with an empty body. */
+.dide-chat-blank .dide-chat-body{display:none}
+.dide-chat-blank .dide-chat-foot{flex:1;min-height:0;justify-content:safe center;border-top:none}
 [data-dsh-ide-moved="content"]{position:relative!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:100%!important;max-height:none!important;flex:1 1 auto!important;min-height:0!important;margin:0!important;
   padding:0!important;border:none!important;border-radius:0!important;box-shadow:none!important;transform:none!important;
