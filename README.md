@@ -28,7 +28,6 @@ icon.svg            插件图标
 locale/             展示元数据（zh / en）
 docs/DETAIL.md      插件详情页文档
 docs/CODE-ANALYSIS.md  代码分析报告（结构、缺陷、性能、规范对照）
-docs/preview/       入口按钮视觉稿（开发期留档，不参与运行）
 scripts/smoke.cjs   离线冒烟测试：加载 client.js 并跑 apply()
 ```
 
@@ -43,7 +42,7 @@ node --check client.js
 
 ## 边界
 
-- 只有只读的文件树：新建、重命名、删除未实现。
+- 删除不可撤销、目录需为空；高亮是正则着色，不是语法分析。
 - 文本上限 8MB（只读打开），写入请求体上限 9MB；超限隐藏保存入口。
 - 高亮是正则着色，不是语法分析；编辑态无补全、无 LSP。
 - 右侧会话靠搬 DOM 实现，DSH 侧重挂时会自动重挂，属 v1 妥协。

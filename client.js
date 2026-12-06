@@ -87,7 +87,6 @@ window.__ModuleLoader__.load({
       regex: false,
       // Share of the left column given to the tree while results are open.
       treeRatio: 0.45,
-      history: readSearchHistory(),
     })
 
     // Shared popup menu (tree rows, tabs) and the Ctrl+P palette.
@@ -113,7 +112,6 @@ window.__ModuleLoader__.load({
     // IDE state that must survive closing the mode (and a page reload): which
     // workspace, which tabs, which folders were open, where each scroller sat.
     const STATE_KEY = 'dsh-ide:state'
-    const SEARCH_KEY = 'dsh-ide:search-history'
     const editorScroll = new Map()
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
@@ -452,27 +450,6 @@ window.__ModuleLoader__.load({
     let searchToken = 0
     let searchTimer = 0
 
-    function readSearchHistory() {
-      try {
-        const raw = JSON.parse(window.localStorage.getItem(SEARCH_KEY) || '[]')
-        return Array.isArray(raw) ? raw.filter((item) => typeof item === 'string').slice(0, 8) : []
-      } catch {
-        return []
-      }
-    }
-
-    function rememberSearch(query) {
-      const value = String(query || '').trim()
-      if (value.length < 2) return
-      const next = [value, ...readSearchHistory().filter((item) => item !== value)].slice(0, 8)
-      try {
-        window.localStorage.setItem(SEARCH_KEY, JSON.stringify(next))
-      } catch {
-        /* storage unavailable */
-      }
-      searchStore.set({ history: next })
-    }
-
     function setSearchOption(patch) {
       searchStore.set(patch)
       const query = searchStore.get().query
@@ -527,7 +504,6 @@ window.__ModuleLoader__.load({
         })
         if (token !== searchToken) return
         searchStore.set({ results: data.results, scanning: false, scanned: data.scanned })
-        rememberSearch(query)
       } catch (error) {
         if (token !== searchToken) return
         searchStore.set({ results: [], scanning: false, scanned: 0 })
@@ -628,6 +604,9 @@ window.__ModuleLoader__.load({
         } else {
           await expandFirstLevel(root)
         }
+        // Keep the stored snapshot in step with what is on screen right now, so
+        // a reload lands on the same workspace even after a switch.
+        saveIdeState()
       } catch (error) {
         setMessage(`工作目录解析失败：${error.message}`)
       }
@@ -994,12 +973,32 @@ window.__ModuleLoader__.load({
       const name = window.prompt('重命名为', entry.name)
       if (!name || !name.trim() || name.trim() === entry.name) return
       const next = joinPath(parentPath(entry.path), name.trim())
+      const sep = entry.path.includes('\\') ? '\\' : '/'
+      // A directory rename moves everything below it, so tabs and cached
+      // listings have to follow instead of pointing at stale paths.
+      const remap = (path) =>
+        path === entry.path ? next : path.startsWith(entry.path + sep) ? next + path.slice(entry.path.length) : path
       try {
         await postTo('rename', { path: entry.path, to: next, root: uiStore.get().root || '' })
         editorStore.set((state) => ({
-          tabs: state.tabs.filter((tab) => tab.path !== entry.path),
-          active: state.active === entry.path ? null : state.active,
+          tabs: state.tabs.map((tab) => {
+            const moved = remap(tab.path)
+            return moved === tab.path ? tab : { ...tab, path: moved, name: nameOf(moved) }
+          }),
+          active: state.active ? remap(state.active) : null,
         }))
+        treeStore.set((state) => {
+          const entries = {}
+          for (const [dir, list] of Object.entries(state.entries)) {
+            entries[remap(dir)] = list.map((child) => {
+              const moved = remap(child.path)
+              return moved === child.path ? child : { ...child, path: moved, name: nameOf(moved) }
+            })
+          }
+          const expanded = {}
+          for (const [dir, value] of Object.entries(state.expanded)) expanded[remap(dir)] = value
+          return { entries, expanded }
+        })
         refreshAfterWrite(parentPath(entry.path))
         setMessage(`已重命名为 ${name.trim()}`)
       } catch (error) {
@@ -1011,24 +1010,36 @@ window.__ModuleLoader__.load({
       if (!window.confirm(`删除 ${entry.name}？此操作不可撤销。`)) return
       try {
         await postTo('remove', { path: entry.path, root: uiStore.get().root || '' })
-        editorStore.set((state) => ({
-          tabs: state.tabs.filter((tab) => tab.path !== entry.path),
-          active: state.active === entry.path ? null : state.active,
-        }))
-        treeStore.set((state) => {
-          const entries = { ...state.entries }
-          delete entries[entry.path]
-          return { entries }
-        })
-        refreshAfterWrite(parentPath(entry.path))
-        setMessage(`已删除 ${entry.name}`)
       } catch (error) {
         setMessage(`删除失败（目录需为空）：${error.message}`)
+        return
       }
+      // Drop everything that lived under the removed path: tabs, cached
+      // listings and expansion flags.
+      const within = (path) =>
+        path === entry.path || path.startsWith(entry.path + '\\') || path.startsWith(entry.path + '/')
+      editorStore.set((state) => {
+        const tabs = state.tabs.filter((tab) => !within(tab.path))
+        return { tabs, active: tabs.some((tab) => tab.path === state.active) ? state.active : null }
+      })
+      treeStore.set((state) => {
+        const entries = {}
+        for (const [dir, list] of Object.entries(state.entries)) if (!within(dir)) entries[dir] = list
+        const expanded = {}
+        for (const [dir, value] of Object.entries(state.expanded)) if (!within(dir)) expanded[dir] = value
+        return { entries, expanded }
+      })
+      refreshAfterWrite(parentPath(entry.path))
+      setMessage(`已删除 ${entry.name}`)
     }
 
     function openMenu(x, y, items) {
-      menuStore.set({ open: true, x, y, items })
+      // Positioned from the cursor, so keep the popup inside the window.
+      const width = 210
+      const height = items.length * 30 + 12
+      const left = Math.max(6, Math.min(Math.round(x), window.innerWidth - width - 6))
+      const top = Math.max(6, Math.min(Math.round(y), window.innerHeight - height - 6))
+      menuStore.set({ open: true, x: left, y: top, items })
     }
 
     function closeMenu() {
@@ -1228,6 +1239,8 @@ window.__ModuleLoader__.load({
             if (!node || !node.isConnected) return
             const all = [node, ...node.querySelectorAll('*')]
             for (const el of all) {
+              // Never touch the composer's own draft scroller.
+              if (el.closest && el.closest('[data-composer-seat]')) continue
               if (el.scrollHeight > el.clientHeight + 2) el.scrollTop = el.scrollHeight
             }
           }
@@ -2533,6 +2546,9 @@ window.__ModuleLoader__.load({
                   tabDragPath = null
                   reorderTabs(from, item.path)
                 },
+                onDragEnd: () => {
+                  tabDragPath = null
+                },
               },
               h(Icon, { name: item.kind === 'image' ? 'image' : item.kind === 'markdown' ? 'markdown' : 'file' }),
                 h('span', { className: 'dide-tab-name' }, item.name),
@@ -3704,7 +3720,6 @@ window.__ModuleLoader__.load({
 
     function QuickOpen() {
       const palette = useStore(paletteStore)
-      const inputRef = React.useRef(null)
       if (!palette.open) return null
       const query = palette.query.trim()
       const ranked = query
@@ -3722,7 +3737,6 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dide-palette', onPointerDown: (event) => event.stopPropagation() },
           h('input', {
-            ref: inputRef,
             className: 'dide-palette-input',
             autoFocus: true,
             spellCheck: false,
@@ -4108,7 +4122,6 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
   border-bottom:1px solid var(--dide-border)}
 .dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
 .dide-hit:hover{background:var(--dide-hover)}
-.dide-hit-path{font-size:12px;color:var(--dide-accent)}
 .dide-hit-line{font-size:11px;color:var(--dide-label-3)}
 .dide-hit-text{font-family:var(--dide-mono);font-size:11.5px;color:var(--dide-label-2);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -4276,7 +4289,6 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-md th,.dide-md td{border:1px solid var(--dide-border);padding:5px 10px;text-align:left}
 .dide-md th{background:var(--dide-surface-2);font-weight:600}
 .dide-empty{padding:12px;color:var(--dide-label-3);font-size:12px}
-.dide-empty-center{display:flex;align-items:center;justify-content:center;flex:1}
 /* First screen of a workspace. */
 .dide-welcome{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;justify-content:center;gap:16px;
   padding:36px 44px;color:var(--dide-label-2)}
@@ -4387,9 +4399,6 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-hit-group:first-child{border-top:none;margin-top:0}
 .dide-hit-group-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dide-accent)}
 .dide-hit-count{flex:none;font-variant-numeric:tabular-nums}
-.dide-search-tags{display:flex;flex-wrap:wrap;gap:6px;padding:2px 4px 8px}
-.dide-search-history-inline{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 8px 7px}
-.dide-search-history-label{font-size:11px;color:var(--dide-label-3)}
 .dide-file-hit{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px;cursor:pointer}
 .dide-file-hit:hover{background:var(--dide-hover)}
 .dide-file-hit-name{font-size:12.5px;color:var(--dide-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

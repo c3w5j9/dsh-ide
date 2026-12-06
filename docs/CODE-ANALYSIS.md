@@ -880,7 +880,7 @@ Remove-Item $p
 - `preview/` → `docs/preview/`（设计留档，不参与运行）。
 - 新增 `README.md`、`.gitignore`、`npm test`；`docs/DETAIL.md` 重写为与实现一致的端点/上限/快捷键说明。
 
-包内文件从 55 个降到 15 个：运行时 8 个（`package.json`、`cordis.patch.yml`、`index.js`、`client.js`、`icon.svg`、`locale/*.json` ×2、`docs/DETAIL.md`），仓库文档 7 个（`README.md`、`.gitignore`、`.gitattributes`、`docs/CODE-ANALYSIS.md`、`docs/preview/*` ×2、`scripts/smoke.cjs`）。打包安装时 `files` 只带运行时那 8 个。
+包内文件从 55 个降到 13 个：运行时 8 个（`package.json`、`cordis.patch.yml`、`index.js`、`client.js`、`icon.svg`、`locale/*.json` ×2、`docs/DETAIL.md`），仓库文档 5 个（`README.md`、`.gitignore`、`.gitattributes`、`docs/CODE-ANALYSIS.md`、`scripts/smoke.cjs`）。打包安装时 `files` 只带运行时那 8 个。
 
 **当前行号基准**：`client.js` 2677 行 / 114,839 B，`index.js` 434 行 / 13,372 B。
 
@@ -973,6 +973,28 @@ Remove-Item $p
 - **根因**：`detach()` 里现场读取 `scrollTop` 并存档，而这一刻节点往往已被 React 重新挂载/清空，读到的是 `0`；`attach()` 又把这个 `0` 写回去，于是"恢复"成了"滚到顶"。
 - **修复**：位置只在**真实滚动事件**时采样（`scroll` 捕获阶段监听，覆盖内层滚动容器），`detach` 不再采样；首次挂载前先记录 App 自己的位置再搬；写回时只写非零值，并在 0/rAF/120 ms/420 ms 重放四次，抵消挂载后的布局重置。快照以**节点本身**为键，换会话不会串位。
 - **再修正（0.3.6）**：按"恢复上次位置"的思路仍然是错的——用户要的是**进出 IDE 都停在最新一条消息**。于是彻底删掉位置快照，改为 `scrollToBottom(node)`：搬入与搬出后都把会话里所有可滚动容器的 `scrollTop` 置为 `scrollHeight`，并在 0/rAF/120/420 ms 重放，抵消挂载后的布局重置。副作用是"翻历史时切模式会跳到底部"，这是用户明确要的行为。
+
+### 16.12 2026-12-06 23:5x · 0.4.0：收尾审计、清理与打包
+
+**修掉的缺陷**
+
+| 缺陷 | 处理 |
+| --- | --- |
+| 目录重命名后，目录下的标签与缓存仍指向旧路径 | `renameEntry` 对 `entries/expanded/tabs/active` 做前缀重映射 |
+| 删除目录只清掉顶层标签与缓存 | `deleteEntry` 按前缀清除标签、`entries`、`expanded` |
+| 右键菜单在窗口底部越界 | `openMenu` 按窗口边界夹取坐标 |
+| 切换工作区后重载会回到旧目录 | `openIde` 结束时写回状态快照（root/session 与实际显示同步） |
+| `scrollToBottom` 会把写了一半的草稿输入框也滚到底 | 跳过 `[data-composer-seat]` 子树 |
+
+**清理**
+
+- 删除搜索历史功能（界面已不展示，只剩 localStorage 读写）：`SEARCH_KEY`、`readSearchHistory`、`rememberSearch`、`store.history`；
+- 删除上一版遗留的会话滚动快照 `chatScroll`/`readScroll`/`writeScroll`；
+- 删除未使用的 `inputRef` 与 5 条无用 CSS（`.dide-empty-center`、`.dide-hit-path`、`.dide-search-history-inline`、`.dide-search-history-label`、`.dide-search-tags`）；
+- 删除 `docs/preview/`（入口按钮视觉稿 HTML + PNG，属于开发期截图/稿），仓库文件 15 → 13。
+
+**打包核对**：`npm pack --dry-run` → 9 个文件、59.4 kB（`README.md`、`client.js`、`cordis.patch.yml`、`docs/DETAIL.md`、`icon.svg`、`index.js`、`locale/en.json`、`locale/zh.json`、`package.json`），`files` 字段与实际内容一致。
+
 
 
 
