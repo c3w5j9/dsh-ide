@@ -17,7 +17,7 @@
     "cordis.patch.yml",
     "package.json",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
     "icon.svg"
   ],
   "scripts": {
