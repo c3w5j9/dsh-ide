@@ -1758,25 +1758,48 @@ window.__ModuleLoader__.load({
       return path.toLowerCase().startsWith(root.toLowerCase()) ? path.slice(root.length + 1) : path
     }
 
+    function dirOf(path, root) {
+      const relative = relativeTo(path, root)
+      const cut = Math.max(relative.lastIndexOf('\\'), relative.lastIndexOf('/'))
+      return cut > 0 ? relative.slice(0, cut) : '.'
+    }
+
     function SearchResults() {
       const search = useStore(searchStore)
       const root = useStore(uiStore).root
-      if (!search.query.trim()) {
-        if (!search.history.length) return null
+      const query = search.query.trim()
+      // An empty box means "show me the tree again": no overlay at all.
+      if (!query) return null
+      if (search.mode === 'name') {
+        // Filename hits are files, not lines: render a file list, no line numbers.
+        // Dedupe by path so an older host that answers with content rows still
+        // renders one row per file.
+        const seen = new Set()
+        const files = search.results.filter((hit) => {
+          if (seen.has(hit.path)) return false
+          seen.add(hit.path)
+          return true
+        })
         return h(
           'div',
-          { className: 'dide-search-results dide-search-history' },
-          h('div', { className: 'dide-search-meta' }, '最近搜索'),
+          { className: 'dide-search-results dide-search-files' },
           h(
             'div',
-            { className: 'dide-search-tags' },
-            search.history.map((item) =>
-              h('button', { key: item, type: 'button', className: 'dide-chip', onClick: () => void runSearch(item) }, item),
+            { className: 'dide-search-meta' },
+            search.scanning ? '搜索文件名…' : `${files.length} 个文件 · 扫描 ${search.scanned} 个`,
+          ),
+          files.map((hit) =>
+            h(
+              'div',
+              { key: hit.path, className: 'dide-file-hit', title: hit.path, onClick: () => void openFile(hit.path) },
+              h('span', { className: 'dide-file-dot', style: { background: fileColor(hit.path) } }),
+              h('span', { className: 'dide-file-hit-name' }, nameOf(hit.path)),
+              h('span', { className: 'dide-file-hit-dir' }, dirOf(hit.path, root)),
             ),
           ),
         )
       }
-      // Group by file: a flat list loses the shape of a multi-file result set.
+      // Content hits stay grouped by file with line numbers.
       const groups = new Map()
       for (const hit of search.results) {
         const list = groups.get(hit.path) || []
@@ -1800,10 +1823,10 @@ window.__ModuleLoader__.load({
               {
                 key: path + ':' + hit.line + ':' + (hit.text || '').length,
                 className: 'dide-hit',
-                title: path + (hit.line ? ':' + hit.line : ''),
+                title: path + ':' + hit.line,
                 onClick: () => void openFile(path),
               },
-              hit.line ? h('span', { className: 'dide-hit-line' }, ':' + hit.line) : null,
+              h('span', { className: 'dide-hit-line' }, ':' + hit.line),
               h('div', { className: 'dide-hit-text' }, (hit.text || '').trim().slice(0, 160)),
             ),
           )
@@ -1815,7 +1838,9 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-search-meta' },
-          search.scanning ? '搜索中…' : `${search.results.length} 处匹配 / 扫描 ${search.scanned} 个文件`,
+          search.scanning
+            ? '搜索内容…'
+            : `${search.results.length} 处匹配 · ${groups.size} 个文件 · 扫描 ${search.scanned} 个`,
         ),
         rows,
       )
@@ -1825,6 +1850,7 @@ window.__ModuleLoader__.load({
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
       const search = useStore(searchStore)
+      const [searchFocused, setSearchFocused] = React.useState(false)
       const treeRef = React.useRef(null)
       const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
@@ -1880,6 +1906,8 @@ window.__ModuleLoader__.load({
             placeholder: search.mode === 'name' ? '搜索文件名…' : '搜索文件内容…',
             value: search.query,
             onChange: (event) => void runSearch(event.target.value),
+            onFocus: () => setSearchFocused(true),
+            onBlur: () => setSearchFocused(false),
           }),
         ),
         h(
@@ -1916,6 +1944,16 @@ window.__ModuleLoader__.load({
             '.*',
           ),
         ),
+        searchFocused && !search.query.trim() && search.history.length
+          ? h(
+              'div',
+              { className: 'dide-search-history-inline' },
+              h('span', { className: 'dide-search-history-label' }, '最近'),
+              search.history.map((item) =>
+                h('button', { key: item, type: 'button', className: 'dide-chip', onClick: () => void runSearch(item) }, item),
+              ),
+            )
+          : null,
         h(
           'div',
           { className: 'dide-tree-wrap' },
@@ -4251,6 +4289,13 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-hit-group-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dide-accent)}
 .dide-hit-count{flex:none;font-variant-numeric:tabular-nums}
 .dide-search-tags{display:flex;flex-wrap:wrap;gap:6px;padding:2px 4px 8px}
+.dide-search-history-inline{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 8px 7px}
+.dide-search-history-label{font-size:11px;color:var(--dide-label-3)}
+.dide-search-files .dide-file-hit{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px;cursor:pointer}
+.dide-file-hit:hover{background:var(--dide-hover)}
+.dide-file-hit-name{font-size:12.5px;color:var(--dide-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-file-hit-dir{margin-left:auto;min-width:0;font-size:11px;color:var(--dide-label-3);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
 
 /* ---- banners with actions ---- */
 .dide-banner-warn{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-state-warn-primary,#e6b450)}
