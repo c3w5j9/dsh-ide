@@ -916,6 +916,7 @@ window.__ModuleLoader__.load({
                   foot: box('.dide-chat-foot'),
                   content: box('[data-dsh-ide-moved="content"]'),
                   seat: box('[data-composer-seat]'),
+                  card: box('[data-dsh-ide-moved="composer"] > *'),
                   session: sid,
                   blank,
                   contentChildren: content ? content.childElementCount : -1,
@@ -3194,7 +3195,13 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 [data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow:auto!important}
 [data-dsh-ide-moved="composer"]{position:static!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:auto!important;max-height:none!important;min-height:0!important;margin:0!important;border:none!important;
-  box-shadow:none!important;transform:none!important;background:transparent!important}
+  box-shadow:none!important;transform:none!important;background:transparent!important;
+  /* The app lays the composer out as a flow box; the seat kept its flex layout
+     after the move, so the card shrank to fit-content (~380px). Force stacking
+     and let children fill, capped so it still looks like the app's composer. */
+  display:block!important}
+[data-dsh-ide-moved="composer"] > *{width:100%!important;max-width:720px!important;
+  margin-left:auto!important;margin-right:auto!important}
 .dide-status{display:flex;align-items:center;gap:16px;height:26px;flex:none;padding:0 14px;font-size:11.5px;
   color:var(--dide-label-3);border-top:1px solid var(--dide-border);background:var(--dide-surface-2);
   font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
