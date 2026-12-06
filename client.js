@@ -528,6 +528,67 @@ window.__ModuleLoader__.load({
       pickerStore.set({ busy: false })
       await refreshTree()
       await expandFirstLevel(path)
+      // Bring the conversation along: the app switches to a session that belongs
+      // to this workspace, exactly like clicking it in the sidebar. Without this
+      // the tree moved but the right pane stayed in the old workspace.
+      if (registered && registered.workspace && registered.workspace.id) {
+        await followWorkspace(registered.workspace.id, title, path)
+      }
+    }
+
+    // Wait for the app to mount the session that belongs to the new workspace.
+    async function waitForNewSession(previous) {
+      for (let tries = 0; tries < 18; tries += 1) {
+        const sid = resolveSessionId()
+        if (sid && sid !== previous) return sid
+        await new Promise((resolve) => window.setTimeout(resolve, 120))
+      }
+      return resolveSessionId()
+    }
+
+    // Switching workspace has to move the app, not just the tree: the sidebar
+    // action behind it is openWorkspace(id), which connects a session in that
+    // workspace and shows it in the main panel.
+    async function followWorkspace(workspaceId, title, path) {
+      const uiWorkspace = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('uiWorkspace') : null
+      if (!uiWorkspace || typeof uiWorkspace.openWorkspace !== 'function') return
+      const wasOpen = uiStore.get().open
+      const previous = uiStore.get().sessionId
+      try {
+        // Hand the conversation DOM back first: a node moved out of the old
+        // workspace would otherwise survive the switch inside our pane.
+        if (wasOpen) closeIde()
+        // The client workspace list is fed by a stream, so a workspace created a
+        // moment ago can still be "unknown" to openWorkspace for a few frames.
+        let lastError = null
+        let opened = false
+        for (let attempt = 0; attempt < 8 && !opened; attempt += 1) {
+          try {
+            await uiWorkspace.openWorkspace(workspaceId)
+            opened = true
+          } catch (error) {
+            lastError = error
+            if (!/unknown workspace/i.test(String(error && error.message))) break
+            await new Promise((resolve) => window.setTimeout(resolve, 150))
+          }
+        }
+        if (!opened) throw lastError || new Error('workspace did not open')
+        const next = await waitForNewSession(previous)
+        if (wasOpen) {
+          await openIde(next || undefined)
+          // A brand-new workspace has no session yet, so openIde fell back to
+          // the old cwd: pin the tree back to the folder the user picked.
+          if (uiStore.get().root !== path) {
+            uiStore.set({ root: path })
+            await refreshTree()
+            await expandFirstLevel(path)
+          }
+        }
+        setMessage(`已切换到工作区：${title}，会话已跟过来`)
+      } catch (error) {
+        if (wasOpen && !uiStore.get().open) void openIde()
+        setMessage(`工作区已切换，但会话没能跟过去：${error.message}`)
+      }
     }
 
     // The workspace service is optional: without it the IDE still browses the
@@ -2549,13 +2610,17 @@ window.__ModuleLoader__.load({
   border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2)}
 .dide-brand{font-weight:600;font-size:11.5px;letter-spacing:.6px;color:var(--dide-label);
   padding:2px 6px;border-radius:5px;background:var(--dide-hover)}
-.dide-root-path{max-width:52%;min-width:0;display:inline-flex;align-items:center;overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap;background:transparent;border:1px solid transparent;border-radius:5px;padding:2px 6px;
-  color:var(--dide-label-3);font-family:inherit;font-size:12px;line-height:1.35;cursor:text;text-align:left;
-  font-variant-numeric:tabular-nums}
-.dide-root-path:hover{background:var(--dide-hover);color:var(--dide-label-2);border-color:var(--dide-border)}
-.dide-root-input{max-width:56%;min-width:240px;padding:3px 7px;border-radius:5px;border:1px solid var(--dide-accent);
-  background:var(--dide-surface);color:var(--dide-label);font-family:inherit;font-size:12px;outline:none}
+/* Same chip as .dide-top-btn (border, radius, padding, colour) so the path and
+   the folder button read as one control row; it only differs by being wider and
+   editable on click. Transparent fill - no white plate behind the path. */
+.dide-root-path{display:inline-flex;align-items:center;flex:0 1 auto;min-width:0;max-width:62%;
+  padding:3px 9px;border:1px solid var(--dide-border);border-radius:6px;background:transparent;
+  color:var(--dide-label-2);font-family:inherit;font-size:12px;line-height:1.35;cursor:text;text-align:left;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.dide-root-path:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-root-input{flex:0 1 auto;max-width:62%;min-width:240px;padding:3px 8px;border-radius:6px;
+  border:1px solid var(--dide-accent);background:var(--dide-surface-2);color:var(--dide-label);
+  font-family:inherit;font-size:12px;line-height:1.35;outline:none}
 .dide-topbar-spacer{flex:1}
 .dide-top-btn{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid var(--dide-border);
   color:var(--dide-label-2);border-radius:6px;padding:3px 9px;font-size:12px;font-family:inherit;cursor:pointer;line-height:1.35}
