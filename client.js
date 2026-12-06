@@ -83,6 +83,10 @@ window.__ModuleLoader__.load({
     // Folder picker: browse the disk, then bind the IDE to the chosen directory.
     const pickerStore = createStore({ open: false, path: '', entries: [], loading: false, error: '', busy: false })
 
+    // Workspace menu: the app's own workspace rows, so an existing one is one
+    // click away instead of typing its path again.
+    const wsStore = createStore({ open: false, items: [] })
+
     // In-file search (Ctrl+F inside the IDE).
     const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
     const caretStore = createStore({ line: 1, col: 1, sel: 0 })
@@ -498,6 +502,54 @@ window.__ModuleLoader__.load({
 
     function closePicker() {
       pickerStore.set({ open: false })
+    }
+
+    /* ------------------------------------------------------------ workspaces */
+
+    // `ctx.workspaces.list` is the Host-authoritative snapshot the sidebar reads;
+    // it carries { workspaceId, path, title, sessionIds } per row.
+    function readWorkspaceList() {
+      const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('workspaces') : null
+      const source = service && service.list
+      if (!source || typeof source.getSnapshot !== 'function') return []
+      const snapshot = source.getSnapshot()
+      const items = snapshot && Array.isArray(snapshot.items) ? snapshot.items : []
+      return items
+        .filter((item) => item && item.workspaceId && item.path)
+        .map((item) => ({
+          id: item.workspaceId,
+          title: item.title || item.path,
+          path: item.path,
+          sessions: Array.isArray(item.sessionIds) ? item.sessionIds.length : 0,
+        }))
+    }
+
+    function openWorkspaceMenu() {
+      wsStore.set({ open: true, items: readWorkspaceList() })
+    }
+
+    function closeWorkspaceMenu() {
+      wsStore.set({ open: false })
+    }
+
+    async function openWorkspaceItem(item) {
+      wsStore.set({ open: false })
+      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
+      if (dirty && !window.confirm('切换工作区会关闭当前标签，未保存的改动会丢失。继续？')) return
+      // A workspace whose folder was moved or deleted must not be opened blindly.
+      try {
+        await get('tree', { path: item.path })
+      } catch (error) {
+        setMessage(`工作区目录不可用：${item.path}（${error.message}）`)
+        return
+      }
+      uiStore.set({ root: item.path })
+      treeStore.set({ entries: {}, loading: {}, expanded: {} })
+      editorStore.set({ tabs: [], active: null })
+      setMessage(`正在打开工作区：${item.title}`)
+      await refreshTree()
+      await expandFirstLevel(item.path)
+      await followWorkspace(item.id, item.title, item.path)
     }
 
     // Switching the IDE root. The app's own workspace service is the authority:
@@ -2466,6 +2518,57 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function WorkspaceMenu() {
+      const menu = useStore(wsStore)
+      const ui = useStore(uiStore)
+      // The snapshot is fed by a Host stream: follow it while the menu is open
+      // so a workspace created in another window shows up without reopening.
+      React.useEffect(() => {
+        if (!menu.open) return undefined
+        const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('workspaces') : null
+        const source = service && service.list
+        if (!source || typeof source.subscribe !== 'function') return undefined
+        const sync = () => wsStore.set({ items: readWorkspaceList() })
+        sync()
+        return source.subscribe(sync)
+      }, [menu.open])
+      if (!menu.open) return null
+      return h(
+        'div',
+        { className: 'dide-picker-mask', onPointerDown: closeWorkspaceMenu },
+        h(
+          'div',
+          { className: 'dide-picker', onPointerDown: (event) => event.stopPropagation() },
+          h('div', { className: 'dide-picker-head' }, '打开工作区'),
+          h(
+            'div',
+            { className: 'dide-picker-list' },
+            menu.items.length
+              ? menu.items.map((item) =>
+                  h(
+                    'div',
+                    {
+                      key: item.id,
+                      className: 'dide-ws-row' + (item.path === ui.root ? ' dide-ws-row-current' : ''),
+                      title: item.path,
+                      onClick: () => void openWorkspaceItem(item),
+                    },
+                    h('span', { className: 'dide-ws-title' }, item.title),
+                    h('span', { className: 'dide-ws-path' }, item.path),
+                  ),
+                )
+              : h('div', { className: 'dide-picker-note' }, '还没有工作区。用「打开文件夹」选一个目录，会自动登记为工作区。'),
+          ),
+          h(
+            'div',
+            { className: 'dide-picker-foot' },
+            h('span', { className: 'dide-picker-current' }, `${menu.items.length} 个工作区`),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closeWorkspaceMenu }, '关闭'),
+          ),
+        ),
+      )
+    }
+
     function IdeShell() {
       const ui = useStore(uiStore)
       const contentRef = React.useRef(null)
@@ -2543,6 +2646,16 @@ window.__ModuleLoader__.load({
             h(Icon, { name: 'folder' }),
             '打开文件夹',
           ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn',
+              title: '打开已有工作区（会话一起切过去）',
+              onClick: openWorkspaceMenu,
+            },
+            '打开工作区',
+          ),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
             'button',
@@ -2575,6 +2688,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         h(FolderPicker),
+        h(WorkspaceMenu),
       )
     }
 
@@ -2619,7 +2733,7 @@ window.__ModuleLoader__.load({
 /* Same chip as .dide-top-btn (border, radius, padding, colour) so the path and
    the folder button read as one control row; it only differs by being wider and
    editable on click. Transparent fill - no white plate behind the path. */
-.dide-root-path{display:inline-flex;align-items:center;flex:0 1 auto;min-width:0;max-width:62%;
+.dide-root-path{display:inline-flex;align-items:center;flex:0 1 auto;min-width:0;max-width:50%;
   padding:3px 9px;border:1px solid var(--dide-border);border-radius:6px;background:transparent;
   color:var(--dide-label-2);font-family:inherit;font-size:12px;line-height:1.35;cursor:text;text-align:left;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
@@ -2628,7 +2742,7 @@ window.__ModuleLoader__.load({
   border:1px solid var(--dide-accent);background:var(--dide-surface-2);color:var(--dide-label);
   font-family:inherit;font-size:12px;line-height:1.35;outline:none}
 .dide-topbar-spacer{flex:1}
-.dide-top-btn{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid var(--dide-border);
+.dide-top-btn{display:inline-flex;align-items:center;flex:none;gap:5px;background:transparent;border:1px solid var(--dide-border);
   color:var(--dide-label-2);border-radius:6px;padding:3px 9px;font-size:12px;font-family:inherit;cursor:pointer;line-height:1.35}
 .dide-top-btn:hover{background:var(--dide-hover);color:var(--dide-label)}
 .dide-top-btn-primary{border-color:var(--dide-accent);color:var(--dide-accent)}
@@ -2655,6 +2769,12 @@ window.__ModuleLoader__.load({
 .dide-picker-foot{display:flex;align-items:center;gap:8px}
 .dide-picker-current{flex:1;min-width:0;font-size:11.5px;color:var(--dide-label-3);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+.dide-ws-row{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-radius:5px;cursor:pointer}
+.dide-ws-row:hover{background:var(--dide-hover)}
+.dide-ws-row-current{background:color-mix(in srgb,var(--dide-accent) 12%,transparent)}
+.dide-ws-title{font-size:12.5px;color:var(--dide-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-ws-path{font-size:11px;color:var(--dide-label-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
