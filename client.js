@@ -115,9 +115,6 @@ window.__ModuleLoader__.load({
     const STATE_KEY = 'dsh-ide:state'
     const SEARCH_KEY = 'dsh-ide:search-history'
     const editorScroll = new Map()
-    // Conversation scroll, keyed by the moved node itself: a re-mounted region
-    // from another session must not inherit the previous one's position.
-    const chatScroll = new Map()
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
     const MIN_LEFT = 180
@@ -1223,26 +1220,15 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         let stopped = false
         const moved = new Map()
-        // Reparenting can drop a scrollTop. Positions are sampled from real
-        // scroll events (never at detach time, where a fresh mount may already
-        // have reset them to 0) and written back after the move, with retries so
-        // a late layout pass cannot leave the pane at the top.
-        const readScroll = (node) => {
-          const snapshot = new Map()
-          const all = [node, ...node.querySelectorAll('*')]
-          for (const el of all) {
-            if (el.scrollTop > 0) snapshot.set(el, el.scrollTop)
-          }
-          return snapshot
-        }
-        const writeScroll = (node) => {
-          const saved = chatScroll.get(node)
-          if (!saved || !saved.size) return
+        // The conversation is meant to sit at the newest message on both sides of
+        // the switch. Reparenting resets the scroller, so the bottom is re-applied
+        // a few times to survive the layout passes that follow a mount.
+        const scrollToBottom = (node) => {
           const apply = () => {
-            for (const [el, top] of saved) {
-              if (el !== node && !node.contains(el)) continue
-              if (Math.abs(el.scrollTop - top) < 2) continue
-              el.scrollTop = top
+            if (!node || !node.isConnected) return
+            const all = [node, ...node.querySelectorAll('*')]
+            for (const el of all) {
+              if (el.scrollHeight > el.clientHeight + 2) el.scrollTop = el.scrollHeight
             }
           }
           apply()
@@ -1260,8 +1246,6 @@ window.__ModuleLoader__.load({
         const detach = (target) => {
           const entry = moved.get(target.key)
           if (!entry) return
-          if (entry.onScroll) entry.node.removeEventListener('scroll', entry.onScroll, true)
-          if (entry.cancel) entry.cancel()
           moved.delete(target.key)
           try {
             entry.node.removeAttribute('data-dsh-ide-moved')
@@ -1272,6 +1256,8 @@ window.__ModuleLoader__.load({
           } catch {
             /* the app already replaced the node */
           }
+          // Back in the app's own layout: land on the newest message again.
+          scrollToBottom(entry.node)
         }
 
         const attach = (target) => {
@@ -1284,33 +1270,9 @@ window.__ModuleLoader__.load({
           const placeholder = document.createComment('dsh-ide-' + target.key)
           parent.insertBefore(placeholder, node)
           node.setAttribute('data-dsh-ide-moved', target.key)
-          // First open has no history: remember where the app itself was
-          // scrolled before the reparent, then replay it after the move.
-          const before = readScroll(node)
-          if (before.size) chatScroll.set(node, before)
           slot.appendChild(node)
-          // Track the real scroll positions from the element's own scroll events
-          // (capture phase sees inner scrollers too), so a remount restores the
-          // last place the user actually read.
-          let frame = 0
-          const onScroll = () => {
-            if (frame) return
-            frame = window.requestAnimationFrame(() => {
-              frame = 0
-              const snapshot = readScroll(node)
-              if (snapshot.size) chatScroll.set(node, snapshot)
-            })
-          }
-          node.addEventListener('scroll', onScroll, true)
-          moved.set(target.key, {
-            node,
-            placeholder,
-            onScroll,
-            cancel: () => {
-              if (frame) window.cancelAnimationFrame(frame)
-            },
-          })
-          writeScroll(node)
+          moved.set(target.key, { node, placeholder })
+          scrollToBottom(node)
           report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }
