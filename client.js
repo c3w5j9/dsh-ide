@@ -1338,6 +1338,7 @@ window.__ModuleLoader__.load({
     function FilePane() {
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
+      const treeRef = React.useRef(null)
       const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
         'div',
@@ -1378,10 +1379,16 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: 'dide-tree' },
-          rootEntries
-            ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
-            : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+          { className: 'dide-tree-wrap' },
+          h(
+            'div',
+            { className: 'dide-tree', ref: treeRef },
+            rootEntries
+              ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+              : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+          ),
+          // Same overlay scrollbar as the editor: one component, one palette.
+          h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
         ),
         h(SearchResults),
       )
@@ -1463,7 +1470,8 @@ window.__ModuleLoader__.load({
         const onScroll = () => schedule(true)
         node.addEventListener('scroll', onScroll, { passive: true })
         const tick = window.setInterval(() => schedule(false), 600)
-        schedule(true)
+        // Measure once without revealing: the bar only shows up while scrolling.
+        schedule(false)
         return () => {
           node.removeEventListener('scroll', onScroll)
           window.clearInterval(tick)
@@ -3104,7 +3112,9 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-search-box:focus-within{border-color:var(--dide-accent)}
 .dide-search-input{flex:1;min-width:0;background:transparent;border:none;outline:none;color:var(--dide-label);font-size:12px;font-family:inherit}
 .dide-search-input::placeholder{color:var(--dide-label-3)}
-.dide-tree{flex:1;overflow:auto;padding:2px 6px 12px}
+.dide-tree-wrap{flex:1;min-height:0;display:flex;position:relative}
+.dide-tree{flex:1;min-width:0;overflow:auto;padding:2px 6px 12px;scrollbar-width:none}
+.dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
 .dide-row:hover{background:var(--dide-hover)}
 .dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
@@ -3229,8 +3239,11 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
    it owns its 10px column, so the rail hugs the pane divider instead of drawing
    over it, and it reuses the minimap's palette down to the same pixels. */
 .dide-vscroll{position:relative;flex:none;order:3;align-self:stretch;width:10px;
-  background:transparent;border:none;
-  cursor:pointer;touch-action:none;overflow:hidden}
+  background:transparent;border:none;cursor:pointer;touch-action:none;overflow:hidden;
+  /* Quiet until the content actually moves: fade in on scroll, fade out 2.6s
+     after the last tick so both panes behave the same way. */
+  opacity:0;pointer-events:none;transition:opacity .45s ease}
+.dide-vscroll.is-live{opacity:1;pointer-events:auto}
 .dide-vscroll-thumb{position:absolute;left:1px;right:1px;border-radius:4px;
   background:var(--dide-rail-fill);border:1px solid var(--dide-rail-edge);
   transition:background .15s ease,border-color .15s ease,opacity .2s ease}
