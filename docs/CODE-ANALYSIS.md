@@ -880,7 +880,7 @@ Remove-Item $p
 - `preview/` → `docs/preview/`（设计留档，不参与运行）。
 - 新增 `README.md`、`.gitignore`、`npm test`；`docs/DETAIL.md` 重写为与实现一致的端点/上限/快捷键说明。
 
-包内文件从 55 个降到 12 个，运行所需只剩 `index.js` + `client.js` + 清单 + locale + 图标。
+包内文件从 55 个降到 15 个：运行时 8 个（`package.json`、`cordis.patch.yml`、`index.js`、`client.js`、`icon.svg`、`locale/*.json` ×2、`docs/DETAIL.md`），仓库文档 7 个（`README.md`、`.gitignore`、`.gitattributes`、`docs/CODE-ANALYSIS.md`、`docs/preview/*` ×2、`scripts/smoke.cjs`）。打包安装时 `files` 只带运行时那 8 个。
 
 **当前行号基准**：`client.js` 2677 行 / 114,839 B，`index.js` 434 行 / 13,372 B。
 
