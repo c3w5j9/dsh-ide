@@ -922,6 +922,13 @@ Remove-Item $p
 - **打开会话**：`uiWorkspace.openSession(sessionId)`（`SessionTarget` 就是 session id），同样先退出 IDE 归还会话 DOM，再切、再重挂。打开逻辑抽成 `reopenAround(action, label, path)`，工作区与会话共用。
 - **细节**：点工作区名优先打开它最近的非空白会话，只有真的没有会话时才回到空白分支；重复点当前会话会直接提示"已在该会话"，不再白等一轮。
 
+### 16.7 2026-12-06 21:5x · 0.1.7：打开文件夹复用历史会话 + 工作区引导页
+
+- **打开文件夹也落到空白页**：`applyRoot()` 之前一律走 `followWorkspace()`（`openWorkspace` → `connectBlank`），所以即便目录早已是带历史的工作区，也会开一个空白草稿。现在先 `sessionsOf(view)` 取该工作区会话，有非空白会话就 `followSession(最近一条)`，只有真的没有历史才回落到空白。
+- **引导页**：编辑器空态从一行"从左侧选择文件开始编辑"换成 `WelcomePane`——工作区名 + 完整路径、下一步提示（空目录会明说"在右侧输入第一条消息"）、「打开文件夹 / 打开工作区」按钮、根目录前 10 个文件的一键打开、Ctrl+Shift+I / Ctrl+S / Ctrl+F / Ctrl+Alt+R 等快捷键。切换工作区后标签被清空，所以打开新目录默认看到的就是这页。
+- **数据复用**：`sessionsOf(view)` 抽出来同时服务菜单与 `applyRoot`，避免两处排序/取标题逻辑漂移。
+
+
 
 
 

@@ -506,45 +506,45 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------ workspaces */
 
-    // `ctx.workspaces.list` is the Host-authoritative snapshot the sidebar reads;
-    // `ctx.sessions.list` supplies titles for the sessions it lists.
+    // Sessions of one workspace, newest real session first; the client list
+    // snapshot supplies titles, the workspace row supplies membership.
+    function sessionsOf(view) {
+      const ids = view && Array.isArray(view.sessionIds) ? view.sessionIds : []
+      const sessionService = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
+      const source = sessionService && sessionService.list
+      const rows = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : null
+      const byId = rows && rows.byId ? rows.byId : {}
+      return ids
+        .map((sid) => {
+          const row = byId[sid]
+          return {
+            id: sid,
+            title: row ? row.displayTitle || row.title || String(sid) : String(sid),
+            blank: Boolean(row && row.blank),
+            updatedAt: row && typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+          }
+        })
+        .sort((left, right) => {
+          if (left.blank !== right.blank) return left.blank ? 1 : -1
+          return right.updatedAt - left.updatedAt
+        })
+    }
+
+    // `ctx.workspaces.list` is the Host-authoritative snapshot the sidebar reads.
     function readWorkspaceList() {
       const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('workspaces') : null
       const source = service && service.list
       if (!source || typeof source.getSnapshot !== 'function') return []
       const snapshot = source.getSnapshot()
       const items = snapshot && Array.isArray(snapshot.items) ? snapshot.items : []
-      const sessionService = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
-      const sessionSource = sessionService && sessionService.list
-      const rows =
-        sessionSource && typeof sessionSource.getSnapshot === 'function'
-          ? sessionSource.getSnapshot()
-          : null
-      const byId = rows && rows.byId ? rows.byId : {}
       return items
         .filter((item) => item && item.workspaceId && item.path)
-        .map((item) => {
-          const sessions = (Array.isArray(item.sessionIds) ? item.sessionIds : [])
-            .map((sid) => {
-              const row = byId[sid]
-              return {
-                id: sid,
-                title: row ? row.displayTitle || row.title || String(sid) : String(sid),
-                blank: Boolean(row && row.blank),
-                updatedAt: row && typeof row.updatedAt === 'number' ? row.updatedAt : 0,
-              }
-            })
-            .sort((left, right) => {
-              if (left.blank !== right.blank) return left.blank ? 1 : -1
-              return right.updatedAt - left.updatedAt
-            })
-          return {
-            id: item.workspaceId,
-            title: item.title || item.path,
-            path: item.path,
-            sessions,
-          }
-        })
+        .map((item) => ({
+          id: item.workspaceId,
+          title: item.title || item.path,
+          path: item.path,
+          sessions: sessionsOf(item),
+        }))
     }
 
     // HH:mm for today, M-D otherwise; the host sends epoch milliseconds.
@@ -652,8 +652,16 @@ window.__ModuleLoader__.load({
       // `id`; reading the wrong field silently skipped the session switch.
       const view = registered && registered.workspace ? registered.workspace : null
       const workspaceId = view ? view.workspaceId || view.id : null
-      if (workspaceId) await followWorkspace(workspaceId, title, path)
-      else if (view) setMessage(`${prefix}${title}（未拿到工作区 id，会话未切换）`)
+      if (!workspaceId) {
+        if (view) setMessage(`${prefix}${title}（未拿到工作区 id，会话未切换）`)
+        return
+      }
+      // A folder that is already a workspace with history opens its newest real
+      // session: landing on a fresh blank draft is what made "打开文件夹" look
+      // like it dropped the conversation on the floor.
+      const latest = sessionsOf(view).find((session) => !session.blank)
+      if (latest) await followSession(latest.id, latest.title, path)
+      else await followWorkspace(workspaceId, title, path)
     }
 
     // Wait for the app to mount the session that belongs to the new workspace.
@@ -1967,7 +1975,7 @@ window.__ModuleLoader__.load({
           : null,
         tab
           ? null
-          : h('div', { className: 'dide-empty dide-empty-center' }, '从左侧选择文件开始编辑'),
+          : h(WelcomePane),
         tab && plainMode
           ? h('div', { className: 'dide-banner dide-banner-quiet' }, '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）')
           : null,
@@ -1984,6 +1992,93 @@ window.__ModuleLoader__.load({
     function bgOf(selector) {
       const node = document.querySelector(selector)
       return node ? window.getComputedStyle(node).backgroundColor : null
+    }
+
+    // First screen of a workspace: where you are, what to do next, and the few
+    // files worth opening. Shown whenever no tab is open, so a fresh folder is
+    // never a blank pane.
+    function WelcomePane() {
+      const ui = useStore(uiStore)
+      const tree = useStore(treeStore)
+      const entries = ui.root ? tree.entries[ui.root] || [] : []
+      const files = entries.filter((entry) => !entry.dir).slice(0, 10)
+      const empty = Boolean(ui.root) && entries.length === 0 && !tree.loading[ui.root]
+      const shortcuts = [
+        ['Ctrl+Shift+I', '开关 IDE'],
+        ['Ctrl+S', '保存当前标签'],
+        ['Ctrl+F', '文件内查找'],
+        ['Ctrl+Alt+R', '重载客户端'],
+        ['Tab', '两格缩进'],
+      ]
+      return h(
+        'div',
+        { className: 'dide-welcome' },
+        h(
+          'div',
+          { className: 'dide-welcome-head' },
+          h('div', { className: 'dide-welcome-title' }, ui.root ? nameOf(ui.root) || ui.root : '未绑定工作目录'),
+          h('div', { className: 'dide-welcome-path' }, ui.root || '用顶栏选择一个文件夹'),
+        ),
+        h(
+          'div',
+          { className: 'dide-welcome-lead' },
+          empty
+            ? '这个文件夹还是空的。右侧输入第一条消息就会在这个目录里开始工作，也可以点上面的按钮换一个文件夹。'
+            : '从左侧选一个文件开始编辑，或者用下面的入口快速开始。',
+        ),
+        h(
+          'div',
+          { className: 'dide-welcome-actions' },
+          h(
+            'button',
+            { type: 'button', className: 'dide-top-btn', onClick: () => void chooseFolder() },
+            h(Icon, { name: 'folder' }),
+            '打开文件夹',
+          ),
+          h('button', { type: 'button', className: 'dide-top-btn', onClick: openWorkspaceMenu }, '打开工作区'),
+        ),
+        files.length
+          ? h(
+              'div',
+              { className: 'dide-welcome-section' },
+              h('div', { className: 'dide-welcome-label' }, '快速打开'),
+              h(
+                'div',
+                { className: 'dide-welcome-chips' },
+                files.map((entry) =>
+                  h(
+                    'button',
+                    {
+                      key: entry.path,
+                      type: 'button',
+                      className: 'dide-chip',
+                      title: entry.path,
+                      onClick: () => void openFile(entry.path),
+                    },
+                    entry.name,
+                  ),
+                ),
+              ),
+            )
+          : null,
+        h(
+          'div',
+          { className: 'dide-welcome-section' },
+          h('div', { className: 'dide-welcome-label' }, '快捷操作'),
+          h(
+            'div',
+            { className: 'dide-welcome-keys' },
+            shortcuts.map(([key, label]) =>
+              h('div', { key: key, className: 'dide-welcome-key' }, h('kbd', null, key), label),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-welcome-tip' },
+          '左栏顶部可直接搜索文件内容；minimap 的视口块只在悬浮时出现；顶栏路径点一下就能编辑。',
+        ),
+      )
     }
     // Canvas text never resolves var(), so the stack is inlined here too.
     const MINIMAP_FONT = "'Cascadia Code', Consolas, 'Microsoft YaHei', monospace"
@@ -3123,6 +3218,26 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-md th{background:var(--dide-surface-2);font-weight:600}
 .dide-empty{padding:12px;color:var(--dide-label-3);font-size:12px}
 .dide-empty-center{display:flex;align-items:center;justify-content:center;flex:1}
+/* First screen of a workspace. */
+.dide-welcome{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;justify-content:center;gap:16px;
+  padding:36px 44px;color:var(--dide-label-2)}
+.dide-welcome-head{display:flex;flex-direction:column;gap:3px}
+.dide-welcome-title{font-size:19px;font-weight:600;color:var(--dide-label)}
+.dide-welcome-path{font-size:12px;color:var(--dide-label-3);word-break:break-all;font-variant-numeric:tabular-nums}
+.dide-welcome-lead{font-size:13px;line-height:1.7;max-width:62ch}
+.dide-welcome-actions{display:flex;flex-wrap:wrap;gap:8px}
+.dide-welcome-section{display:flex;flex-direction:column;gap:7px;padding-top:13px;border-top:1px solid var(--dide-border)}
+.dide-welcome-label{font-size:11px;letter-spacing:.5px;color:var(--dide-label-3)}
+.dide-welcome-chips{display:flex;flex-wrap:wrap;gap:6px}
+.dide-chip{display:inline-flex;align-items:center;max-width:240px;padding:3px 9px;border-radius:6px;
+  border:1px solid var(--dide-border);background:transparent;color:var(--dide-label-2);
+  font-family:inherit;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-chip:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-welcome-keys{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px 18px;font-size:12px}
+.dide-welcome-key{display:flex;align-items:center;gap:8px}
+.dide-welcome-key kbd{font:inherit;font-size:10.5px;line-height:1;padding:3px 5px;border-radius:4px;
+  border:1px solid var(--dide-border);color:var(--dide-label-3);white-space:nowrap}
+.dide-welcome-tip{font-size:11.5px;line-height:1.6;color:var(--dide-label-3)}
 .dide-banner{padding:4px 12px;font-size:11.5px;color:var(--dsw-alias-state-error-primary,#ff6b6b);
   border-top:1px solid var(--dide-border)}
 .dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
