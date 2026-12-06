@@ -1758,6 +1758,54 @@ window.__ModuleLoader__.load({
       return path.toLowerCase().startsWith(root.toLowerCase()) ? path.slice(root.length + 1) : path
     }
 
+    // Jump to one content hit: open the file, switch to edit, put the selection
+    // on the match and centre it, so the hit is visible instead of just "opened".
+    async function openSearchHit(hit, query) {
+      await openFile(hit.path)
+      const tab = editorStore.get().tabs.find((item) => item.path === hit.path)
+      if (!tab || tab.kind === 'image' || tab.kind === 'binary' || tab.truncated) return
+      if (tab.mode !== 'edit') patchTab(hit.path, () => ({ mode: 'edit' }))
+      const text = tab.text || ''
+      const lines = text.split('\n')
+      const index = Math.max(0, Math.min(lines.length - 1, (hit.line || 1) - 1))
+      let start = 0
+      for (let i = 0; i < index; i += 1) start += lines[i].length + 1
+      const lineText = lines[index] || ''
+      let offset = 0
+      let length = lineText.length
+      const needle = String(query || '')
+      if (needle && !searchStore.get().regex) {
+        const at = lineText.toLowerCase().indexOf(needle.toLowerCase())
+        if (at >= 0) {
+          offset = at
+          length = needle.length
+        }
+      }
+      revealRange(hit.path, start + offset, start + offset + Math.max(1, length))
+    }
+
+    // The textarea only exists after React renders the tab (and possibly after a
+    // mode switch), so the range is applied on the next frames.
+    function revealRange(path, start, end) {
+      let tries = 10
+      const attempt = () => {
+        const state = editorStore.get()
+        if (state.active !== path) return
+        const node = document.querySelector('.dide-textarea')
+        if (!node) {
+          tries -= 1
+          if (tries > 0) window.requestAnimationFrame(attempt)
+          return
+        }
+        node.focus()
+        node.setSelectionRange(start, end)
+        const text = node.value || ''
+        const line = text.slice(0, start).split('\n').length
+        node.scrollTop = Math.max(0, (line - 1) * 20 - Math.round(node.clientHeight / 2))
+      }
+      window.requestAnimationFrame(attempt)
+    }
+
     function dirOf(path, root) {
       const relative = relativeTo(path, root)
       const cut = Math.max(relative.lastIndexOf('\\'), relative.lastIndexOf('/'))
@@ -1824,7 +1872,7 @@ window.__ModuleLoader__.load({
                 key: path + ':' + hit.line + ':' + (hit.text || '').length,
                 className: 'dide-hit',
                 title: path + ':' + hit.line,
-                onClick: () => void openFile(path),
+                onClick: () => void openSearchHit(hit, search.query),
               },
               h('span', { className: 'dide-hit-line' }, ':' + hit.line),
               h('div', { className: 'dide-hit-text' }, (hit.text || '').trim().slice(0, 160)),
@@ -1850,7 +1898,6 @@ window.__ModuleLoader__.load({
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
       const search = useStore(searchStore)
-      const [searchFocused, setSearchFocused] = React.useState(false)
       const treeRef = React.useRef(null)
       const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
@@ -1899,63 +1946,6 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: 'dide-search-box' },
-          h(Icon, { name: 'search' }),
-          h('input', {
-            className: 'dide-search-input',
-            placeholder: search.mode === 'name' ? '搜索文件名…' : '搜索文件内容…',
-            value: search.query,
-            onChange: (event) => void runSearch(event.target.value),
-            onFocus: () => setSearchFocused(true),
-            onBlur: () => setSearchFocused(false),
-          }),
-        ),
-        h(
-          'div',
-          { className: 'dide-search-filters' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
-              title: '只匹配文件名',
-              onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
-            },
-            '文件名',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
-              title: '区分大小写',
-              onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
-            },
-            'Aa',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
-              title: '正则表达式',
-              onClick: () => setSearchOption({ regex: !search.regex }),
-            },
-            '.*',
-          ),
-        ),
-        searchFocused && !search.query.trim() && search.history.length
-          ? h(
-              'div',
-              { className: 'dide-search-history-inline' },
-              h('span', { className: 'dide-search-history-label' }, '最近'),
-              search.history.map((item) =>
-                h('button', { key: item, type: 'button', className: 'dide-chip', onClick: () => void runSearch(item) }, item),
-              ),
-            )
-          : null,
-        h(
-          'div',
           { className: 'dide-tree-wrap' },
           h(
             'div',
@@ -1966,8 +1956,59 @@ window.__ModuleLoader__.load({
           ),
           // Same overlay scrollbar as the editor: one component, one palette.
           h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
+          h(SearchResults),
         ),
-        h(SearchResults),
+        // Search lives at the bottom edge of the column: the tree keeps the full
+        // height, and clearing the box simply uncovers it again.
+        h(
+          'div',
+          { className: 'dide-search-bottom' },
+          h(
+            'div',
+            { className: 'dide-search-filters' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
+                title: '只匹配文件名',
+                onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
+              },
+              '文件名',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
+                title: '区分大小写',
+                onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
+              },
+              'Aa',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
+                title: '正则表达式',
+                onClick: () => setSearchOption({ regex: !search.regex }),
+              },
+              '.*',
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dide-search-box' },
+            h(Icon, { name: 'search' }),
+            h('input', {
+              className: 'dide-search-input',
+              placeholder: search.mode === 'name' ? '搜索文件名…' : '搜索文件内容…',
+              value: search.query,
+              onChange: (event) => void runSearch(event.target.value),
+            }),
+          ),
+        ),
       )
     }
 
@@ -3989,7 +4030,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-icon-btn:hover{background:var(--dide-hover);color:var(--dide-label)}
 .dide-icon-btn-on{color:var(--dide-accent)}
 .dide-icon-btn-strong{color:var(--dide-accent)}
-.dide-search-box{display:flex;align-items:center;gap:6px;margin:0 8px 6px;padding:4px 8px;border-radius:6px;
+.dide-search-box{display:flex;align-items:center;gap:6px;margin:0 8px;padding:4px 8px;border-radius:6px;
   border:1px solid var(--dide-border);color:var(--dide-label-3)}
 .dide-search-box:focus-within{border-color:var(--dide-accent)}
 .dide-search-input{flex:1;min-width:0;background:transparent;border:none;outline:none;color:var(--dide-label);font-size:12px;font-family:inherit}
@@ -4007,7 +4048,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-row-icon{display:inline-flex;color:var(--dide-label-3)}
 .dide-row-name{overflow:hidden;text-overflow:ellipsis;font-size:12.5px;color:var(--dide-label-2)}
 .dide-row-loading{color:var(--dide-label-3)}
-.dide-search-results{position:absolute;inset:0;top:96px;background:var(--dide-surface-2);overflow:auto;padding:6px}
+.dide-search-results{position:absolute;inset:0;background:var(--dide-surface-2);overflow:auto;padding:6px;z-index:2}
 .dide-search-meta{font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px}
 .dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
 .dide-hit:hover{background:var(--dide-hover)}
@@ -4278,7 +4319,9 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-palette-row.is-active{background:color-mix(in srgb,var(--dide-accent) 16%,transparent);color:var(--dide-label)}
 
 /* ---- search filters + grouped hits ---- */
-.dide-search-filters{display:flex;gap:6px;margin:0 8px 6px}
+.dide-search-filters{display:flex;gap:6px;margin:0 8px}
+.dide-search-bottom{display:flex;flex-direction:column;gap:6px;padding:8px 0 9px;flex:none;
+  border-top:1px solid var(--dide-border);background:var(--dide-surface-2)}
 .dide-chip-toggle{padding:2px 7px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
   color:var(--dide-label-3);font-family:inherit;font-size:11px;cursor:pointer}
 .dide-chip-toggle.is-on{color:var(--dide-accent);border-color:var(--dide-accent);
