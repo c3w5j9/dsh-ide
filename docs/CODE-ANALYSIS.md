@@ -932,7 +932,9 @@ Remove-Item $p
 
 - **现象**：新建/打开文件夹后，右栏只有下半部分显示"探索未至之境 + 输入框"，上方是一条被压扁的空对话带，中间还有一条横线。
 - **根因**：应用的**空会话英雄区是渲染在 `[data-composer-seat]` 内部**的。IDE 把 composer 座位搬进右栏底栏（`.dide-chat-foot{flex:none}`），于是底栏高度 = 英雄区 + 输入框 ≈ 面板的 60%，正文对话区被挤成一条，底栏的 `border-top` 就是那条横线。
-- **修复**：`layoutBlank()` 每轮 sweep 量一次——座位高度 > 面板 45% 且对话区高度 < 55% 时，给 `.dide-chat` 加 `dide-chat-blank`：隐藏空正文、底栏 `flex:1` 并居中、去掉边框。消息一出现，两个比例立刻翻转，类自动摘掉。用"高度双条件"而不是只看座位高度，是为了避免用户把草稿写长时误判成空会话。
+- **修复（第一版，未奏效）**：曾按"座位高度 > 面板 45%"判断，结果真实布局里座位只有约 20% 高——英雄区虽在座位内，却不高，空白全在正文区。该阈值不成立。
+- **修复（0.1.9）**：改按**会话是否为空**判断——`resolveSessionId()` + `sessions.list.byId[sid].blank`（列表尚未收录时退回几何判断），为空且对话区高度 < 55% 时给 `.dide-chat` 加 `dide-chat-blank`：隐藏空正文、底栏 `flex:1` 并垂直居中、去掉边框。消息一出现 `blank` 翻假，类自动摘除。
+- **诊断**：打开 IDE 时向 `/dsh-ide/fs/log` 写一条一次性 `chat-layout` 记录（viewport/chat/body/foot/content/seat 的矩形 + blank 判定），用于在无法登录 HTTP 端的情况下核对真实几何。
 - **验证限制**：HTTP 端有签名 Cookie 鉴权（`dsh web authentication required`），无头浏览器无法登录，所以这一条只能靠截图几何推断 + 本地样式稿验证，未做真实 DOM 实测。
 
 

@@ -870,21 +870,57 @@ window.__ModuleLoader__.load({
           layoutBlank()
         }
 
-        // A session with no transcript renders its hero inside the composer seat,
-        // which made our fixed-height footer swallow half the pane and squeeze the
-        // transcript into a strip. When the seat is that tall, let it own the pane.
+        // A session with no transcript still renders its hero inside the composer
+        // seat; our split layout then keeps a full-height empty body above it and
+        // the hero sinks to the bottom. Emptiness comes from the session summary
+        // (`blank`), with geometry as the fallback when the row is not listed yet.
+        let diagSent = false
         const layoutBlank = () => {
           const chat = document.querySelector('.dide-chat')
           if (!chat) return
-          const seat = document.querySelector(COMPOSER_SELECTOR)
-          const content = document.querySelector('[data-dsh-ide-moved="content"]')
           const chatHeight = chat.getBoundingClientRect().height
-          const seatHeight = seat ? seat.getBoundingClientRect().height : 0
+          if (!chatHeight) return
+          const content = document.querySelector('[data-dsh-ide-moved="content"]')
           const contentHeight = content ? content.getBoundingClientRect().height : 0
-          // Tall seat + short transcript = the empty new-session page. A long
-          // composer draft alone must never hide an existing conversation.
-          const blank = chatHeight > 0 && seatHeight > chatHeight * 0.45 && contentHeight < chatHeight * 0.55
+          const sid = resolveSessionId()
+          let blankSession = !sid
+          if (sid) {
+            const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
+            const source = service && service.list
+            const rows = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : null
+            const row = rows && rows.byId ? rows.byId[sid] : null
+            blankSession = row ? Boolean(row.blank) : contentHeight < 40
+          }
+          const blank = blankSession && contentHeight < chatHeight * 0.55
           chat.classList.toggle('dide-chat-blank', blank)
+          if (!diagSent && typeof performance !== 'undefined') {
+            diagSent = true
+            const box = (selector) => {
+              const el = document.querySelector(selector)
+              if (!el) return null
+              const r = el.getBoundingClientRect()
+              return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]
+            }
+            void fetch(API + '/log', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                stage: 'chat-layout',
+                detail: JSON.stringify({
+                  viewport: [window.innerWidth, window.innerHeight],
+                  chat: box('.dide-chat'),
+                  body: box('.dide-chat-body'),
+                  foot: box('.dide-chat-foot'),
+                  content: box('[data-dsh-ide-moved="content"]'),
+                  seat: box('[data-composer-seat]'),
+                  session: sid,
+                  blankSession,
+                  blank,
+                  contentChildren: content ? content.childElementCount : -1,
+                }),
+              }),
+            }).catch(() => {})
+          }
         }
 
         sweep()
