@@ -1850,19 +1850,23 @@ window.__ModuleLoader__.load({
         })
         return h(
           'div',
-          { className: 'dide-search-results dide-search-files' },
+          { className: 'dide-results-inner' },
           h(
             'div',
             { className: 'dide-search-meta' },
             search.scanning ? '搜索文件名…' : `${files.length} 个文件 · 扫描 ${search.scanned} 个`,
           ),
-          files.map((hit) =>
-            h(
-              'div',
-              { key: hit.path, className: 'dide-file-hit', title: hit.path, onClick: () => void openFile(hit.path) },
-              h('span', { className: 'dide-file-dot', style: { background: fileColor(hit.path) } }),
-              h('span', { className: 'dide-file-hit-name' }, nameOf(hit.path)),
-              h('span', { className: 'dide-file-hit-dir' }, dirOf(hit.path, root)),
+          h(
+            'div',
+            { className: 'dide-results-scroll' },
+            files.map((hit) =>
+              h(
+                'div',
+                { key: hit.path, className: 'dide-file-hit', title: hit.path, onClick: () => void openFile(hit.path) },
+                h('span', { className: 'dide-file-dot', style: { background: fileColor(hit.path) } }),
+                h('span', { className: 'dide-file-hit-name' }, nameOf(hit.path)),
+                h('span', { className: 'dide-file-hit-dir' }, dirOf(hit.path, root)),
+              ),
             ),
           ),
         )
@@ -1902,7 +1906,7 @@ window.__ModuleLoader__.load({
       }
       return h(
         'div',
-        { className: 'dide-search-results' },
+        { className: 'dide-results-inner' },
         h(
           'div',
           { className: 'dide-search-meta' },
@@ -1910,7 +1914,7 @@ window.__ModuleLoader__.load({
             ? '搜索内容…'
             : `${search.results.length} 处匹配 · ${groups.size} 个文件 · 扫描 ${search.scanned} 个`,
         ),
-        rows,
+        h('div', { className: 'dide-results-scroll' }, rows),
       )
     }
 
@@ -4079,7 +4083,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-search-input::placeholder{color:var(--dide-label-3)}
 .dide-files-body{flex:1;min-height:0;display:flex;flex-direction:column}
 .dide-tree-wrap{flex:1;min-height:0;display:flex;position:relative}
-.dide-splitter{flex:none;height:7px;position:relative;cursor:row-resize;background:transparent;touch-action:none}
+.dide-splitter{flex:none;height:7px;position:relative;cursor:row-resize;background:var(--dide-surface-2);touch-action:none}
 .dide-splitter::after{content:'';position:absolute;left:0;right:0;top:3px;height:1px;background:var(--dide-border);
   transition:background .12s ease,height .12s ease,top .12s ease}
 .dide-splitter:hover::after{background:var(--dide-accent);height:2px;top:2px}
@@ -4096,13 +4100,14 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-row-icon{display:inline-flex;color:var(--dide-label-3)}
 .dide-row-name{overflow:hidden;text-overflow:ellipsis;font-size:12.5px;color:var(--dide-label-2)}
 .dide-row-loading{color:var(--dide-label-3)}
-.dide-search-results{position:static;flex:1;min-height:0;overflow:auto;background:transparent;padding:6px;
+.dide-results-inner{display:flex;flex-direction:column;flex:1;min-height:0}
+.dide-results-scroll{flex:1;min-height:0;overflow:auto;padding:4px 6px 6px;
   scrollbar-width:thin;scrollbar-color:var(--dide-ink-4) transparent}
-.dide-search-results::-webkit-scrollbar{width:8px}
-.dide-search-results::-webkit-scrollbar-thumb{background:var(--dide-ink-4);border-radius:4px}
-.dide-search-results::-webkit-scrollbar-track{background:transparent}
-.dide-search-meta{position:sticky;top:0;z-index:1;font-size:11px;color:var(--dide-label-3);padding:2px 4px 6px;
-  background:var(--dide-surface-2)}
+.dide-results-scroll::-webkit-scrollbar{width:8px}
+.dide-results-scroll::-webkit-scrollbar-thumb{background:var(--dide-ink-4);border-radius:4px}
+.dide-results-scroll::-webkit-scrollbar-track{background:transparent}
+.dide-search-meta{flex:none;font-size:11px;color:var(--dide-label-3);padding:6px 4px;background:var(--dide-surface-2);
+  border-bottom:1px solid var(--dide-border)}
 .dide-hit{padding:4px 6px;border-radius:5px;cursor:pointer}
 .dide-hit:hover{background:var(--dide-hover)}
 .dide-hit-path{font-size:12px;color:var(--dide-accent)}
@@ -4387,7 +4392,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-search-tags{display:flex;flex-wrap:wrap;gap:6px;padding:2px 4px 8px}
 .dide-search-history-inline{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 8px 7px}
 .dide-search-history-label{font-size:11px;color:var(--dide-label-3)}
-.dide-search-files .dide-file-hit{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px;cursor:pointer}
+.dide-file-hit{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px;cursor:pointer}
 .dide-file-hit:hover{background:var(--dide-hover)}
 .dide-file-hit-name{font-size:12.5px;color:var(--dide-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dide-file-hit-dir{margin-left:auto;min-width:0;font-size:11px;color:var(--dide-label-3);
