@@ -883,15 +883,18 @@ window.__ModuleLoader__.load({
           const content = document.querySelector('[data-dsh-ide-moved="content"]')
           const contentHeight = content ? content.getBoundingClientRect().height : 0
           const sid = resolveSessionId()
-          let blankSession = !sid
-          if (sid) {
+          let blank
+          if (!sid) {
+            blank = contentHeight < chatHeight * 0.55
+          } else {
             const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
             const source = service && service.list
             const rows = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : null
             const row = rows && rows.byId ? rows.byId[sid] : null
-            blankSession = row ? Boolean(row.blank) : contentHeight < 40
+            // The summary is authoritative: an empty session gets the full-pane
+            // hero even if its (empty) transcript box happens to fill the body.
+            blank = row ? Boolean(row.blank) : contentHeight < chatHeight * 0.55
           }
-          const blank = blankSession && contentHeight < chatHeight * 0.55
           chat.classList.toggle('dide-chat-blank', blank)
           if (!diagSent && typeof performance !== 'undefined') {
             diagSent = true
@@ -914,7 +917,6 @@ window.__ModuleLoader__.load({
                   content: box('[data-dsh-ide-moved="content"]'),
                   seat: box('[data-composer-seat]'),
                   session: sid,
-                  blankSession,
                   blank,
                   contentChildren: content ? content.childElementCount : -1,
                 }),
