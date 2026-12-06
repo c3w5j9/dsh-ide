@@ -83,9 +83,9 @@ window.__ModuleLoader__.load({
     // Folder picker: browse the disk, then bind the IDE to the chosen directory.
     const pickerStore = createStore({ open: false, path: '', entries: [], loading: false, error: '', busy: false })
 
-    // Workspace menu: the app's own workspace rows, so an existing one is one
-    // click away instead of typing its path again.
-    const wsStore = createStore({ open: false, items: [] })
+    // Workspace menu: workspaces plus their sessions, so opening one is a single
+    // click instead of landing on an empty draft.
+    const wsStore = createStore({ open: false, items: [], expanded: {} })
 
     // In-file search (Ctrl+F inside the IDE).
     const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
@@ -507,36 +507,82 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------ workspaces */
 
     // `ctx.workspaces.list` is the Host-authoritative snapshot the sidebar reads;
-    // it carries { workspaceId, path, title, sessionIds } per row.
+    // `ctx.sessions.list` supplies titles for the sessions it lists.
     function readWorkspaceList() {
       const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('workspaces') : null
       const source = service && service.list
       if (!source || typeof source.getSnapshot !== 'function') return []
       const snapshot = source.getSnapshot()
       const items = snapshot && Array.isArray(snapshot.items) ? snapshot.items : []
+      const sessionService = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
+      const sessionSource = sessionService && sessionService.list
+      const rows =
+        sessionSource && typeof sessionSource.getSnapshot === 'function'
+          ? sessionSource.getSnapshot()
+          : null
+      const byId = rows && rows.byId ? rows.byId : {}
       return items
         .filter((item) => item && item.workspaceId && item.path)
-        .map((item) => ({
-          id: item.workspaceId,
-          title: item.title || item.path,
-          path: item.path,
-          sessions: Array.isArray(item.sessionIds) ? item.sessionIds.length : 0,
-        }))
+        .map((item) => {
+          const sessions = (Array.isArray(item.sessionIds) ? item.sessionIds : [])
+            .map((sid) => {
+              const row = byId[sid]
+              return {
+                id: sid,
+                title: row ? row.displayTitle || row.title || String(sid) : String(sid),
+                blank: Boolean(row && row.blank),
+                updatedAt: row && typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+              }
+            })
+            .sort((left, right) => {
+              if (left.blank !== right.blank) return left.blank ? 1 : -1
+              return right.updatedAt - left.updatedAt
+            })
+          return {
+            id: item.workspaceId,
+            title: item.title || item.path,
+            path: item.path,
+            sessions,
+          }
+        })
+    }
+
+    // HH:mm for today, M-D otherwise; the host sends epoch milliseconds.
+    function shortTime(value) {
+      if (!value) return ''
+      const stamp = value < 1e12 ? value * 1000 : value
+      const date = new Date(stamp)
+      if (Number.isNaN(date.getTime())) return ''
+      const pad = (part) => String(part).padStart(2, '0')
+      if (date.toDateString() === new Date().toDateString()) return pad(date.getHours()) + ':' + pad(date.getMinutes())
+      return pad(date.getMonth() + 1) + '-' + pad(date.getDate())
     }
 
     function openWorkspaceMenu() {
-      wsStore.set({ open: true, items: readWorkspaceList() })
+      const items = readWorkspaceList()
+      const current = items.find((item) => item.path === uiStore.get().root)
+      wsStore.set({ open: true, items, expanded: current ? { [current.id]: true } : {} })
     }
 
     function closeWorkspaceMenu() {
       wsStore.set({ open: false })
     }
 
+    function toggleWorkspace(id) {
+      wsStore.set((s) => ({ expanded: { ...s.expanded, [id]: !s.expanded[id] } }))
+    }
+
     async function openWorkspaceItem(item) {
+      // Prefer the newest real session, so "打开工作区" shows a conversation when
+      // one exists instead of the empty new-session screen.
+      const latest = item.sessions.find((session) => !session.blank) || item.sessions[0]
+      if (latest) {
+        await openSessionItem(item, latest)
+        return
+      }
       wsStore.set({ open: false })
       const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
       if (dirty && !window.confirm('切换工作区会关闭当前标签，未保存的改动会丢失。继续？')) return
-      // A workspace whose folder was moved or deleted must not be opened blindly.
       try {
         await get('tree', { path: item.path })
       } catch (error) {
@@ -550,6 +596,25 @@ window.__ModuleLoader__.load({
       await refreshTree()
       await expandFirstLevel(item.path)
       await followWorkspace(item.id, item.title, item.path)
+    }
+
+    async function openSessionItem(item, session) {
+      wsStore.set({ open: false })
+      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
+      if (dirty && !window.confirm('切换会话会关闭当前标签，未保存的改动会丢失。继续？')) return
+      try {
+        await get('tree', { path: item.path })
+      } catch (error) {
+        setMessage(`工作区目录不可用：${item.path}（${error.message}）`)
+        return
+      }
+      uiStore.set({ root: item.path })
+      treeStore.set({ entries: {}, loading: {}, expanded: {} })
+      editorStore.set({ tabs: [], active: null })
+      setMessage(`正在打开会话：${session.blank ? item.title + ' 的新会话' : session.title}`)
+      await refreshTree()
+      await expandFirstLevel(item.path)
+      await followSession(session.id, session.title, item.path)
     }
 
     // Switching the IDE root. The app's own workspace service is the authority:
@@ -601,13 +666,13 @@ window.__ModuleLoader__.load({
       return resolveSessionId()
     }
 
-    // Switching workspace has to move the app, not just the tree: the sidebar
-    // action behind it is openWorkspace(id), which connects a session in that
-    // workspace and shows it in the main panel.
-    async function followWorkspace(workspaceId, title, path) {
+    // Switching workspace or session has to move the app, not just the tree.
+    // Both actions hand the conversation DOM back first, navigate, then reopen
+    // the IDE around whatever session is mounted afterwards.
+    async function reopenAround(action, label, path) {
       const uiWorkspace = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('uiWorkspace') : null
-      if (!uiWorkspace || typeof uiWorkspace.openWorkspace !== 'function') {
-        setMessage(`已切换到 ${title}，但当前版本没有 uiWorkspace.openWorkspace，会话未切换`)
+      if (!uiWorkspace) {
+        setMessage(`已切换到 ${label}，但当前版本没有 uiWorkspace，会话未切换`)
         return
       }
       const wasOpen = uiStore.get().open
@@ -616,21 +681,7 @@ window.__ModuleLoader__.load({
         // Hand the conversation DOM back first: a node moved out of the old
         // workspace would otherwise survive the switch inside our pane.
         if (wasOpen) closeIde()
-        // The client workspace list is fed by a stream, so a workspace created a
-        // moment ago can still be "unknown" to openWorkspace for a few frames.
-        let lastError = null
-        let opened = false
-        for (let attempt = 0; attempt < 8 && !opened; attempt += 1) {
-          try {
-            await uiWorkspace.openWorkspace(workspaceId)
-            opened = true
-          } catch (error) {
-            lastError = error
-            if (!/unknown workspace/i.test(String(error && error.message))) break
-            await new Promise((resolve) => window.setTimeout(resolve, 150))
-          }
-        }
-        if (!opened) throw lastError || new Error('workspace did not open')
+        await action(uiWorkspace)
         const next = await waitForNewSession(previous)
         if (wasOpen) {
           await openIde(next || undefined)
@@ -642,11 +693,44 @@ window.__ModuleLoader__.load({
             await expandFirstLevel(path)
           }
         }
-        setMessage(`已切换到工作区：${title}，会话已跟过来`)
+        setMessage(`已切换到：${label}`)
       } catch (error) {
         if (wasOpen && !uiStore.get().open) void openIde()
-        setMessage(`工作区已切换，但会话没能跟过去：${error.message}`)
+        setMessage(`切换失败：${error.message}`)
       }
+    }
+
+    async function followWorkspace(workspaceId, title, path) {
+      await reopenAround(async (uiWorkspace) => {
+        if (typeof uiWorkspace.openWorkspace !== 'function') throw new Error('当前版本没有 openWorkspace')
+        // The workspace list is fed by a stream, so a workspace created a moment
+        // ago can still be "unknown" to openWorkspace for a few frames.
+        let lastError = null
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          try {
+            await uiWorkspace.openWorkspace(workspaceId)
+            return
+          } catch (error) {
+            lastError = error
+            if (!/unknown workspace/i.test(String(error && error.message))) throw error
+            await new Promise((resolve) => window.setTimeout(resolve, 150))
+          }
+        }
+        throw lastError || new Error('workspace did not open')
+      }, title, path)
+    }
+
+    async function followSession(sessionId, title, path) {
+      if (uiStore.get().open && uiStore.get().sessionId === sessionId) {
+        setMessage(`已在该会话：${title}`)
+        return
+      }
+      await reopenAround(async (uiWorkspace) => {
+        if (typeof uiWorkspace.openSession !== 'function') throw new Error('当前版本没有 openSession')
+        uiWorkspace.openSession(sessionId)
+        // openSession kicks navigation; give the frame a beat to swap the node.
+        await new Promise((resolve) => window.setTimeout(resolve, 120))
+      }, title, path)
     }
 
     // The workspace service is optional: without it the IDE still browses the
@@ -2544,25 +2628,70 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dide-picker-list' },
             menu.items.length
-              ? menu.items.map((item) =>
-                  h(
+              ? menu.items.map((item) => {
+                  const expanded = Boolean(menu.expanded[item.id])
+                  return h(
                     'div',
-                    {
-                      key: item.id,
-                      className: 'dide-ws-row' + (item.path === ui.root ? ' dide-ws-row-current' : ''),
-                      title: item.path,
-                      onClick: () => void openWorkspaceItem(item),
-                    },
-                    h('span', { className: 'dide-ws-title' }, item.title),
-                    h('span', { className: 'dide-ws-path' }, item.path),
-                  ),
-                )
+                    { key: item.id, className: 'dide-ws' },
+                    h(
+                      'div',
+                      { className: 'dide-ws-row' + (item.path === ui.root ? ' dide-ws-row-current' : '') },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dide-ws-toggle' + (expanded ? ' is-open' : ''),
+                          title: expanded ? '收起会话' : '展开会话',
+                          onClick: () => toggleWorkspace(item.id),
+                        },
+                        h(Icon, { name: 'chevron' }),
+                      ),
+                      h(
+                        'div',
+                        {
+                          className: 'dide-ws-main',
+                          title: item.path + '\n点击打开该工作区最近的会话',
+                          onClick: () => void openWorkspaceItem(item),
+                        },
+                        h('span', { className: 'dide-ws-title' }, item.title),
+                        h('span', { className: 'dide-ws-path' }, item.path),
+                      ),
+                      h('span', { className: 'dide-ws-count' }, String(item.sessions.length)),
+                    ),
+                    expanded
+                      ? h(
+                          'div',
+                          { className: 'dide-ws-sessions' },
+                          item.sessions.length
+                            ? item.sessions.map((session) =>
+                                h(
+                                  'div',
+                                  {
+                                    key: session.id,
+                                    className:
+                                      'dide-ws-session' + (session.id === ui.sessionId ? ' is-current' : ''),
+                                    title: session.id,
+                                    onClick: () => void openSessionItem(item, session),
+                                  },
+                                  h(
+                                    'span',
+                                    { className: 'dide-ws-session-title' },
+                                    session.blank ? '（新会话）' : session.title,
+                                  ),
+                                  h('span', { className: 'dide-ws-session-time' }, shortTime(session.updatedAt)),
+                                ),
+                              )
+                            : h('div', { className: 'dide-picker-note' }, '这个工作区还没有会话'),
+                        )
+                      : null,
+                  )
+                })
               : h('div', { className: 'dide-picker-note' }, '还没有工作区。用「打开文件夹」选一个目录，会自动登记为工作区。'),
           ),
           h(
             'div',
             { className: 'dide-picker-foot' },
-            h('span', { className: 'dide-picker-current' }, `${menu.items.length} 个工作区`),
+            h('span', { className: 'dide-picker-current' }, `${menu.items.length} 个工作区 · 点会话直接打开`),
             h('button', { type: 'button', className: 'dide-top-btn', onClick: closeWorkspaceMenu }, '关闭'),
           ),
         ),
@@ -2769,12 +2898,26 @@ window.__ModuleLoader__.load({
 .dide-picker-foot{display:flex;align-items:center;gap:8px}
 .dide-picker-current{flex:1;min-width:0;font-size:11.5px;color:var(--dide-label-3);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
-.dide-ws-row{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-radius:5px;cursor:pointer}
+.dide-ws{display:flex;flex-direction:column}
+.dide-ws-row{display:flex;align-items:center;gap:6px;padding:5px 6px;border-radius:5px}
 .dide-ws-row:hover{background:var(--dide-hover)}
-.dide-ws-row-current{background:color-mix(in srgb,var(--dide-accent) 12%,transparent)}
+.dide-ws-row-current{background:color-mix(in srgb,var(--dide-accent) 10%,transparent)}
+.dide-ws-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:18px;height:18px;padding:0;
+  border:none;border-radius:4px;background:transparent;color:var(--dide-label-3);cursor:pointer;transition:transform .12s ease}
+.dide-ws-toggle.is-open{transform:rotate(90deg);color:var(--dide-label-2)}
+.dide-ws-toggle:hover{background:var(--dide-hover-2);color:var(--dide-label)}
+.dide-ws-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1;cursor:pointer}
 .dide-ws-title{font-size:12.5px;color:var(--dide-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dide-ws-path{font-size:11px;color:var(--dide-label-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   font-variant-numeric:tabular-nums}
+.dide-ws-count{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
+.dide-ws-sessions{display:flex;flex-direction:column;gap:1px;padding:2px 0 6px 24px}
+.dide-ws-session{display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:5px;cursor:pointer;
+  font-size:12px;color:var(--dide-label-2)}
+.dide-ws-session:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-ws-session.is-current{background:color-mix(in srgb,var(--dide-accent) 10%,transparent);color:var(--dide-label)}
+.dide-ws-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dide-ws-session-time{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}

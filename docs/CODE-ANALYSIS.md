@@ -915,6 +915,14 @@ Remove-Item $p
 - **打开流程**：先 `GET /tree?path=` 探活（目录被移动/删除的工作区直接拒绝并提示），再切树、展开一级目录，最后复用 `followWorkspace()` 把会话切过去。
 - **取舍**：菜单只做"打开现有工作区"，新建仍走「打开文件夹」（输入或目录选择器）；两者共用同一套切换路径，行为一致。
 
+### 16.6 2026-12-06 21:4x · 0.1.6：工作区菜单加会话子列表
+
+- **问题**：只切工作区会落到该工作区的空白会话（`openWorkspace()` 走 `connectBlank`），历史对话要再去侧边栏找，等于没"一步到位"。
+- **改法**：菜单变成两级——工作区行（箭头展开 / 点名字打开最近会话）+ 会话行。会话数据来自 `ctx.sessions.list.getSnapshot().byId`（`displayTitle / blank / updatedAt`），成员关系来自 `WorkspaceView.sessionIds`；排序是「非空白优先，再按更新时间倒序」，空白会话显示为「（新会话）」。
+- **打开会话**：`uiWorkspace.openSession(sessionId)`（`SessionTarget` 就是 session id），同样先退出 IDE 归还会话 DOM，再切、再重挂。打开逻辑抽成 `reopenAround(action, label, path)`，工作区与会话共用。
+- **细节**：点工作区名优先打开它最近的非空白会话，只有真的没有会话时才回到空白分支；重复点当前会话会直接提示"已在该会话"，不再白等一轮。
+
+
 
 
 
