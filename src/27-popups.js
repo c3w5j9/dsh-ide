@@ -1,0 +1,274 @@
+// @section 27-popups
+// @needs DEBUG, DEFAULT_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
+    /* ------------------------------------------------------ popups & palette */
+
+    function ContextMenu() {
+      const menu = useStore(menuStore)
+      if (!menu.open) return null
+      return h(
+        'div',
+        {
+          className: 'dide-menu-mask',
+          onPointerDown: closeMenu,
+          onContextMenu: (event) => {
+            event.preventDefault()
+            closeMenu()
+          },
+        },
+        h(
+          'div',
+          { className: 'dide-menu', style: { left: menu.x + 'px', top: menu.y + 'px' }, onPointerDown: (event) => event.stopPropagation() },
+          menu.items.map((item, index) =>
+            h(
+              'button',
+              { key: item.label + index, type: 'button', className: 'dide-menu-item', onClick: () => { closeMenu(); item.run() } },
+              item.label,
+            ),
+          ),
+        ),
+      )
+    }
+
+    function QuickOpen() {
+      const palette = useStore(paletteStore)
+      if (!palette.open) return null
+      const query = palette.query.trim()
+      const ranked = query
+        ? palette.files
+            .map((file) => ({ file, score: fuzzyRank(file, query) }))
+            .filter((item) => item.score >= 0)
+            .sort((left, right) => left.score - right.score)
+            .slice(0, 40)
+        : palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
+      const active = Math.min(Math.max(palette.active, 0), Math.max(0, ranked.length - 1))
+      return h(
+        'div',
+        { className: 'dide-picker-mask', onPointerDown: closePalette },
+        h(
+          'div',
+          { className: 'dide-palette', onPointerDown: (event) => event.stopPropagation() },
+          h('input', {
+            className: 'dide-palette-input',
+            autoFocus: true,
+            spellCheck: false,
+            placeholder: t('picker.pathPlaceholder'),
+            value: palette.query,
+            onChange: (event) => paletteStore.set({ query: event.target.value, active: 0 }),
+            onKeyDown: (event) => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                paletteStore.set({ active: Math.min(active + 1, ranked.length - 1) })
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                paletteStore.set({ active: Math.max(active - 1, 0) })
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                const pick = ranked[active]
+                if (pick) chooseQuickFile(pick.file)
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                closePalette()
+              }
+            },
+          }),
+          h(
+            'div',
+            { className: 'dide-palette-list' },
+            palette.loading
+              ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
+              : ranked.length
+                ? ranked.map((item, index) =>
+                    h(
+                      'div',
+                      {
+                        key: item.file,
+                        className: 'dide-palette-row' + (index === active ? ' is-active' : ''),
+                        title: item.file,
+                        onMouseEnter: () => paletteStore.set({ active: index }),
+                        onClick: () => chooseQuickFile(item.file),
+                      },
+                      item.file,
+                    ),
+                  )
+                : h('div', { className: 'dide-picker-note' }, query ? t('picker.noMatch') : t('picker.openFirst')),
+          ),
+          h(
+            'div',
+            { className: 'dide-picker-foot' },
+            h('span', { className: 'dide-picker-current' }, t('picker.fileCount', { count: palette.files.length })),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePalette }, t('common.close')),
+          ),
+        ),
+      )
+    }
+
+    // Slot row for a delivered file card (`contextMenu.content` keyed by 'file').
+    function IdeFileContextAction(props) {
+      const target = props && props.target
+      const dismiss = props && props.dismiss
+      const path = target && target.kind === 'file' && target.value ? target.value.path : null
+      if (typeof path !== 'string' || !path) return null
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dide-menu-item dide-menu-item-slot',
+          onClick: () => {
+            if (typeof dismiss === 'function') dismiss()
+            void openPathFromSession(path)
+          },
+        },
+        t('menu.openInIde'),
+      )
+    }
+
+    async function openPathFromSession(path) {
+      if (!uiStore.get().open) await openIde()
+      const root = uiStore.get().root
+      if (root && path.toLowerCase().startsWith(root.toLowerCase())) {
+        await openFile(path)
+        return
+      }
+      const workspace = readWorkspaceList().find((item) => path.toLowerCase().startsWith(item.path.toLowerCase()))
+      if (workspace) {
+        await openWorkspaceItem(workspace)
+        await openFile(path)
+        return
+      }
+      setMessage(t('msg.locateFailed', { path }))
+    }
+
+    function IdeShell() {
+      const ui = useStore(uiStore)
+      const contentRef = React.useRef(null)
+      const composerRef = React.useRef(null)
+      const refsRef = React.useRef({})
+      refsRef.current.content = contentRef
+      refsRef.current.composer = composerRef
+      useChatRelocation(ui.open, ui.sessionId, refsRef)
+      const [theme, setTheme] = React.useState(readTheme)
+
+      currentTheme = theme
+
+      React.useEffect(() => {
+        const timer = window.setInterval(() => {
+          const next = readTheme()
+          setTheme((prev) => (prev === next ? prev : next))
+        }, 1500)
+        return () => window.clearInterval(timer)
+      }, [])
+
+      React.useEffect(() => {
+        if (!ui.open || !DEBUG) return undefined
+        const timer = window.setTimeout(measureLayout, 1500)
+        const probeTimer = window.setTimeout(probeStyles, 2200)
+        return () => {
+          window.clearTimeout(timer)
+          window.clearTimeout(probeTimer)
+        }
+      }, [ui.open])
+
+      React.useEffect(() => {
+        if (!ui.open) return undefined
+        const onKey = (event) => {
+          // Esc used to close the whole mode, which made an accidental keypress
+          // look like the IDE "disappeared". Closing is now explicit only.
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            const active = activeTab()
+            if (active) {
+              event.preventDefault()
+              void saveTab(active.path)
+            }
+          }
+          if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === 'r') {
+            event.preventDefault()
+            window.location.reload()
+            return
+          }
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+            event.preventDefault()
+            findStore.set({ open: true })
+          }
+          if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
+            event.preventDefault()
+            void openPalette()
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        // A reload (Ctrl+Alt+R or a crash) must land back in the same place too.
+        window.addEventListener('beforeunload', saveIdeState)
+        return () => {
+          window.removeEventListener('keydown', onKey, true)
+          window.removeEventListener('beforeunload', saveIdeState)
+        }
+      }, [ui.open])
+
+      if (!ui.open) return null
+
+      return h(
+        'div',
+        { className: 'dide-root', 'data-dide-theme': theme },
+        h(
+          'div',
+          { className: 'dide-topbar' },
+          h('span', { className: 'dide-brand' }, 'IDE'),
+          h(RootPath),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn dide-top-btn-quiet',
+              title: t('topbar.openFolderHint'),
+              onClick: () => void chooseFolder(),
+            },
+            h(Icon, { name: 'folder' }),
+            t('welcome.openFolder'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn',
+              title: t('topbar.openWorkspaceHint'),
+              onClick: openWorkspaceMenu,
+            },
+            t('welcome.openWorkspace'),
+          ),
+          h('span', { className: 'dide-topbar-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-top-btn',
+              title: t('topbar.reloadHint'),
+              onClick: () => window.location.reload(),
+            },
+            t('topbar.reload'),
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'dide-top-btn dide-top-btn-close', onClick: () => closeIde() },
+            t('toggle.exit'),
+            h('kbd', { className: 'dide-kbd' }, 'Esc'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-main' },
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: ui.left + 'px' } }, h(FilePane)),
+          h(Resizer, { side: 'left' }),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
+          h(Resizer, { side: 'right' }),
+          h(
+            'div',
+            { className: 'dide-pane dide-pane-right', style: { width: (Number(ui.right) || DEFAULT_RIGHT) + 'px' } },
+            h(ChatPane, { contentRef, composerRef }),
+          ),
+        ),
+        h(FolderPicker),
+        h(WorkspaceMenu),
+        h(ContextMenu),
+        h(QuickOpen),
+      )
+    }

@@ -1,0 +1,147 @@
+[
+  {
+    "name": "00-prelude",
+    "lines": 39,
+    "bytes": 1954
+  },
+  {
+    "name": "01-i18n",
+    "lines": 346,
+    "bytes": 19752
+  },
+  {
+    "name": "02-store",
+    "lines": 73,
+    "bytes": 2685
+  },
+  {
+    "name": "03-layout",
+    "lines": 91,
+    "bytes": 3230
+  },
+  {
+    "name": "04-api",
+    "lines": 51,
+    "bytes": 2299
+  },
+  {
+    "name": "05-tree",
+    "lines": 51,
+    "bytes": 1834
+  },
+  {
+    "name": "06-editor",
+    "lines": 173,
+    "bytes": 6571
+  },
+  {
+    "name": "07-search",
+    "lines": 65,
+    "bytes": 2418
+  },
+  {
+    "name": "08-open",
+    "lines": 113,
+    "bytes": 4715
+  },
+  {
+    "name": "09-workspace",
+    "lines": 44,
+    "bytes": 1578
+  },
+  {
+    "name": "10-workspaces",
+    "lines": 285,
+    "bytes": 12873
+  },
+  {
+    "name": "11-fileops",
+    "lines": 147,
+    "bytes": 5987
+  },
+  {
+    "name": "12-quickopen",
+    "lines": 54,
+    "bytes": 1837
+  },
+  {
+    "name": "13-watch",
+    "lines": 47,
+    "bytes": 1791
+  },
+  {
+    "name": "14-keys",
+    "lines": 44,
+    "bytes": 1633
+  },
+  {
+    "name": "15-relayout",
+    "lines": 224,
+    "bytes": 9753
+  },
+  {
+    "name": "17-boundary",
+    "lines": 26,
+    "bytes": 781
+  },
+  {
+    "name": "18-image",
+    "lines": 207,
+    "bytes": 7681
+  },
+  {
+    "name": "19-chip",
+    "lines": 97,
+    "bytes": 3589
+  },
+  {
+    "name": "20-treeview",
+    "lines": 373,
+    "bytes": 13617
+  },
+  {
+    "name": "21-editorpane",
+    "lines": 830,
+    "bytes": 36530
+  },
+  {
+    "name": "22-welcome",
+    "lines": 107,
+    "bytes": 3763
+  },
+  {
+    "name": "23-minimap",
+    "lines": 253,
+    "bytes": 10542
+  },
+  {
+    "name": "24-chat",
+    "lines": 56,
+    "bytes": 2213
+  },
+  {
+    "name": "25-status",
+    "lines": 259,
+    "bytes": 10111
+  },
+  {
+    "name": "26-topbar",
+    "lines": 212,
+    "bytes": 8730
+  },
+  {
+    "name": "27-popups",
+    "lines": 273,
+    "bytes": 9880
+  },
+  {
+    "name": "28-css",
+    "lines": 476,
+    "bytes": 35240
+  },
+  {
+    "name": "29-apply",
+    "lines": 138,
+    "bytes": 5795
+  }
+]

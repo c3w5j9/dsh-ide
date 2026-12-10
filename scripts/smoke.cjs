@@ -103,3 +103,38 @@ try {
   console.log(e.stack.split('\n').slice(0, 5).join('\n'))
   process.exit(1)
 }
+
+// --- i18n table sanity ---------------------------------------------------
+// Every t('key') the bundle calls has to exist in both languages, and the two
+// tables have to stay key-aligned, otherwise a missing entry renders as a raw
+// key in the UI.
+const dictStart = code.indexOf('const STRINGS = {')
+const dictEnd = code.indexOf('const LANG =')
+if (dictStart < 0 || dictEnd < 0) {
+  console.log('I18N: STRINGS table not found')
+  process.exit(1)
+}
+const dict = code.slice(dictStart, dictEnd)
+const enAt = dict.indexOf('      en: {')
+const zhPart = dict.slice(0, enAt)
+const enPart = dict.slice(enAt)
+const keysOf = (part) => new Set([...part.matchAll(/'([a-zA-Z][\w.]*)':/g)].map((match) => match[1]))
+const zhKeys = keysOf(zhPart)
+const enKeys = keysOf(enPart)
+const used = new Set([...code.matchAll(/[^a-zA-Z]t\('([a-zA-Z][\w.]*)'/g)].map((match) => match[1]))
+
+const missing = [...used].filter((key) => !zhKeys.has(key))
+const unmatched = [...zhKeys].filter((key) => !enKeys.has(key))
+// Keys selected at runtime by t(prefixKey) cannot be found by a static scan.
+const dynamicKeys = new Set(['msg.switchedFolder', 'msg.createdWorkspace', 'msg.switchedWorkspace'])
+const unused = [...zhKeys].filter((key) => !used.has(key) && !dynamicKeys.has(key))
+console.log('i18n keys      =', zhKeys.size, 'used =', used.size)
+if (missing.length) {
+  console.log('I18N MISSING in zh:', missing.join(', '))
+  process.exit(1)
+}
+if (unmatched.length) {
+  console.log('I18N zh/en mismatch:', unmatched.join(', '))
+  process.exit(1)
+}
+console.log('i18n OK; unused keys =', unused.length ? unused.join(', ') : 'none')

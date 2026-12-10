@@ -10,43 +10,85 @@ DeepSeek Harness 的 IDE 模式插件：把会话页切成**文件树 / 编辑�
 - 外部改动：打开中的文件被磁盘改动时自动重载（脏标签改为提示「磁盘已变」）
 - 对话里的文件卡片右键可在 IDE 中打开
 - 状态记忆：退出 IDE 或整页重载后再进来，工作区、标签、文件树展开层级、各文件滚动位置、会话滚动位置都会恢复
+- 界面文案走 `client.js` 内的 zh/en 词表（跟随文档语言），不再硬编码在 JSX 里
 
-入口：会话头部 `IDE` 按钮、`Ctrl+Shift+I`，或右上角浮动胶囊。详见 [docs/DETAIL.md](docs/DETAIL.md)。
+入口：会话头部 `IDE` 按钮、`Ctrl+Shift+I`，或右上角浮动胶囊。详见 [docs/DETAIL.md](docs/DETAIL.md)，版本变更见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
 ## 安装
 
 以本地 bundle 形式装进当前 profile（Plugin Manager 的“添加本地目录”，或 `plugin_manager install_bundle` 指向本目录）。装好后插件页显示标题「IDE 模式 / IDE mode」，详情页读 `docs/DETAIL.md`。
+
+`index.js`（Host 半）在 DSH 启动时加载，改完需要重启应用；`client.js`（Client 半）由 HMR 换新 rev，刷新页面即可。
 
 ## 结构
 
 ```
 package.json        清单：bundle patch + client 入口 + locale/icon 导出
 cordis.patch.yml    Loader 插入行（id: dsh-ide）
-index.js            Host 半：/dsh-ide/fs 路由，11 个 op 的本地文件服务
-client.js           Client 半：状态、三栏 UI、编辑器、搜索、Markdown、CSS、槽位注册
+index.js            Host 半：/dsh-ide/fs 路由，作用域解析 + 受限本地文件服务（含回收站）
+src/                Client 半的源码：29 个分段文件 + manifest.json 定序
+client.js           Client 半的**产物**：由 scripts/build.mjs 拼成，不要直接改
 icon.svg            插件图标
 locale/             展示元数据（zh / en）
 docs/DETAIL.md      插件详情页文档
-docs/CODE-ANALYSIS.md  代码分析报告（结构、缺陷、性能、规范对照）
-scripts/smoke.cjs   离线冒烟测试：加载 client.js 并跑 apply()
+docs/CHANGELOG.md   版本变更
+docs/CODE-ANALYSIS.md  代码分析报告（0.1.1 基线 + 修复对照）
+scripts/build.mjs   构建：拼接 src/、校验分段声明的依赖、写 client.js
+scripts/smoke.cjs   离线冒烟：加载产物跑 apply()，校验槽位与 i18n 词表
+scripts/host-test.cjs  离线回归：假 Cordis 上下文驱动 Host 端点，含越界/写入/回收站用例
 ```
+
+### 分段约定
+
+`src/` 里每个文件是同一 factory 作用域的一段，文件头两行是它的身份证：
+
+```js
+// @section 21-editorpane
+// @needs KEYWORDS MINIMAP_FONT PAIRS React currentTheme editorScroll editorStore findStore h tabDragPath uiStore
+```
+
+`@needs` 列出它从**前序分段**读到的 `const/let/class` 绑定。构建时逐个校验：少写、多写、或某个绑定其实还没被声明，都会让构建失败。函数声明不在此列——它们在 factory 作用域里被提升，位置无关。
+
+顺序由 `src/manifest.json` 决定，新增分段要同时改 manifest。
+
+## 安全模型
+
+Host 半是唯一有权碰文件系统的地方，它的规则只有一条：**调用方不能自己指定根目录**。
+
+| 作用域来源 | 说明 |
+| --- | --- |
+| `wsid` | 工作区 id，由 Host 从 `workspaceRegistry` 解析出目录 |
+| `root` | 字面路径，但必须 `realpath` 后等于某个已登记工作区或活跃会话的 cwd，否则 403 |
+| `sid` | 会话 id，由 Host 从 `sessions` 读出 `header.cwd` |
+
+解析出的根与每个目标路径都过 `fs.realpath`，因此工作区内的符号链接 / NTFS junction 无法把读写引到外面（`scripts/host-test.cjs` 里有对应用例）。`/browse` 是唯一的例外：它只列目录名，用于「打开文件夹」选择器，不返回文件内容与大小。
+
+写入走「同目录临时文件 → rename」，半途失败不会留下截断的源文件；冲突检测用 `mtime 毫秒 + size + inode`，比单纯 mtime 更难漏。
+
+删除走 `/trash`：条目被移动到工作区内的 `.dsh-ide-trash`（同卷 rename，保留原始字节），状态栏给 30 秒撤销窗口，`/restore` 把它放回原位。没有「立即 unlink」端点。
 
 ## 开发
 
-没有构建步骤：`client.js` 就是浏览器拿到的文件，改完由 DSH 的 HMR 换新 rev；状态栏显示的 `rev` 是**本页实际加载**的版本，发现磁盘上有新构建时只提示、不自动刷新（避免冲掉未保存的标签），点顶栏「重载」生效。
+`client.js` 是构建产物，改的是 `src/`：
 
 ```bash
-npm test          # 离线跑 apply()，断言三个槽位都注册成功
-node --check client.js
+npm run build      # 拼接 src/ → client.js，并校验 @needs
+npm test           # 先校验产物是最新的，再跑客户端冒烟 + Host 回归
+npm run test:host  # 只跑 Host 回归
+node --check index.js
 ```
+
+DSH 的 HMR 会按 `client.js` 的 rev 换新代码；状态栏显示的 `rev` 是**本页实际加载**的版本，发现磁盘上有新构建时只提示、不自动刷新（避免冲掉未保存的标签），点顶栏「重载」生效。`index.js` 是 Host 半，改完要重启应用。
 
 ## 边界
 
-- 删除不可撤销、目录需为空；高亮是正则着色，不是语法分析。
+- 删除进回收站（工作区内 `.dsh-ide-trash`），30 秒内可撤销，回收站保留最近 200 项。
 - 文本上限 8MB（只读打开），写入请求体上限 9MB；超限隐藏保存入口。
 - 高亮是正则着色，不是语法分析；编辑态无补全、无 LSP。
-- 右侧会话靠搬 DOM 实现，DSH 侧重挂时会自动重挂，属 v1 妥协。
-- 路由的 `root` 参数由调用方给出，是防手滑的产品约束，不是安全边界。
+- 搜索会跳过 `node_modules`/`.git` 等目录，最多 4000 个文件、3 秒；正则拒绝嵌套量词这类灾难性回溯写法，超时会在结果里标注。
+- 右侧会话靠搬 DOM 实现：DSH 重挂会话时会被识别并重贴，但仍是妥协方案。
+- 图片以 `<img src>` 走 `/raw` 流式加载，上限 24MB。
+- 界面文案有 zh/en 两份，但运行期拼出来的诊断消息跟随词表，词表之外的第三方文案（工作区标题等）保持原样。
 
 ## 许可
 

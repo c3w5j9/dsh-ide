@@ -1,0 +1,174 @@
+// @section 06-editor
+// @needs editorStore, post, uiStore
+    /* ---------------------------------------------------------------- editor */
+
+    function activeTab() {
+      const state = editorStore.get()
+      return state.tabs.find((tab) => tab.path === state.active) || null
+    }
+
+    function isDirty(tab) {
+      return tab && tab.text !== tab.saved
+    }
+
+    function nameOf(path) {
+      return path.split(/[\\/]/).pop() || path
+    }
+
+    function extOf(path) {
+      const name = nameOf(path)
+      const dot = name.lastIndexOf('.')
+      return dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
+    }
+
+    const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
+    const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+
+    async function openFile(path) {
+      const state = editorStore.get()
+      if (state.tabs.some((tab) => tab.path === path)) {
+        editorStore.set({ active: path })
+        return
+      }
+      setMessage(t('msg.opening', { name: nameOf(path) }))
+      const ext = extOf(path)
+      if (IMAGE_EXTS.has(ext)) {
+        try {
+          // The browser loads the bytes itself: no base64 round trip through the
+          // renderer, and the version token keeps the cache honest after an
+          // external edit.
+          const info = await get('stat', { path })
+          if (info.size > 24 * 1024 * 1024) {
+            setMessage(t('msg.imageTooLarge', { size: (info.size / 1048576).toFixed(1) }))
+            return
+          }
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'image',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: info.version,
+            url: rawUrl(path, info.version),
+            size: info.size,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage('')
+        } catch (error) {
+          setMessage(t('msg.imageFailed', { error: error.message }))
+        }
+        return
+      }
+      try {
+        const data = await get('file', { path })
+        if (data.binary) {
+          // A NUL byte in the head means "show a notice", not "draw a blank tab".
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'binary',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            bytes: data.bytes || 0,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(t('msg.binaryHidden', { name: nameOf(path) }))
+          return
+        }
+        const tab = {
+          path,
+          name: nameOf(path),
+          ext: ext,
+          kind: MD_EXTS.has(ext) ? 'markdown' : 'text',
+          text: data.text,
+          saved: data.text,
+          version: data.version,
+          truncated: Boolean(data.truncated),
+          loaded: data.loaded || (data.text ? data.text.length : 0),
+          bytes: data.bytes || 0,
+          // Markdown opens rendered, exactly like the VSCode preview, with the
+          // eye button switching to the source.
+          mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
+        }
+        editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+        setMessage(data.truncated ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) }) : '')
+      } catch (error) {
+        setMessage(t('msg.openFailed', { error: error.message }))
+      }
+    }
+
+    function closeTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (isDirty(tab) && !window.confirm(t('dialog.closeDirty', { name: tab.name }))) return
+      editorStore.set((s) => {
+        const tabs = s.tabs.filter((item) => item.path !== path)
+        const active = s.active === path ? (tabs.length ? tabs[tabs.length - 1].path : null) : s.active
+        return { tabs, active }
+      })
+    }
+
+    let tabDragPath = null
+
+    function reorderTabs(from, to) {
+      if (!from || !to || from === to) return
+      editorStore.set((state) => {
+        const tabs = [...state.tabs]
+        const fromIndex = tabs.findIndex((tab) => tab.path === from)
+        const toIndex = tabs.findIndex((tab) => tab.path === to)
+        if (fromIndex < 0 || toIndex < 0) return {}
+        const [moved] = tabs.splice(fromIndex, 1)
+        tabs.splice(toIndex, 0, moved)
+        return { tabs }
+      })
+    }
+
+    function closeOtherTabs(keepPath) {
+      const dirty = editorStore.get().tabs.filter((tab) => tab.path !== keepPath && isDirty(tab))
+      if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      editorStore.set((state) => ({ tabs: state.tabs.filter((tab) => tab.path === keepPath), active: keepPath }))
+    }
+
+    function closeAllTabs() {
+      const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
+      if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      editorStore.set({ tabs: [], active: null })
+    }
+
+    function patchTab(path, patch) {
+      editorStore.set((s) => ({
+        tabs: s.tabs.map((tab) => (tab.path === path ? { ...tab, ...patch(tab) } : tab)),
+      }))
+    }
+
+    async function saveTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab) return
+      // An image or binary tab has no editable body; writing it back would
+      // truncate the file to zero bytes.
+      if (tab.kind !== 'text' && tab.kind !== 'markdown') return
+      // A truncated tab only holds the head of the file; saving it would delete
+      // everything past MAX_READ_BYTES, so the write is refused outright.
+      if (tab.truncated) {
+        setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
+        return
+      }
+      uiStore.set({ busy: true })
+      try {
+        const data = await post({ path, text: tab.text, version: tab.version })
+        patchTab(path, (item) => ({ saved: item.text, version: data.version }))
+        setMessage(t('msg.saved', { name: tab.name }))
+      } catch (error) {
+        if (error.status === 409) {
+          patchTab(path, () => ({ version: null }))
+          setMessage(t('msg.staleWarn', { name: tab.name }))
+        } else {
+          setMessage(t('msg.saveFailed', { error: error.message }))
+        }
+      } finally {
+        uiStore.set({ busy: false })
+      }
+    }

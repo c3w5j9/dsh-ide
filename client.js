@@ -1,8 +1,12 @@
+// GENERATED FILE - edit src/*.js, then run `npm run build`.
+// One section per file; the build concatenates them into this single factory
+// scope and verifies the declared dependencies between sections.
 window.__ModuleLoader__.load({
   id: '@local/dsh-ide',
   factory(require) {
     // Diagnostics: report every stage to the host half so a silent client-side
-    // failure is visible from /dsh-ide/fs/logs instead of a DevTools console.
+    // failure lands in the host log file instead of a DevTools console nobody
+    // reads. Only failures and DEBUG builds are posted.
     // DEBUG is off in normal use: the probes below dump layout and style
     // snapshots that are only worth their bandwidth while developing.
     const DEBUG = false
@@ -35,6 +39,354 @@ window.__ModuleLoader__.load({
       'def', 'elif', 'lambda', 'None', 'True', 'False', 'self', 'with', 'as', 'not', 'and', 'or', 'in', 'is',
       'package', 'struct', 'func', 'go', 'defer', 'chan', 'map', 'range', 'enum', 'readonly', 'namespace',
     ])
+
+    /* ------------------------------------------------------------------ i18n */
+
+    // Copy ships inline instead of being fetched: the bundle has no JSON import
+    // and the first paint cannot wait for a round trip. `locale/*.json` keeps the
+    // plugin metadata (title / description / detail); this table is the UI half.
+    // Keys are grouped by surface and `{name}` placeholders are filled by t().
+    const STRINGS = {
+      zh: {
+        'common.close': '关闭',
+        'common.cancel': '取消',
+        'common.untitledRoot': '未绑定工作目录',
+        'toggle.label': 'IDE 模式 (Ctrl+Shift+I)',
+        'toggle.exit': '退出 IDE',
+        'topbar.reload': '重载',
+        'topbar.reloadHint': '重载客户端以加载最新代码（Ctrl+Alt+R）；IDE 会自动回到打开状态',
+        'topbar.openFolderHint': '选择文件夹：已有工作区就切换，没有就新建',
+        'topbar.openWorkspaceHint': '打开已有工作区（会话一起切过去）',
+        'topbar.pathHint': '{path}\n点击可直接编辑路径',
+        'resize.tree': '拖拽调整文件树宽度',
+        'resize.chat': '拖拽调整会话宽度',
+        'resize.suffix': '，双击复位',
+        'tree.newEntryHint': '新建文件 / 文件夹（右键行可重命名、删除）',
+        'tree.hideHidden': '隐藏隐藏文件',
+        'tree.showHidden': '显示隐藏文件',
+        'tree.refresh': '刷新',
+        'tree.splitHint': '拖拽调整文件树与搜索结果的占比',
+        'tree.loading': '加载中…',
+        'tree.openSessionFirst': '打开一个会话后再进入 IDE',
+        'search.nameOnly': '只匹配文件名',
+        'search.case': '区分大小写',
+        'search.regex': '正则表达式',
+        'search.placeholderName': '搜索文件名…',
+        'search.placeholderContent': '搜索文件内容…',
+        'search.nameLabel': '文件名',
+        'search.contentLabel': '搜索内容…',
+        'search.metaFiles': '{files} 个文件 · 扫描 {scanned} 个',
+        'search.metaHits': '{hits} 处匹配 · {groups} 个文件 · 扫描 {scanned} 个',
+        'search.timedOut': '扫描到时间上限，结果可能不完整',
+        'tab.closeOthers': '关闭其他（{count}）',
+        'tab.closeAll': '全部关闭',
+        'tab.toPreview': '切换到高亮预览',
+        'tab.toEdit': '切换到编辑',
+        'tab.find': '文件内查找 (Ctrl+F)',
+        'tab.save': '保存 (Ctrl+S)',
+        'tab.dirty': '未保存',
+        'tab.stale': '磁盘已变',
+        'tab.readOnly': '只读',
+        'tab.preview': '预览',
+        'tab.noFile': '未打开文件',
+        'find.placeholder': '在文件内查找（Enter 下一个，Shift+Enter 上一个）',
+        'find.prev': '上一个 (Shift+Enter)',
+        'find.next': '下一个 (Enter)',
+        'find.close': '关闭查找 (Esc)',
+        'image.zoomOut': '缩小 (滚轮)',
+        'image.zoomIn': '放大 (滚轮)',
+        'image.fitHint': '适应窗口 (双击图片)',
+        'image.fit': '适应',
+        'image.binary': '二进制文件不可见',
+        'banner.stale': '磁盘上的文件已改变（可能是会话里的修改）。',
+        'banner.reload': '重新载入',
+        'banner.keep': '保留当前内容',
+        'banner.plainMode': '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）',
+        'banner.truncated': '文件共 {total}MB，仅加载前 {loaded}MB（只读预览）',
+        'banner.renderError': 'IDE 渲染出错：{message}',
+        'status.caret': '行 {line}，列 {col}',
+        'status.lines': '共 {count} 行',
+        'status.chars': '{count} 字符',
+        'status.selected': '选中 {value}',
+        'status.image': '图片',
+        'status.indent': '空格: 2',
+        'status.busy': '处理中…',
+        'status.plain': '纯文本',
+        'welcome.pickFolder': '用顶栏选择一个文件夹',
+        'welcome.emptyFolder': '这个文件夹还是空的。右侧输入第一条消息就会在这个目录里开始工作，也可以点上面的按钮换一个文件夹。',
+        'welcome.pickFile': '从左侧选一个文件开始编辑，或者用下面的入口快速开始。',
+        'welcome.openFolder': '打开文件夹',
+        'welcome.openWorkspace': '打开工作区',
+        'welcome.recent': '最近打开',
+        'welcome.quickOpen': '快速打开',
+        'welcome.shortcuts': '快捷操作',
+        'welcome.tip': '左栏顶部可直接搜索文件内容；minimap 的视口块只在悬浮时出现；顶栏路径点一下就能编辑。',
+        'keys.toggle': '开关 IDE',
+        'keys.save': '保存当前标签',
+        'keys.find': '文件内查找',
+        'keys.reload': '重载客户端',
+        'keys.tab': '两格缩进',
+        'picker.title': '选择文件夹',
+        'picker.loading': '读取中…',
+        'picker.empty': '没有子文件夹',
+        'picker.use': '使用此文件夹',
+        'picker.busy': '切换中…',
+        'picker.newSession': '（新会话）',
+        'picker.noSessions': '这个工作区还没有会话',
+        'picker.noWorkspaces': '还没有工作区。用「打开文件夹」选一个目录，会自动登记为工作区。',
+        'picker.workspaceCount': '{count} 个工作区 · 点会话直接打开',
+        'picker.indexing': '建立索引…',
+        'picker.noMatch': '没有匹配的文件',
+        'picker.openFirst': '先打开一个工作区',
+        'picker.fileCount': '{count} 个文件 · Ctrl+P',
+        'picker.pathPlaceholder': '按文件名跳转（↑↓ 选择，Enter 打开，Esc 关闭）',
+        'picker.collapse': '收起会话',
+        'picker.expand': '展开会话',
+        'picker.workspaceRow': '{path}\n点击打开该工作区最近的会话',
+        'menu.openInIde': '在 IDE 中打开',
+        'menu.newFile': '新建文件',
+        'menu.newFolder': '新建文件夹',
+        'menu.rename': '重命名',
+        'menu.remove': '删除',
+        'dialog.closeDirty': '{name} 有未保存的改动，仍要关闭吗？',
+        'dialog.closeTabsDirty': '{count} 个标签有未保存的修改，仍要关闭吗？',
+        'dialog.exitDirty': '{count} 个文件有未保存的修改，仍要退出 IDE 吗？',
+        'dialog.switchWorkspace': '切换工作区会关闭当前标签，未保存的改动会丢失。继续？',
+        'dialog.switchSession': '切换会话会关闭当前标签，未保存的改动会丢失。继续？',
+        'dialog.switchFolder': '切换目录会关闭当前标签，未保存的改动会丢失。继续？',
+        'dialog.newFolderName': '新文件夹名称',
+        'dialog.newFileName': '新文件名',
+        'dialog.newFolderDefault': '新建文件夹',
+        'dialog.rename': '重命名为',
+        'dialog.remove': '删除 {name}？会移到回收站，30 秒内可撤销。',
+        'msg.opening': '打开 {name} …',
+        'msg.saved': '已保存 {name}',
+        'msg.truncated': '文件较大，仅读取了前 {loaded}MB（共 {total}MB）',
+        'msg.binaryHidden': '二进制文件不可见：{name}',
+        'msg.openFailed': '打开失败：{error}',
+        'msg.imageFailed': '打开图片失败：{error}',
+        'msg.created': '已创建 {name}',
+        'msg.createFailed': '创建失败：{error}',
+        'msg.removeFailed': '删除失败（目录需为空）：{error}',
+        'msg.dirFailed': '目录读取失败：{error}',
+        'msg.reloaded': '已重新载入 {name}',
+        'msg.reloadFailed': '重新载入失败：{error}',
+        'msg.switchedFolder': '已切换目录：{title}',
+        'msg.createdWorkspace': '已新建工作区：{title}',
+        'msg.switchedWorkspace': '已切换到工作区：{title}',
+        'msg.switchFailed': '切换目录失败：{error}',
+        'msg.switched': '已切换到：{label}',
+        'msg.alreadyThere': '已在该会话：{title}',
+        'msg.openingWorkspace': '正在打开工作区：{title}',
+        'msg.openingSession': '正在打开会话：{title}',
+        'msg.newSessionOf': '{title} 的新会话',
+        'msg.workspaceUnavailable': '工作区目录不可用：{path}（{error}）',
+        'msg.rootFailed': '工作目录解析失败：{error}',
+        'msg.noUiWorkspace': '已切换到 {label}，但当前版本没有 uiWorkspace，会话未切换',
+        'msg.noWorkspaceId': '{title}（未拿到工作区 id，会话未切换）',
+        'msg.locateFailed': '无法在 IDE 中定位：{path}',
+        'msg.truncatedLocked': '{name} 只读取了前 {loaded}MB，已禁止写回',
+        'msg.staleWarn': '{name} 在磁盘上已被改动，再次保存将覆盖',
+        'msg.saveFailed': '保存失败：{error}',
+        'msg.searchFailed': '搜索失败：{error}',
+        'msg.followFailed': '切换失败：{error}',
+        'msg.renamed': '已重命名为 {name}',
+        'msg.renameFailed': '重命名失败：{error}',
+        'msg.trashed': '已删除 {name}（可撤销）',
+        'msg.undo': '撤销',
+        'msg.undone': '已恢复 {name}',
+        'msg.undoFailed': '恢复失败：{error}',
+        'msg.undoHint': '把刚删除的项放回原位（30 秒内有效）',
+        'msg.hostOutdated': 'Host 半还是旧版（没有 /trash），重启 DSH 后删除才可用',
+        'msg.indexFailed': '索引失败：{error}',
+        'msg.imageTooLarge': '图片过大（{size}MB），超过 24MB 上限',
+        'msg.buildNewer': '有新构建 {rev}，点右上角「重载」生效',
+        'msg.pickFolderFailed': '打开文件夹失败：{error}，请用内置浏览器选择',
+        'err.noOpenWorkspace': '当前版本没有 openWorkspace',
+        'err.noOpenSession': '当前版本没有 openSession',
+      },
+      en: {
+        'common.close': 'Close',
+        'common.cancel': 'Cancel',
+        'common.untitledRoot': 'No workspace',
+        'toggle.label': 'IDE mode (Ctrl+Shift+I)',
+        'toggle.exit': 'Exit IDE',
+        'topbar.reload': 'Reload',
+        'topbar.reloadHint': 'Reload the client to pick up new code (Ctrl+Alt+R); the IDE reopens by itself',
+        'topbar.openFolderHint': 'Pick a folder: switch to its workspace, or create one',
+        'topbar.openWorkspaceHint': 'Open an existing workspace (the session comes along)',
+        'topbar.pathHint': '{path}\nClick to edit the path',
+        'resize.tree': 'Drag to resize the file tree',
+        'resize.chat': 'Drag to resize the conversation',
+        'resize.suffix': ', double-click to reset',
+        'tree.newEntryHint': 'New file / folder (right-click a row to rename or delete)',
+        'tree.hideHidden': 'Hide dot files',
+        'tree.showHidden': 'Show dot files',
+        'tree.refresh': 'Refresh',
+        'tree.splitHint': 'Drag to balance the tree and the results',
+        'tree.loading': 'Loading…',
+        'tree.openSessionFirst': 'Open a session first, then enter the IDE',
+        'search.nameOnly': 'Match file names only',
+        'search.case': 'Match case',
+        'search.regex': 'Regular expression',
+        'search.placeholderName': 'Search file names…',
+        'search.placeholderContent': 'Search file contents…',
+        'search.nameLabel': 'File name',
+        'search.contentLabel': 'Search contents…',
+        'search.metaFiles': '{files} files · {scanned} scanned',
+        'search.metaHits': '{hits} matches · {groups} files · {scanned} scanned',
+        'search.timedOut': 'Scan hit its time limit; results may be partial',
+        'tab.closeOthers': 'Close others ({count})',
+        'tab.closeAll': 'Close all',
+        'tab.toPreview': 'Switch to highlighted preview',
+        'tab.toEdit': 'Switch to editing',
+        'tab.find': 'Find in file (Ctrl+F)',
+        'tab.save': 'Save (Ctrl+S)',
+        'tab.dirty': 'Unsaved',
+        'tab.stale': 'Changed on disk',
+        'tab.readOnly': 'Read only',
+        'tab.preview': 'Preview',
+        'tab.noFile': 'No file open',
+        'find.placeholder': 'Find in file (Enter next, Shift+Enter previous)',
+        'find.prev': 'Previous (Shift+Enter)',
+        'find.next': 'Next (Enter)',
+        'find.close': 'Close find (Esc)',
+        'image.zoomOut': 'Zoom out (wheel)',
+        'image.zoomIn': 'Zoom in (wheel)',
+        'image.fitHint': 'Fit to window (double-click)',
+        'image.fit': 'Fit',
+        'image.binary': 'Binary file, nothing to show',
+        'banner.stale': 'The file changed on disk (the session may have edited it).',
+        'banner.reload': 'Reload',
+        'banner.keep': 'Keep my version',
+        'banner.plainMode': 'Large file: per-line highlighting is off to stay responsive (editing and saving still work)',
+        'banner.truncated': '{total}MB total, first {loaded}MB loaded (read-only preview)',
+        'banner.renderError': 'IDE render failed: {message}',
+        'status.caret': 'Ln {line}, Col {col}',
+        'status.lines': '{count} lines',
+        'status.chars': '{count} chars',
+        'status.selected': 'Sel {value}',
+        'status.image': 'Image',
+        'status.indent': 'Spaces: 2',
+        'status.busy': 'Working…',
+        'status.plain': 'Plain text',
+        'welcome.pickFolder': 'Pick a folder in the top bar',
+        'welcome.emptyFolder': 'This folder is empty. Send the first message on the right to start working here, or pick another folder above.',
+        'welcome.pickFile': 'Pick a file on the left, or start from one of the entries below.',
+        'welcome.openFolder': 'Open folder',
+        'welcome.openWorkspace': 'Open workspace',
+        'welcome.recent': 'Recent',
+        'welcome.quickOpen': 'Quick open',
+        'welcome.shortcuts': 'Shortcuts',
+        'welcome.tip': 'Search file contents from the top of the left column; the minimap viewport block appears on hover; click the path to edit it.',
+        'keys.toggle': 'Toggle IDE',
+        'keys.save': 'Save current tab',
+        'keys.find': 'Find in file',
+        'keys.reload': 'Reload client',
+        'keys.tab': 'Two-space indent',
+        'picker.title': 'Pick a folder',
+        'picker.loading': 'Loading…',
+        'picker.empty': 'No subfolders',
+        'picker.use': 'Use this folder',
+        'picker.busy': 'Switching…',
+        'picker.newSession': '(new session)',
+        'picker.noSessions': 'This workspace has no sessions yet',
+        'picker.noWorkspaces': 'No workspaces yet. Pick a folder with "Open folder" and it is registered automatically.',
+        'picker.workspaceCount': '{count} workspaces · click a session to open it',
+        'picker.indexing': 'Indexing…',
+        'picker.noMatch': 'No matching files',
+        'picker.openFirst': 'Open a workspace first',
+        'picker.fileCount': '{count} files · Ctrl+P',
+        'picker.pathPlaceholder': 'Jump to a file (↑↓ to move, Enter to open, Esc to close)',
+        'picker.collapse': 'Collapse sessions',
+        'picker.expand': 'Expand sessions',
+        'picker.workspaceRow': '{path}\nOpen the most recent session of this workspace',
+        'menu.openInIde': 'Open in IDE',
+        'menu.newFile': 'New file',
+        'menu.newFolder': 'New folder',
+        'menu.rename': 'Rename',
+        'menu.remove': 'Delete',
+        'dialog.closeDirty': '{name} has unsaved changes. Close it anyway?',
+        'dialog.closeTabsDirty': '{count} tabs have unsaved changes. Close them anyway?',
+        'dialog.exitDirty': '{count} files have unsaved changes. Leave the IDE anyway?',
+        'dialog.switchWorkspace': 'Switching workspaces closes the current tabs and discards unsaved changes. Continue?',
+        'dialog.switchSession': 'Switching sessions closes the current tabs and discards unsaved changes. Continue?',
+        'dialog.switchFolder': 'Switching folders closes the current tabs and discards unsaved changes. Continue?',
+        'dialog.newFolderName': 'Folder name',
+        'dialog.newFileName': 'File name',
+        'dialog.newFolderDefault': 'new-folder',
+        'dialog.rename': 'Rename to',
+        'dialog.remove': 'Delete {name}? It moves to the trash and stays undoable for 30 seconds.',
+        'msg.opening': 'Opening {name} …',
+        'msg.saved': 'Saved {name}',
+        'msg.truncated': 'Large file: only the first {loaded}MB of {total}MB was read',
+        'msg.binaryHidden': 'Cannot show binary file: {name}',
+        'msg.openFailed': 'Open failed: {error}',
+        'msg.imageFailed': 'Opening the image failed: {error}',
+        'msg.created': 'Created {name}',
+        'msg.createFailed': 'Create failed: {error}',
+        'msg.removeFailed': 'Delete failed (folders must be empty): {error}',
+        'msg.dirFailed': 'Reading the folder failed: {error}',
+        'msg.reloaded': 'Reloaded {name}',
+        'msg.reloadFailed': 'Reload failed: {error}',
+        'msg.switchedFolder': 'Switched to folder: {title}',
+        'msg.createdWorkspace': 'Created workspace: {title}',
+        'msg.switchedWorkspace': 'Switched to workspace: {title}',
+        'msg.switchFailed': 'Switching the folder failed: {error}',
+        'msg.switched': 'Switched to: {label}',
+        'msg.alreadyThere': 'Already in that session: {title}',
+        'msg.openingWorkspace': 'Opening workspace: {title}',
+        'msg.openingSession': 'Opening session: {title}',
+        'msg.newSessionOf': '{title} (new session)',
+        'msg.workspaceUnavailable': 'Workspace folder is unavailable: {path} ({error})',
+        'msg.rootFailed': 'Could not resolve the working directory: {error}',
+        'msg.noUiWorkspace': 'Switched to {label}, but this build has no uiWorkspace, so the session did not move',
+        'msg.noWorkspaceId': '{title} (no workspace id, so the session did not move)',
+        'msg.locateFailed': 'Cannot locate this file in the IDE: {path}',
+        'msg.truncatedLocked': '{name} only loaded its first {loaded}MB, so writing back is disabled',
+        'msg.staleWarn': '{name} changed on disk; saving again overwrites it',
+        'msg.saveFailed': 'Save failed: {error}',
+        'msg.searchFailed': 'Search failed: {error}',
+        'msg.followFailed': 'Switch failed: {error}',
+        'msg.renamed': 'Renamed to {name}',
+        'msg.renameFailed': 'Rename failed: {error}',
+        'msg.trashed': 'Deleted {name} (undo available)',
+        'msg.undo': 'Undo',
+        'msg.undone': 'Restored {name}',
+        'msg.undoFailed': 'Restore failed: {error}',
+        'msg.undoHint': 'Put the last deleted entry back (valid for 30 seconds)',
+        'msg.hostOutdated': 'The Host half is still the old build (no /trash); restart DSH to delete files',
+        'msg.indexFailed': 'Indexing failed: {error}',
+        'msg.imageTooLarge': 'Image too large ({size}MB); the cap is 24MB',
+        'msg.buildNewer': 'New build {rev} available; click "Reload" in the top bar',
+        'msg.pickFolderFailed': 'Opening the folder picker failed: {error}; use the built-in browser',
+        'err.noOpenWorkspace': 'this build has no openWorkspace',
+        'err.noOpenSession': 'this build has no openSession',
+      },
+    }
+
+    // The app renders in the document language; anything unknown falls back to
+    // Chinese, which is the source language of this table.
+    const LANG = (() => {
+      try {
+        const tag = String(
+          (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) ||
+            (typeof navigator !== 'undefined' && navigator.language) ||
+            'zh',
+        ).toLowerCase()
+        return tag.startsWith('en') ? 'en' : 'zh'
+      } catch {
+        return 'zh'
+      }
+    })()
+
+    function t(key, vars) {
+      const table = STRINGS[LANG] || STRINGS.zh
+      const value = table[key] !== undefined ? table[key] : STRINGS.zh[key]
+      if (value === undefined) return key
+      if (!vars) return value
+      return value.replace(/\{(\w+)\}/g, (whole, name) => (vars[name] === undefined ? whole : String(vars[name])))
+    }
 
     /* ------------------------------------------------------------------ store */
 
@@ -82,6 +434,7 @@ window.__ModuleLoader__.load({
       results: [],
       scanning: false,
       scanned: 0,
+      timedOut: false,
       mode: 'content',
       caseSensitive: false,
       regex: false,
@@ -103,6 +456,9 @@ window.__ModuleLoader__.load({
     // In-file search (Ctrl+F inside the IDE).
     const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
     const caretStore = createStore({ line: 1, col: 1, sel: 0 })
+    // Last reversible deletion. The payload lives in the workspace trash on the
+    // Host side; this only remembers which entry the user can still put back.
+    const undoStore = createStore({ entry: null })
     const headerStore = createStore({ mounted: false })
 
     /* --------------------------------------------------------------- layout */
@@ -198,9 +554,28 @@ window.__ModuleLoader__.load({
 
     /* -------------------------------------------------------------------- api */
 
+    // Every request names a scope, never a free directory: the Host resolves the
+    // root from its own workspace registry and only accepts a literal path when
+    // it canonicalises to a workspace the app already knows. `sid` rides along
+    // as the fallback the caller cannot forge.
+    function scopeFields() {
+      const root = uiStore.get().root || ''
+      const sid = uiStore.get().sessionId || resolveSessionId() || ''
+      if (root) return sid ? { root, sid } : { root }
+      return sid ? { sid } : {}
+    }
+
+    // `<img src>` for a workspace file: the browser streams it straight from the
+    // Host, so a 20MB screenshot never becomes a base64 string in the renderer.
+    function rawUrl(path, version) {
+      const query = new URLSearchParams({ ...scopeFields(), path: String(path) })
+      if (version) query.set('v', version)
+      return `${API}/raw?${query.toString()}`
+    }
+
     async function get(op, params) {
       const query = new URLSearchParams()
-      for (const [key, value] of Object.entries(params || {})) {
+      for (const [key, value] of Object.entries({ ...scopeFields(), ...(params || {}) })) {
         if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
       }
       const response = await fetch(`${API}/${op}?${query.toString()}`, { credentials: 'same-origin' })
@@ -214,7 +589,7 @@ window.__ModuleLoader__.load({
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...scopeFields(), ...(payload || {}) }),
       })
       const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!response.ok || data.ok === false) {
@@ -241,7 +616,6 @@ window.__ModuleLoader__.load({
       try {
         const data = await get('tree', {
           path: dir,
-          root: uiStore.get().root || '',
           hidden: treeStore.get().hidden ? '1' : '',
         })
         treeStore.set((s) => ({
@@ -250,7 +624,7 @@ window.__ModuleLoader__.load({
         }))
       } catch (error) {
         treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
-        setMessage(`目录读取失败：${error.message}`)
+        setMessage(t('msg.dirFailed', { error: error.message }))
       }
     }
 
@@ -310,11 +684,18 @@ window.__ModuleLoader__.load({
         editorStore.set({ active: path })
         return
       }
-      setMessage(`打开 ${nameOf(path)} …`)
+      setMessage(t('msg.opening', { name: nameOf(path) }))
       const ext = extOf(path)
       if (IMAGE_EXTS.has(ext)) {
         try {
-          const data = await get('blob', { path, root: uiStore.get().root || '' })
+          // The browser loads the bytes itself: no base64 round trip through the
+          // renderer, and the version token keeps the cache honest after an
+          // external edit.
+          const info = await get('stat', { path })
+          if (info.size > 24 * 1024 * 1024) {
+            setMessage(t('msg.imageTooLarge', { size: (info.size / 1048576).toFixed(1) }))
+            return
+          }
           const tab = {
             path,
             name: nameOf(path),
@@ -323,18 +704,19 @@ window.__ModuleLoader__.load({
             text: '',
             saved: '',
             mode: 'preview',
-            dataUrl: 'data:' + data.mime + ';base64,' + data.base64,
-            size: data.size,
+            version: info.version,
+            url: rawUrl(path, info.version),
+            size: info.size,
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
           setMessage('')
         } catch (error) {
-          setMessage(`打开图片失败：${error.message}`)
+          setMessage(t('msg.imageFailed', { error: error.message }))
         }
         return
       }
       try {
-        const data = await get('file', { path, root: uiStore.get().root || '' })
+        const data = await get('file', { path })
         if (data.binary) {
           // A NUL byte in the head means "show a notice", not "draw a blank tab".
           const tab = {
@@ -348,7 +730,7 @@ window.__ModuleLoader__.load({
             bytes: data.bytes || 0,
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-          setMessage(`二进制文件不可见：${nameOf(path)}`)
+          setMessage(t('msg.binaryHidden', { name: nameOf(path) }))
           return
         }
         const tab = {
@@ -367,15 +749,15 @@ window.__ModuleLoader__.load({
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-        setMessage(data.truncated ? `文件较大，仅读取了前 ${(data.loaded / 1048576).toFixed(1)}MB（共 ${(data.bytes / 1048576).toFixed(1)}MB）` : '')
+        setMessage(data.truncated ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) }) : '')
       } catch (error) {
-        setMessage(`打开失败：${error.message}`)
+        setMessage(t('msg.openFailed', { error: error.message }))
       }
     }
 
     function closeTab(path) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
-      if (isDirty(tab) && !window.confirm(`${tab.name} 有未保存的改动，仍要关闭吗？`)) return
+      if (isDirty(tab) && !window.confirm(t('dialog.closeDirty', { name: tab.name }))) return
       editorStore.set((s) => {
         const tabs = s.tabs.filter((item) => item.path !== path)
         const active = s.active === path ? (tabs.length ? tabs[tabs.length - 1].path : null) : s.active
@@ -400,13 +782,13 @@ window.__ModuleLoader__.load({
 
     function closeOtherTabs(keepPath) {
       const dirty = editorStore.get().tabs.filter((tab) => tab.path !== keepPath && isDirty(tab))
-      if (dirty.length && !window.confirm(`${dirty.length} 个标签有未保存的修改，仍要关闭吗？`)) return
+      if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
       editorStore.set((state) => ({ tabs: state.tabs.filter((tab) => tab.path === keepPath), active: keepPath }))
     }
 
     function closeAllTabs() {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
-      if (dirty.length && !window.confirm(`${dirty.length} 个标签有未保存的修改，仍要关闭吗？`)) return
+      if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
       editorStore.set({ tabs: [], active: null })
     }
 
@@ -425,20 +807,20 @@ window.__ModuleLoader__.load({
       // A truncated tab only holds the head of the file; saving it would delete
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
-        setMessage(`${tab.name} 只读取了前 ${(tab.loaded / 1048576).toFixed(1)}MB，已禁止写回`)
+        setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
         return
       }
       uiStore.set({ busy: true })
       try {
-        const data = await post({ path, root: uiStore.get().root || '', text: tab.text, version: tab.version })
+        const data = await post({ path, text: tab.text, version: tab.version })
         patchTab(path, (item) => ({ saved: item.text, version: data.version }))
-        setMessage(`已保存 ${tab.name}`)
+        setMessage(t('msg.saved', { name: tab.name }))
       } catch (error) {
         if (error.status === 409) {
           patchTab(path, () => ({ version: null }))
-          setMessage(`${tab.name} 在磁盘上已被改动，再次保存将覆盖`)
+          setMessage(t('msg.staleWarn', { name: tab.name }))
         } else {
-          setMessage(`保存失败：${error.message}`)
+          setMessage(t('msg.saveFailed', { error: error.message }))
         }
       } finally {
         uiStore.set({ busy: false })
@@ -480,7 +862,7 @@ window.__ModuleLoader__.load({
       const token = ++searchToken
       window.clearTimeout(searchTimer)
       if (query.trim().length < 2) {
-        searchStore.set({ results: [], scanning: false, scanned: 0 })
+        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
         return
       }
       searchStore.set({ scanning: true })
@@ -495,7 +877,6 @@ window.__ModuleLoader__.load({
       const options = searchStore.get()
       try {
         const data = await get('search', {
-          root: uiStore.get().root || '',
           q: query,
           limit: 80,
           mode: options.mode === 'name' ? 'name' : '',
@@ -503,11 +884,11 @@ window.__ModuleLoader__.load({
           regex: options.regex ? '1' : '',
         })
         if (token !== searchToken) return
-        searchStore.set({ results: data.results, scanning: false, scanned: data.scanned })
+        searchStore.set({ results: data.results, scanning: false, scanned: data.scanned, timedOut: Boolean(data.timedOut) })
       } catch (error) {
         if (token !== searchToken) return
-        searchStore.set({ results: [], scanning: false, scanned: 0 })
-        setMessage(`搜索失败：${error.message}`)
+        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
+        setMessage(t('msg.searchFailed', { error: error.message }))
       }
     }
 
@@ -608,13 +989,13 @@ window.__ModuleLoader__.load({
         // a reload lands on the same workspace even after a switch.
         saveIdeState()
       } catch (error) {
-        setMessage(`工作目录解析失败：${error.message}`)
+        setMessage(t('msg.rootFailed', { error: error.message }))
       }
     }
 
     function closeIde() {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
-      if (dirty.length && !window.confirm(`${dirty.length} 个文件有未保存的修改，仍要退出 IDE 吗？`)) return
+      if (dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return
       saveIdeState()
       uiStore.set({ open: false })
       try {
@@ -640,16 +1021,28 @@ window.__ModuleLoader__.load({
     async function loadPickerDir(dir) {
       pickerStore.set({ path: dir, loading: true, error: '' })
       try {
-        const data = await get('tree', { path: dir })
+        const data = await get('browse', { path: dir })
         pickerStore.set({ entries: (data.entries || []).filter((entry) => entry.dir), loading: false })
       } catch (error) {
         pickerStore.set({ entries: [], loading: false, error: error.message })
       }
     }
 
-    function openPicker() {
+    async function openPicker() {
       pickerStore.set({ open: true, entries: [], error: '' })
-      void loadPickerDir(uiStore.get().root || '')
+      // The IDE may not have a root yet (no session bound); start the browser at
+      // the Host's idea of the working directory instead of an empty path.
+      let start = uiStore.get().root || ''
+      if (!start) {
+        try {
+          const info = await get('session', {})
+          start = info.cwd || ''
+        } catch {
+          start = ''
+        }
+      }
+      if (start) await loadPickerDir(start)
+      else pickerStore.set({ loading: false, error: t('common.untitledRoot') })
     }
 
     function closePicker() {
@@ -725,7 +1118,7 @@ window.__ModuleLoader__.load({
     }
 
     async function openWorkspaceItem(item) {
-      // Prefer the newest real session, so "打开工作区" shows a conversation when
+      // Prefer the newest real session, so t('welcome.openWorkspace') shows a conversation when
       // one exists instead of the empty new-session screen.
       const latest = item.sessions.find((session) => !session.blank) || item.sessions[0]
       if (latest) {
@@ -734,17 +1127,17 @@ window.__ModuleLoader__.load({
       }
       wsStore.set({ open: false })
       const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm('切换工作区会关闭当前标签，未保存的改动会丢失。继续？')) return
+      if (dirty && !window.confirm(t('dialog.switchWorkspace'))) return
       try {
-        await get('tree', { path: item.path })
+        await get('browse', { path: item.path })
       } catch (error) {
-        setMessage(`工作区目录不可用：${item.path}（${error.message}）`)
+        setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
-      setMessage(`正在打开工作区：${item.title}`)
+      setMessage(t('msg.openingWorkspace', { title: item.title }))
       await refreshTree()
       await expandFirstLevel(item.path)
       await followWorkspace(item.id, item.title, item.path)
@@ -753,17 +1146,17 @@ window.__ModuleLoader__.load({
     async function openSessionItem(item, session) {
       wsStore.set({ open: false })
       const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm('切换会话会关闭当前标签，未保存的改动会丢失。继续？')) return
+      if (dirty && !window.confirm(t('dialog.switchSession'))) return
       try {
-        await get('tree', { path: item.path })
+        await get('browse', { path: item.path })
       } catch (error) {
-        setMessage(`工作区目录不可用：${item.path}（${error.message}）`)
+        setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
-      setMessage(`正在打开会话：${session.blank ? item.title + ' 的新会话' : session.title}`)
+      setMessage(t('msg.openingSession', { title: session.blank ? t('msg.newSessionOf', { title: item.title }) : session.title }))
       await refreshTree()
       await expandFirstLevel(item.path)
       await followSession(session.id, session.title, item.path)
@@ -776,14 +1169,14 @@ window.__ModuleLoader__.load({
       const path = String(rawPath || '').trim()
       if (!path) return
       const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm('切换目录会关闭当前标签，未保存的改动会丢失。继续？')) return
+      if (dirty && !window.confirm(t('dialog.switchFolder'))) return
       pickerStore.set({ busy: true })
       let registered = null
       try {
         registered = await registerWorkspace(path)
       } catch (error) {
         // Invalid folder, or the workspace service refused: nothing switches.
-        setMessage(`切换目录失败：${error.message}`)
+        setMessage(t('msg.switchFailed', { error: error.message }))
         pickerStore.set({ busy: false })
         return
       }
@@ -792,8 +1185,8 @@ window.__ModuleLoader__.load({
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
       const title = registered && registered.workspace ? registered.workspace.title || path : path
-      const prefix = !registered ? '已切换目录：' : registered.created ? '已新建工作区：' : '已切换到工作区：'
-      setMessage(prefix + title)
+      const prefixKey = !registered ? 'msg.switchedFolder' : registered.created ? 'msg.createdWorkspace' : 'msg.switchedWorkspace'
+      setMessage(t(prefixKey, { title }))
       pickerStore.set({ busy: false })
       await refreshTree()
       await expandFirstLevel(path)
@@ -805,11 +1198,11 @@ window.__ModuleLoader__.load({
       const view = registered && registered.workspace ? registered.workspace : null
       const workspaceId = view ? view.workspaceId || view.id : null
       if (!workspaceId) {
-        if (view) setMessage(`${prefix}${title}（未拿到工作区 id，会话未切换）`)
+        if (view) setMessage(t('msg.noWorkspaceId', { title }))
         return
       }
       // A folder that is already a workspace with history opens its newest real
-      // session: landing on a fresh blank draft is what made "打开文件夹" look
+      // session: landing on a fresh blank draft is what made t('welcome.openFolder') look
       // like it dropped the conversation on the floor.
       const latest = sessionsOf(view).find((session) => !session.blank)
       if (latest) await followSession(latest.id, latest.title, path)
@@ -832,7 +1225,7 @@ window.__ModuleLoader__.load({
     async function reopenAround(action, label, path) {
       const uiWorkspace = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('uiWorkspace') : null
       if (!uiWorkspace) {
-        setMessage(`已切换到 ${label}，但当前版本没有 uiWorkspace，会话未切换`)
+        setMessage(t('msg.noUiWorkspace', { label }))
         return
       }
       const wasOpen = uiStore.get().open
@@ -853,16 +1246,16 @@ window.__ModuleLoader__.load({
             await expandFirstLevel(path)
           }
         }
-        setMessage(`已切换到：${label}`)
+        setMessage(t('msg.switched', { label }))
       } catch (error) {
         if (wasOpen && !uiStore.get().open) void openIde()
-        setMessage(`切换失败：${error.message}`)
+        setMessage(t('msg.followFailed', { error: error.message }))
       }
     }
 
     async function followWorkspace(workspaceId, title, path) {
       await reopenAround(async (uiWorkspace) => {
-        if (typeof uiWorkspace.openWorkspace !== 'function') throw new Error('当前版本没有 openWorkspace')
+        if (typeof uiWorkspace.openWorkspace !== 'function') throw new Error(t('err.noOpenWorkspace'))
         // The workspace list is fed by a stream, so a workspace created a moment
         // ago can still be "unknown" to openWorkspace for a few frames.
         let lastError = null
@@ -882,11 +1275,11 @@ window.__ModuleLoader__.load({
 
     async function followSession(sessionId, title, path) {
       if (uiStore.get().open && uiStore.get().sessionId === sessionId) {
-        setMessage(`已在该会话：${title}`)
+        setMessage(t('msg.alreadyThere', { title }))
         return
       }
       await reopenAround(async (uiWorkspace) => {
-        if (typeof uiWorkspace.openSession !== 'function') throw new Error('当前版本没有 openSession')
+        if (typeof uiWorkspace.openSession !== 'function') throw new Error(t('err.noOpenSession'))
         uiWorkspace.openSession(sessionId)
         // openSession kicks navigation; give the frame a beat to swap the node.
         await new Promise((resolve) => window.setTimeout(resolve, 120))
@@ -914,7 +1307,7 @@ window.__ModuleLoader__.load({
           return { supported: true, path: await uiWorkspace.pickDirectory() }
         }
       } catch (error) {
-        setMessage(`打开文件夹失败：${error.message}，请用内置浏览器选择`)
+        setMessage(t('msg.pickFolderFailed', { error: error.message }))
         return { supported: false, path: null }
       }
       return { supported: false, path: null }
@@ -956,21 +1349,21 @@ window.__ModuleLoader__.load({
     async function createEntry(dir, kind) {
       const base = dir || uiStore.get().root
       if (!base) return
-      const name = window.prompt(kind === 'dir' ? '新文件夹名称' : '新文件名', kind === 'dir' ? '新建文件夹' : 'untitled.txt')
+      const name = window.prompt(kind === 'dir' ? t('dialog.newFolderName') : t('dialog.newFileName'), kind === 'dir' ? t('dialog.newFolderDefault') : 'untitled.txt')
       if (!name || !name.trim()) return
       const path = joinPath(base, name.trim())
       try {
-        await postTo(kind === 'dir' ? 'mkdir' : 'create', { path, root: uiStore.get().root || '' })
+        await postTo(kind === 'dir' ? 'mkdir' : 'create', { path })
         refreshAfterWrite(base)
-        setMessage(`已创建 ${name.trim()}`)
+        setMessage(t('msg.created', { name: name.trim() }))
         if (kind === 'file') void openFile(path)
       } catch (error) {
-        setMessage(`创建失败：${error.message}`)
+        setMessage(t('msg.createFailed', { error: error.message }))
       }
     }
 
     async function renameEntry(entry) {
-      const name = window.prompt('重命名为', entry.name)
+      const name = window.prompt(t('dialog.rename'), entry.name)
       if (!name || !name.trim() || name.trim() === entry.name) return
       const next = joinPath(parentPath(entry.path), name.trim())
       const sep = entry.path.includes('\\') ? '\\' : '/'
@@ -979,7 +1372,7 @@ window.__ModuleLoader__.load({
       const remap = (path) =>
         path === entry.path ? next : path.startsWith(entry.path + sep) ? next + path.slice(entry.path.length) : path
       try {
-        await postTo('rename', { path: entry.path, to: next, root: uiStore.get().root || '' })
+        await postTo('rename', { path: entry.path, to: next })
         editorStore.set((state) => ({
           tabs: state.tabs.map((tab) => {
             const moved = remap(tab.path)
@@ -1000,18 +1393,28 @@ window.__ModuleLoader__.load({
           return { entries, expanded }
         })
         refreshAfterWrite(parentPath(entry.path))
-        setMessage(`已重命名为 ${name.trim()}`)
+        setMessage(t('msg.renamed', { name: name.trim() }))
       } catch (error) {
-        setMessage(`重命名失败：${error.message}`)
+        setMessage(t('msg.renameFailed', { error: error.message }))
       }
     }
 
     async function deleteEntry(entry) {
-      if (!window.confirm(`删除 ${entry.name}？此操作不可撤销。`)) return
+      if (!window.confirm(t('dialog.remove', { name: entry.name }))) return
+      let meta
       try {
-        await postTo('remove', { path: entry.path, root: uiStore.get().root || '' })
+        // Reversible by construction: the Host moves the entry into the
+        // workspace trash, so nothing is unlinked until the bracket rotates.
+        meta = await postTo('trash', { path: entry.path })
       } catch (error) {
-        setMessage(`删除失败（目录需为空）：${error.message}`)
+        // A stale Host half (client hot-swapped, app not restarted yet) answers
+        // "unknown op trash"; say so instead of leaking the transport error.
+        const message = String(error && error.message ? error.message : error)
+        setMessage(
+          message.includes('unknown op')
+            ? t('msg.hostOutdated')
+            : t('msg.removeFailed', { error: message }),
+        )
         return
       }
       // Drop everything that lived under the removed path: tabs, cached
@@ -1030,7 +1433,34 @@ window.__ModuleLoader__.load({
         return { entries, expanded }
       })
       refreshAfterWrite(parentPath(entry.path))
-      setMessage(`已删除 ${entry.name}`)
+      armUndo({ id: meta.id, name: entry.name, path: entry.path })
+      setMessage(t('msg.trashed', { name: entry.name }))
+    }
+
+    let undoTimer = 0
+    function armUndo(entry) {
+      undoStore.set({ entry })
+      window.clearTimeout(undoTimer)
+      undoTimer = window.setTimeout(() => undoStore.set({ entry: null }), 30000)
+    }
+
+    function clearUndo() {
+      window.clearTimeout(undoTimer)
+      undoStore.set({ entry: null })
+    }
+
+    async function undoDelete() {
+      const entry = undoStore.get().entry
+      if (!entry) return
+      clearUndo()
+      try {
+        await postTo('restore', { id: entry.id })
+      } catch (error) {
+        setMessage(t('msg.undoFailed', { error: error.message }))
+        return
+      }
+      refreshAfterWrite(parentPath(entry.path))
+      setMessage(t('msg.undone', { name: entry.name }))
     }
 
     function openMenu(x, y, items) {
@@ -1051,10 +1481,10 @@ window.__ModuleLoader__.load({
       event.stopPropagation()
       const dir = entry.dir ? entry.path : parentPath(entry.path)
       openMenu(event.clientX, event.clientY, [
-        { label: '新建文件', run: () => void createEntry(dir, 'file') },
-        { label: '新建文件夹', run: () => void createEntry(dir, 'dir') },
-        { label: '重命名', run: () => void renameEntry(entry) },
-        { label: '删除', run: () => void deleteEntry(entry) },
+        { label: t('menu.newFile'), run: () => void createEntry(dir, 'file') },
+        { label: t('menu.newFolder'), run: () => void createEntry(dir, 'dir') },
+        { label: t('menu.rename'), run: () => void renameEntry(entry) },
+        { label: t('menu.remove'), run: () => void deleteEntry(entry) },
       ])
     }
 
@@ -1066,7 +1496,7 @@ window.__ModuleLoader__.load({
       const root = uiStore.get().root
       if (!root) return []
       if (!force && fileIndexCache.root === root && Date.now() - fileIndexCache.at < 30000) return fileIndexCache.files
-      const data = await get('files', { root })
+      const data = await get('files', {})
       fileIndexCache.root = root
       fileIndexCache.at = Date.now()
       fileIndexCache.files = Array.isArray(data.files) ? data.files : []
@@ -1080,7 +1510,7 @@ window.__ModuleLoader__.load({
         paletteStore.set({ files, loading: false })
       } catch (error) {
         paletteStore.set({ loading: false })
-        setMessage(`索引失败：${error.message}`)
+        setMessage(t('msg.indexFailed', { error: error.message }))
       }
     }
 
@@ -1116,7 +1546,7 @@ window.__ModuleLoader__.load({
 
     async function reloadTab(path) {
       try {
-        const data = await get('file', { path, root: uiStore.get().root || '' })
+        const data = await get('file', { path })
         const text = data.binary ? '' : data.text
         patchTab(path, () => ({
           text,
@@ -1127,31 +1557,36 @@ window.__ModuleLoader__.load({
           bytes: data.bytes || 0,
           stale: false,
         }))
-        setMessage(`已重新载入 ${nameOf(path)}`)
+        setMessage(t('msg.reloaded', { name: nameOf(path) }))
       } catch (error) {
-        setMessage(`重新载入失败：${error.message}`)
+        setMessage(t('msg.reloadFailed', { error: error.message }))
       }
     }
 
-    // Agent edits land on disk while the editor is open; poll the cheap stat op
-    // and either reload silently (clean tab) or flag it (dirty tab).
+    // Agent edits land on disk while the editor is open. One batched version
+    // probe per tick (instead of one `stat` per tab) keeps the cost flat as tabs
+    // accumulate, and a hidden page skips the tick entirely.
     let watchTimer = 0
     function startFileWatch() {
       window.clearInterval(watchTimer)
       watchTimer = window.setInterval(async () => {
         if (document.hidden || !uiStore.get().open) return
         const tabs = editorStore.get().tabs.filter((tab) => (tab.kind === 'text' || tab.kind === 'markdown') && tab.version)
-        for (const tab of tabs) {
-          try {
-            const data = await get('stat', { path: tab.path })
-            if (data.version === tab.version) continue
-            if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
-            else await reloadTab(tab.path)
-          } catch {
-            /* vanished or locked: leave the tab as it is */
-          }
+        if (!tabs.length) return
+        let versions
+        try {
+          versions = (await postTo('stats', { paths: tabs.map((tab) => tab.path) })).versions
+        } catch {
+          /* scope moved or the host restarted: the next tick retries */
+          return
         }
-      }, 3000)
+        for (const tab of tabs) {
+          const next = versions ? versions[tab.path] : null
+          if (!next || next === tab.version) continue
+          if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
+          else await reloadTab(tab.path)
+        }
+      }, 4000)
     }
 
     /* ------------------------------------------------------------ editor keys */
@@ -1290,11 +1725,32 @@ window.__ModuleLoader__.load({
           return true
         }
 
+        // The app re-mounted the conversation: our copy is now a stale transcript.
+        // Moving it back would resurrect it beside the new one, so it is dropped
+        // and the fresh node is adopted on the next attach.
+        const forget = (target) => {
+          const entry = moved.get(target.key)
+          if (!entry) return
+          moved.delete(target.key)
+          try {
+            if (entry.placeholder && entry.placeholder.parentNode) entry.placeholder.remove()
+            entry.node.removeAttribute('data-dsh-ide-moved')
+            if (entry.node.parentNode) entry.node.parentNode.removeChild(entry.node)
+          } catch {
+            /* already detached by the app */
+          }
+          report('chat-forgot', target.key)
+        }
+
         const sweep = () => {
           for (const target of RELOCATIONS) {
             const entry = moved.get(target.key)
             const slot = slotOf(target)
-            if (entry && (!slot || !slot.contains(entry.node))) detach(target)
+            if (entry) {
+              const current = document.querySelector(target.selector)
+              if (current && current !== entry.node) forget(target)
+              else if (!slot || !slot.contains(entry.node)) detach(target)
+            }
             if (!moved.has(target.key)) attach(target)
           }
           layoutBlank()
@@ -1357,13 +1813,44 @@ window.__ModuleLoader__.load({
         }
 
         sweep()
+
+        // A transcript streams while it is open and the app remounts it on its
+        // own schedule, so polling every 400 ms left a visible gap. Child-list
+        // mutations now schedule a sweep (debounced, so a burst of streaming
+        // nodes costs one sweep) while a slow timer stays as the fallback for
+        // anything the observer cannot see.
+        let pending = 0
+        let lastSweep = Date.now()
+        const runSweep = () => {
+          if (stopped) return
+          lastSweep = Date.now()
+          sweep()
+        }
+        const schedule = () => {
+          if (stopped || pending) return
+          const wait = Math.max(0, 120 - (Date.now() - lastSweep))
+          pending = window.setTimeout(() => {
+            pending = 0
+            runSweep()
+          }, wait)
+        }
+
+        let observer = null
+        if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+          observer = new MutationObserver(schedule)
+          // Child lists only: attribute and text churn inside a streaming reply
+          // happens constantly and never changes what we need to move.
+          observer.observe(document.body, { childList: true, subtree: true })
+        }
         const timer = window.setInterval(() => {
           if (stopped) return
-          sweep()
-        }, 400)
+          runSweep()
+        }, 1000)
 
         return () => {
           stopped = true
+          if (pending) window.clearTimeout(pending)
+          if (observer) observer.disconnect()
           window.clearInterval(timer)
           for (const target of RELOCATIONS) detach(target)
         }
@@ -1389,7 +1876,7 @@ window.__ModuleLoader__.load({
       render() {
         if (this.state.error) {
           const message = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error)
-          return h('div', { className: 'dide-banner' }, `IDE 渲染出错：${message}`)
+          return h('div', { className: 'dide-banner' }, t('banner.renderError', { message }))
         }
         return this.props.children
       }
@@ -1496,7 +1983,7 @@ window.__ModuleLoader__.load({
         h('img', {
           className: 'dide-image',
           ref: imgRef,
-          src: tab.dataUrl,
+          src: tab.url,
           alt: tab.name,
           draggable: false,
           onLoad: measureFit,
@@ -1507,18 +1994,18 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-zoom-bar', onPointerDown: (event) => event.stopPropagation() },
-          h('button', { type: 'button', className: 'dide-icon-btn', title: '缩小 (滚轮)', onClick: () => zoomBy(1 / 1.25) }, h(Icon, { name: 'minus' })),
+          h('button', { type: 'button', className: 'dide-icon-btn', title: t('image.zoomOut'), onClick: () => zoomBy(1 / 1.25) }, h(Icon, { name: 'minus' })),
           h('span', { className: 'dide-zoom-label' }, Math.round(scale * 100) + '%'),
-          h('button', { type: 'button', className: 'dide-icon-btn', title: '放大 (滚轮)', onClick: () => zoomBy(1.25) }, h(Icon, { name: 'plus' })),
+          h('button', { type: 'button', className: 'dide-icon-btn', title: t('image.zoomIn'), onClick: () => zoomBy(1.25) }, h(Icon, { name: 'plus' })),
           h(
             'button',
             {
               type: 'button',
               className: 'dide-zoom-fit',
-              title: '适应窗口 (双击图片)',
+              title: t('image.fitHint'),
               onClick: () => setView({ zoom: 0, x: 0, y: 0 }),
             },
-            '适应',
+            t('image.fit'),
           ),
         ),
       )
@@ -1642,11 +2129,13 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         let timer = 0
         const read = () => {
+          // A hidden tab has nothing to mirror; polling it was pure waste.
+          if (typeof document !== 'undefined' && document.hidden) return
           const next = readChipStyle()
           setChip((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
         }
         read()
-        timer = window.setInterval(read, 1000)
+        timer = window.setInterval(read, 2500)
         return () => window.clearInterval(timer)
       }, [])
       return chip
@@ -1665,8 +2154,11 @@ window.__ModuleLoader__.load({
             (chip ? ' dide-toggle-mirror' : '') +
             (props && props.floating ? ' dide-toggle-float' : ''),
           style: chip || undefined,
-          'aria-label': 'IDE 模式 (Ctrl+Shift+I)',
+          'aria-label': t('toggle.label'),
           'aria-pressed': open ? 'true' : 'false',
+          // A stable hook for layout probes: the old selector matched the
+          // localized label text, so switching language broke measurement.
+          'data-dide-toggle': '1',
           onClick: (event) => {
             event.preventDefault()
             event.stopPropagation()
@@ -1865,7 +2357,10 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dide-search-meta' },
-            search.scanning ? '搜索文件名…' : `${files.length} 个文件 · 扫描 ${search.scanned} 个`,
+            (search.scanning
+              ? t('search.placeholderName')
+              : t('search.metaFiles', { files: files.length, scanned: search.scanned })) +
+              (search.timedOut ? ' · ' + t('search.timedOut') : ''),
           ),
           h(
             'div',
@@ -1922,8 +2417,8 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dide-search-meta' },
           search.scanning
-            ? '搜索内容…'
-            : `${search.results.length} 处匹配 · ${groups.size} 个文件 · 扫描 ${search.scanned} 个`,
+            ? t('search.contentLabel')
+            : t('search.metaHits', { hits: search.results.length, groups: groups.size, scanned: search.scanned }),
         ),
         h('div', { className: 'dide-results-scroll' }, rows),
       )
@@ -1943,20 +2438,20 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-files-head' },
-          h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : '未绑定工作目录'),
+          h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : t('common.untitledRoot')),
           h(
             'button',
             {
               type: 'button',
               className: 'dide-icon-btn',
-              title: '新建文件 / 文件夹（右键行可重命名、删除）',
+              title: t('tree.newEntryHint'),
               onClick: (event) => {
                 const dir = ui.root
                 if (!dir) return
                 const box = event.currentTarget.getBoundingClientRect()
                 openMenu(Math.round(box.left), Math.round(box.bottom + 4), [
-                  { label: '新建文件', run: () => void createEntry(dir, 'file') },
-                  { label: '新建文件夹', run: () => void createEntry(dir, 'dir') },
+                  { label: t('menu.newFile'), run: () => void createEntry(dir, 'file') },
+                  { label: t('menu.newFolder'), run: () => void createEntry(dir, 'dir') },
                 ])
               },
             },
@@ -1967,7 +2462,7 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               className: 'dide-icon-btn' + (tree.hidden ? ' dide-icon-btn-on' : ''),
-              title: tree.hidden ? '隐藏隐藏文件' : '显示隐藏文件',
+              title: tree.hidden ? t('tree.hideHidden') : t('tree.showHidden'),
               onClick: () => {
                 treeStore.set((s) => ({ hidden: !s.hidden, entries: {} }))
                 void refreshTree()
@@ -1977,7 +2472,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             'button',
-            { type: 'button', className: 'dide-icon-btn', title: '刷新', onClick: () => void refreshTree() },
+            { type: 'button', className: 'dide-icon-btn', title: t('tree.refresh'), onClick: () => void refreshTree() },
             h(Icon, { name: 'refresh' }),
           ),
         ),
@@ -1995,7 +2490,7 @@ window.__ModuleLoader__.load({
               { className: 'dide-tree', ref: treeRef },
               rootEntries
                 ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
-                : h('div', { className: 'dide-empty' }, ui.root ? '加载中…' : '打开一个会话后再进入 IDE'),
+                : h('div', { className: 'dide-empty' }, ui.root ? t('tree.loading') : t('tree.openSessionFirst')),
             ),
             // Same overlay scrollbar as the editor: one component, one palette.
             h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
@@ -2003,7 +2498,7 @@ window.__ModuleLoader__.load({
           showing
             ? h('div', {
                 className: 'dide-splitter',
-                title: '拖拽调整文件树与搜索结果的占比',
+                title: t('tree.splitHint'),
                 onPointerDown: (event) => startTreeSplit(event, bodyRef.current),
               })
             : null,
@@ -2028,17 +2523,17 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
-                title: '只匹配文件名',
+                title: t('search.nameOnly'),
                 onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
               },
-              '文件名',
+              t('search.nameLabel'),
             ),
             h(
               'button',
               {
                 type: 'button',
                 className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
-                title: '区分大小写',
+                title: t('search.case'),
                 onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
               },
               'Aa',
@@ -2048,7 +2543,7 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
-                title: '正则表达式',
+                title: t('search.regex'),
                 onClick: () => setSearchOption({ regex: !search.regex }),
               },
               '.*',
@@ -2060,13 +2555,25 @@ window.__ModuleLoader__.load({
             h(Icon, { name: 'search' }),
             h('input', {
               className: 'dide-search-input',
-              placeholder: search.mode === 'name' ? '搜索文件名…' : '搜索文件内容…',
+              placeholder: search.mode === 'name' ? t('search.placeholderName') : t('search.placeholderContent'),
               value: search.query,
               onChange: (event) => void runSearch(event.target.value),
             }),
           ),
         ),
       )
+    }
+
+    // Line index of an absolute offset, by binary search over the line starts.
+    function lineIndexAt(starts, at) {
+      let low = 0
+      let high = starts.length - 1
+      while (low < high) {
+        const mid = (low + high + 1) >> 1
+        if (starts[mid] <= at) low = mid
+        else high = mid - 1
+      }
+      return Math.max(0, low)
     }
 
     function highlightLine(line) {
@@ -2321,9 +2828,15 @@ window.__ModuleLoader__.load({
         syncMinimap(node)
       }
 
+      // Redrawing on every keystroke meant re-typesetting up to 8000 glyph runs
+      // per character. Wait for the typing to pause instead.
       React.useEffect(() => {
-        if (tab && tab.mode === 'edit' && textareaRef.current) drawMinimap(textareaRef.current)
-      }, [tab && tab.path, tab && tab.mode, tab && tab.text ? tab.text.length : 0])
+        if (!tab || tab.mode !== 'edit') return undefined
+        const handle = window.setTimeout(() => {
+          if (textareaRef.current) drawMinimap(textareaRef.current)
+        }, 280)
+        return () => window.clearTimeout(handle)
+      }, [tab ? tab.path : '', tab ? tab.mode : '', tab ? tab.text : ''])
 
       // Wheel over a crowded tab strip scrolls it sideways instead of doing
       // nothing (the strip has no vertical overflow to consume the delta).
@@ -2375,23 +2888,41 @@ window.__ModuleLoader__.load({
         if (tab && tab.mode === 'edit' && node) node.focus()
       }, [tab && tab.path])
 
-      const lines = tab ? tab.text.split('\n') : []
-      // Highlighting is regex-heavy per line: a 6MB .jsonl with 2400-char lines
-      // froze the pane. Above these limits the pane drops to one plain text node.
-      let longestLine = 0
-      for (let index = 0; index < lines.length && index < 4000; index += 1) {
-        if (lines[index].length > longestLine) longestLine = lines[index].length
-      }
-      // Only genuinely huge data dumps lose highlighting. A 24KB HTML file
-      // with one long minified line must keep its colours. The line ceiling is
-      // separate: the highlight layer stops at 20000 lines, so past that the
-      // transparent textarea would be drawing over nothing and the file would
-      // look empty - long line counts go plain instead.
-      const plainMode = Boolean(
-        tab && (tab.text.length > 2000000 || lines.length > 20000 || (longestLine > 8000 && tab.text.length > 400000)),
+      // Everything derived from the file text is computed once per text change.
+      // Before this, every keystroke re-split the document, walked 4000 lines for
+      // the longest one, and rescanned the whole file for hits - all of it while
+      // the user was still typing.
+      const doc = React.useMemo(() => {
+        const text = tab ? tab.text : ''
+        const rows = text ? text.split('\n') : []
+        const starts = []
+        let at = 0
+        let longest = 0
+        for (let index = 0; index < rows.length; index += 1) {
+          starts.push(at)
+          at += rows[index].length + 1
+          // Only the head is measured: one 6MB line already forces plain mode,
+          // and scanning a 20k-line file for its longest row helps nobody.
+          if (index < 4000 && rows[index].length > longest) longest = rows[index].length
+        }
+        // Only genuinely huge data dumps lose highlighting. A 24KB HTML file
+        // with one long minified line must keep its colours. The line ceiling is
+        // separate: the highlight layer stops at 20000 lines, so past that the
+        // transparent textarea would be drawing over nothing and the file would
+        // look empty - long line counts go plain instead.
+        const plainMode = Boolean(
+          tab && (text.length > 2000000 || rows.length > 20000 || (longest > 8000 && text.length > 400000)),
+        )
+        return { text, rows, starts, plainMode, lineCount: Math.max(rows.length, 1) }
+      }, [tab ? tab.text : '', tab ? tab.path : ''])
+      const lines = doc.rows
+      const lineStarts = doc.starts
+      const plainMode = doc.plainMode
+      const lineCount = doc.lineCount
+      const matches = React.useMemo(
+        () => (doc.text && find.query ? findMatches(doc.text, find.query, find.caseSensitive) : []),
+        [doc.text, find.query, find.caseSensitive],
       )
-      const lineCount = Math.max(lines.length, 1)
-      const matches = tab ? findMatches(tab.text, find.query, find.caseSensitive) : []
       const current = matches.length ? Math.min(Math.max(find.index, 0), matches.length - 1) : 0
 
       const step = (delta) => {
@@ -2415,31 +2946,53 @@ window.__ModuleLoader__.load({
         if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
       }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
 
-      const lineStarts = []
-      if (tab) {
-        let at = 0
-        for (const line of lines) {
-          lineStarts.push(at)
-          at += line.length + 1
+      // Hits are bucketed per line once, instead of being filtered for every
+      // rendered line: 2000 hits across 20000 lines used to mean 40 million
+      // comparisons on every keystroke.
+      const matchRows = React.useMemo(() => {
+        // Marks only exist while the find bar is open, matching the previous
+        // behaviour; a leftover query must not paint the document.
+        if (!find.open || !matches.length) return null
+        const byLine = new Map()
+        for (const hit of matches) {
+          const index = lineIndexAt(doc.starts, hit.start)
+          const bucket = byLine.get(index)
+          if (bucket) bucket.push(hit)
+          else byLine.set(index, [hit])
         }
+        return byLine
+      }, [matches, doc, find.open])
+
+      // Rendered lines are cached by their own text. Typing edits one line, so
+      // every other line hands back the same element array as last render and
+      // React can skip reconciling those subtrees.
+      const highlightCache = React.useRef(null)
+      if (!highlightCache.current) highlightCache.current = new Map()
+      const highlighted = (text) => {
+        const cache = highlightCache.current
+        const cached = cache.get(text)
+        if (cached) return cached
+        const built = highlightLine(text)
+        if (cache.size > 30000) cache.clear()
+        cache.set(text, built)
+        return built
       }
 
-      const renderLine = (text, offset) => {
-        if (!matches.length) return highlightLine(text)
-        const lineEnd = offset + text.length
-        const hits = matches.filter((hit) => hit.end > offset && hit.start < lineEnd)
-        if (!hits.length) return highlightLine(text)
+      const renderLine = (text, index) => {
+        const hits = matchRows ? matchRows.get(index) : null
+        if (!hits || !hits.length) return highlighted(text)
+        const offset = doc.starts[index] || 0
         const nodes = []
         let cursor = 0
         let key = 0
         for (const hit of hits) {
           const start = Math.max(0, hit.start - offset)
           const end = Math.min(text.length, hit.end - offset)
-          if (start > cursor) nodes.push(h('span', { key: 'p' + key++ }, highlightLine(text.slice(cursor, start))))
+          if (start > cursor) nodes.push(h('span', { key: 'p' + key++ }, highlighted(text.slice(cursor, start))))
           nodes.push(h('mark', { key: 'm' + key++, className: 'dide-mark' }, text.slice(start, end)))
           cursor = Math.max(cursor, end)
         }
-        if (cursor < text.length) nodes.push(h('span', { key: 'p' + key++ }, highlightLine(text.slice(cursor))))
+        if (cursor < text.length) nodes.push(h('span', { key: 'p' + key++ }, highlighted(text.slice(cursor))))
         return nodes
       }
 
@@ -2452,7 +3005,7 @@ window.__ModuleLoader__.load({
               h('input', {
                 className: 'dide-find-input',
                 autoFocus: true,
-                placeholder: '在文件内查找（Enter 下一个，Shift+Enter 上一个）',
+                placeholder: t('find.placeholder'),
                 value: find.query,
                 onChange: (event) => findStore.set({ query: event.target.value, index: 0 }),
                 onKeyDown: (event) => {
@@ -2469,17 +3022,17 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dide-find-count' }, matches.length ? `${current + 1}/${matches.length}` : '0/0'),
               h(
                 'button',
-                { type: 'button', className: 'dide-icon-btn', title: '上一个 (Shift+Enter)', onClick: () => step(-1) },
+                { type: 'button', className: 'dide-icon-btn dide-find-prev', title: t('find.prev'), onClick: () => step(-1) },
                 h(Icon, { name: 'chevron' }),
               ),
               h(
                 'button',
-                { type: 'button', className: 'dide-icon-btn dide-icon-btn-down', title: '下一个 (Enter)', onClick: () => step(1) },
+                { type: 'button', className: 'dide-icon-btn dide-icon-btn-down dide-find-next', title: t('find.next'), onClick: () => step(1) },
                 h(Icon, { name: 'chevron' }),
               ),
               h(
                 'label',
-                { className: 'dide-find-case', title: '区分大小写' },
+                { className: 'dide-find-case', title: t('search.case') },
                 h('input', {
                   type: 'checkbox',
                   checked: find.caseSensitive,
@@ -2492,7 +3045,7 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dide-icon-btn',
-                  title: '关闭查找 (Esc)',
+                  title: t('find.close'),
                   onClick: () => findStore.set({ open: false }),
                 },
                 h(Icon, { name: 'close' }),
@@ -2527,9 +3080,9 @@ window.__ModuleLoader__.load({
                   event.preventDefault()
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
-                    { label: '关闭', run: () => closeTab(item.path) },
-                    { label: `关闭其他（${others.length}）`, run: () => closeOtherTabs(item.path) },
-                    { label: '全部关闭', run: () => closeAllTabs() },
+                    { label: t('common.close'), run: () => closeTab(item.path) },
+                    { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
+                    { label: t('tab.closeAll'), run: () => closeAllTabs() },
                   ])
                 },
                 onDragStart: (event) => {
@@ -2577,7 +3130,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: 'dide-icon-btn',
-                    title: tab.mode === 'edit' ? '切换到高亮预览' : '切换到编辑',
+                    title: tab.mode === 'edit' ? t('tab.toPreview') : t('tab.toEdit'),
                     onClick: () => patchTab(tab.path, (item) => ({ mode: item.mode === 'edit' ? 'preview' : 'edit' })),
                   },
                   h(Icon, { name: tab.mode === 'edit' ? 'eye' : 'edit' }),
@@ -2589,7 +3142,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: 'dide-icon-btn' + (find.open ? ' dide-icon-btn-strong' : ''),
-                    title: '文件内查找 (Ctrl+F)',
+                    title: t('tab.find'),
                     onClick: () => findStore.set({ open: !find.open }),
                   },
                   h(Icon, { name: 'search' }),
@@ -2601,7 +3154,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: 'dide-icon-btn' + (isDirty(tab) ? ' dide-icon-btn-strong' : ''),
-                    title: '保存 (Ctrl+S)',
+                    title: t('tab.save'),
                     onClick: () => void saveTab(tab.path),
                   },
                   h(Icon, { name: 'save' }),
@@ -2616,7 +3169,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dide-binary' },
               h(Icon, { name: 'file' }),
-              h('div', { className: 'dide-binary-title' }, '二进制文件不可见'),
+              h('div', { className: 'dide-binary-title' }, t('image.binary')),
               h('div', { className: 'dide-binary-sub' }, `${tab.name} · ${(tab.bytes / 1024).toFixed(1)} KB`),
             )
           : null,
@@ -2636,7 +3189,7 @@ window.__ModuleLoader__.load({
                       'div',
                       { key: index, className: 'dide-line' },
                       h('span', { className: 'dide-ln' }, String(index + 1)),
-                      h('span', { className: 'dide-lc' }, renderLine(line, lineStarts[index] || 0)),
+                      h('span', { className: 'dide-lc' }, renderLine(line, index)),
                     ),
                   ),
                 ),
@@ -2716,7 +3269,7 @@ window.__ModuleLoader__.load({
                           h(
                             'div',
                             { key: index, className: 'dide-hl-line' },
-                            find.open && matches.length ? renderLine(line, lineStarts[index] || 0) : highlightLine(line),
+                            renderLine(line, index),
                           ),
                         ),
                   ),
@@ -2812,23 +3365,23 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               { className: 'dide-banner dide-banner-warn' },
-              '磁盘上的文件已改变（可能是会话里的修改）。',
-              h('button', { type: 'button', className: 'dide-banner-btn', onClick: () => void reloadTab(tab.path) }, '重新载入'),
+              t('banner.stale'),
+              h('button', { type: 'button', className: 'dide-banner-btn', onClick: () => void reloadTab(tab.path) }, t('banner.reload')),
               h(
                 'button',
                 { type: 'button', className: 'dide-banner-btn', onClick: () => patchTab(tab.path, () => ({ stale: false })) },
-                '保留当前内容',
+                t('banner.keep'),
               ),
             )
           : null,
         tab && plainMode
-          ? h('div', { className: 'dide-banner dide-banner-quiet' }, '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）')
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
           : null,
         tab && tab.truncated
           ? h(
               'div',
               { className: 'dide-banner' },
-              `文件共 ${(tab.bytes / 1048576).toFixed(1)}MB，仅加载前 ${(tab.loaded / 1048576).toFixed(1)}MB（只读预览）`,
+              t('banner.truncated', { total: (tab.bytes / 1048576).toFixed(1), loaded: (tab.loaded / 1048576).toFixed(1) }),
             )
           : null,
       )
@@ -2854,11 +3407,11 @@ window.__ModuleLoader__.load({
         .filter((path) => typeof path === 'string')
         .slice(0, 6)
       const shortcuts = [
-        ['Ctrl+Shift+I', '开关 IDE'],
-        ['Ctrl+S', '保存当前标签'],
-        ['Ctrl+F', '文件内查找'],
-        ['Ctrl+Alt+R', '重载客户端'],
-        ['Tab', '两格缩进'],
+        ['Ctrl+Shift+I', t('keys.toggle')],
+        ['Ctrl+S', t('keys.save')],
+        ['Ctrl+F', t('keys.find')],
+        ['Ctrl+Alt+R', t('keys.reload')],
+        ['Tab', t('keys.tab')],
       ]
       return h(
         'div',
@@ -2866,15 +3419,15 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-welcome-head' },
-          h('div', { className: 'dide-welcome-title' }, ui.root ? nameOf(ui.root) || ui.root : '未绑定工作目录'),
-          h('div', { className: 'dide-welcome-path' }, ui.root || '用顶栏选择一个文件夹'),
+          h('div', { className: 'dide-welcome-title' }, ui.root ? nameOf(ui.root) || ui.root : t('common.untitledRoot')),
+          h('div', { className: 'dide-welcome-path' }, ui.root || t('welcome.pickFolder')),
         ),
         h(
           'div',
           { className: 'dide-welcome-lead' },
           empty
-            ? '这个文件夹还是空的。右侧输入第一条消息就会在这个目录里开始工作，也可以点上面的按钮换一个文件夹。'
-            : '从左侧选一个文件开始编辑，或者用下面的入口快速开始。',
+            ? t('welcome.emptyFolder')
+            : t('welcome.pickFile'),
         ),
         h(
           'div',
@@ -2883,15 +3436,15 @@ window.__ModuleLoader__.load({
             'button',
             { type: 'button', className: 'dide-top-btn', onClick: () => void chooseFolder() },
             h(Icon, { name: 'folder' }),
-            '打开文件夹',
+            t('welcome.openFolder'),
           ),
-          h('button', { type: 'button', className: 'dide-top-btn', onClick: openWorkspaceMenu }, '打开工作区'),
+          h('button', { type: 'button', className: 'dide-top-btn', onClick: openWorkspaceMenu }, t('welcome.openWorkspace')),
         ),
         recent.length
           ? h(
               'div',
               { className: 'dide-welcome-section' },
-              h('div', { className: 'dide-welcome-label' }, '最近打开'),
+              h('div', { className: 'dide-welcome-label' }, t('welcome.recent')),
               h(
                 'div',
                 { className: 'dide-welcome-chips' },
@@ -2909,7 +3462,7 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               { className: 'dide-welcome-section' },
-              h('div', { className: 'dide-welcome-label' }, '快速打开'),
+              h('div', { className: 'dide-welcome-label' }, t('welcome.quickOpen')),
               h(
                 'div',
                 { className: 'dide-welcome-chips' },
@@ -2932,7 +3485,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-welcome-section' },
-          h('div', { className: 'dide-welcome-label' }, '快捷操作'),
+          h('div', { className: 'dide-welcome-label' }, t('welcome.shortcuts')),
           h(
             'div',
             { className: 'dide-welcome-keys' },
@@ -2944,7 +3497,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-welcome-tip' },
-          '左栏顶部可直接搜索文件内容；minimap 的视口块只在悬浮时出现；顶栏路径点一下就能编辑。',
+          t('welcome.tip'),
         ),
       )
     }
@@ -3187,8 +3740,8 @@ window.__ModuleLoader__.load({
         ta: rectOf('.dide-textarea'),
         gutter: rectOf('.dide-gutter'),
         status: rectOf('.dide-status'),
-        toggle: rectOf('[aria-label^="IDE 模式"]'),
-        toggleBg: bgOf('[aria-label^="IDE 模式"]'),
+        toggle: rectOf('[data-dide-toggle]'),
+        toggleBg: bgOf('[data-dide-toggle]'),
         chipBg: bgOf('[class*="headerActions"] > *'),
         moreBg: bgOf('[class*="headerMenuButton"]'),
         scrollers: scrollerChain(),
@@ -3250,7 +3803,7 @@ window.__ModuleLoader__.load({
         'div',
         {
           className: 'dide-resizer dide-resizer-' + side,
-          title: (side === 'left' ? '拖拽调整文件树宽度' : '拖拽调整会话宽度') + '，双击复位',
+          title: (side === 'left' ? t('resize.tree') : t('resize.chat')) + t('resize.suffix'),
           onPointerDown,
           onDoubleClick: () => write(side === 'left' ? DEFAULT_LEFT : DEFAULT_RIGHT),
         },
@@ -3265,22 +3818,49 @@ window.__ModuleLoader__.load({
       py: 'Python', sh: 'Shell', bash: 'Shell', ps1: 'PowerShell',
       yml: 'YAML', yaml: 'YAML', toml: 'TOML', rs: 'Rust', go: 'Go',
       java: 'Java', c: 'C', h: 'C', cpp: 'C++', cc: 'C++', hpp: 'C++',
-      sql: 'SQL', xml: 'XML', svg: 'SVG', vue: 'Vue', txt: '纯文本',
+      sql: 'SQL', xml: 'XML', svg: 'SVG', vue: 'Vue', txt: t('status.plain'),
     }
 
     function langName(filePath) {
       const ext = extOf(filePath || '')
-      return LANG_NAMES[ext] || (ext ? ext.toUpperCase() : '纯文本')
+      return LANG_NAMES[ext] || (ext ? ext.toUpperCase() : t('status.plain'))
     }
 
     // Caret position drives the status bar, so it is tracked outside the editor
     // component to keep re-renders cheap.
+    // Caret position feeds the status bar and is refreshed on keyup/click/select.
+    // Slicing and splitting the whole document on each of those three events was
+    // the cost: the scan now walks character codes without allocating, and
+    // resumes from the previous offset when the text did not change (the usual
+    // case, since all three events fire for one edit).
+    let caretScan = { text: '', at: 0, line: 1, lastBreak: -1 }
     function updateCaret(node, text) {
       if (!node) return
       const at = typeof node.selectionStart === 'number' ? node.selectionStart : 0
-      const before = text.slice(0, at)
-      const line = before.split('\n').length
-      const col = at - before.lastIndexOf('\n')
+      const cached = caretScan
+      let line
+      let lastBreak
+      if (cached.text === text && cached.at <= at) {
+        line = cached.line
+        lastBreak = cached.lastBreak
+        for (let index = cached.at; index < at; index += 1) {
+          if (text.charCodeAt(index) === 10) {
+            line += 1
+            lastBreak = index
+          }
+        }
+      } else {
+        line = 1
+        lastBreak = -1
+        for (let index = 0; index < at; index += 1) {
+          if (text.charCodeAt(index) === 10) {
+            line += 1
+            lastBreak = index
+          }
+        }
+      }
+      caretScan = { text, at, line, lastBreak }
+      const col = at - lastBreak
       const end = typeof node.selectionEnd === 'number' ? node.selectionEnd : at
       const sel = Math.abs(end - at)
       const prev = caretStore.get()
@@ -3416,31 +3996,32 @@ window.__ModuleLoader__.load({
       const editor = useStore(editorStore)
       const caret = useStore(caretStore)
       const build = useStore(revStore)
+      const undo = useStore(undoStore)
       const tab = editor.tabs.find((item) => item.path === editor.active) || null
       const text = tab ? tab.text || '' : ''
       const info = tab
         ? {
             left: [
-              '行 ' + caret.line + '，列 ' + caret.col,
-              '共 ' + countLines(text) + ' 行',
-              text.length + ' 字符',
-              caret.sel ? '选中 ' + caret.sel : '',
+              t('status.caret', { line: caret.line, col: caret.col }),
+              t('status.lines', { count: countLines(text) }),
+              t('status.chars', { count: text.length }),
+              caret.sel ? t('status.selected', { value: caret.sel }) : '',
             ].filter(Boolean),
             right: [
-              tab.kind === 'image' ? '图片' : langName(tab.path),
+              tab.kind === 'image' ? t('status.image') : langName(tab.path),
               tab.kind === 'image' ? Math.round((tab.size || 0) / 1024) + ' KB' : 'UTF-8',
-              '空格: 2',
+              t('status.indent'),
               build.rev ? 'rev ' + build.rev : '',
             ].filter(Boolean),
           }
-        : { left: ['未打开文件'], right: build.rev ? ['rev ' + build.rev] : [] }
+        : { left: [t('tab.noFile')], right: build.rev ? ['rev ' + build.rev] : [] }
       // State that matters at a glance, as coloured chips instead of faint text.
       const badges = tab
         ? [
-            isDirty(tab) ? { text: '未保存', kind: 'warn' } : null,
-            tab.stale ? { text: '磁盘已变', kind: 'warn' } : null,
-            tab.truncated ? { text: '只读', kind: 'error' } : null,
-            tab.mode === 'preview' ? { text: '预览', kind: 'muted' } : null,
+            isDirty(tab) ? { text: t('tab.dirty'), kind: 'warn' } : null,
+            tab.stale ? { text: t('tab.stale'), kind: 'warn' } : null,
+            tab.truncated ? { text: t('tab.readOnly'), kind: 'error' } : null,
+            tab.mode === 'preview' ? { text: t('tab.preview'), kind: 'muted' } : null,
           ].filter(Boolean)
         : []
       const left = info.left
@@ -3472,7 +4053,19 @@ window.__ModuleLoader__.load({
               ),
             )
           : null,
-        ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? '处理中…' : ui.message) : null,
+        ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? t('status.busy') : ui.message) : null,
+        undo.entry
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dide-undo',
+                title: t('msg.undoHint'),
+                onClick: () => void undoDelete(),
+              },
+              t('msg.undo'),
+            )
+          : null,
         group(right, 'r', 'dide-status-group dide-status-group-right'),
       )
     }
@@ -3512,13 +4105,13 @@ window.__ModuleLoader__.load({
         {
           type: 'button',
           className: 'dide-root-path',
-          title: (ui.root || '未绑定工作目录') + '\n点击可直接编辑路径',
+          title: t('topbar.pathHint', { path: ui.root || t('common.untitledRoot') }),
           onClick: () => {
             setDraft(ui.root || '')
             setEditing(true)
           },
         },
-        ui.root || '未绑定工作目录',
+        ui.root || t('common.untitledRoot'),
       )
     }
 
@@ -3532,7 +4125,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-picker', onPointerDown: (event) => event.stopPropagation() },
-          h('div', { className: 'dide-picker-head' }, '选择文件夹'),
+          h('div', { className: 'dide-picker-head' }, t('picker.title')),
           h('input', {
             className: 'dide-picker-input',
             spellCheck: false,
@@ -3552,7 +4145,7 @@ window.__ModuleLoader__.load({
               ? h('div', { key: 'up', className: 'dide-picker-row', onClick: () => void loadPickerDir(up) }, '..')
               : null,
             picker.loading
-              ? h('div', { className: 'dide-picker-note' }, '读取中…')
+              ? h('div', { className: 'dide-picker-note' }, t('picker.loading'))
               : picker.error
                 ? h('div', { className: 'dide-picker-note' }, picker.error)
                 : picker.entries.length
@@ -3568,13 +4161,13 @@ window.__ModuleLoader__.load({
                         entry.name,
                       ),
                     )
-                  : h('div', { className: 'dide-picker-note' }, '没有子文件夹'),
+                  : h('div', { className: 'dide-picker-note' }, t('picker.empty')),
           ),
           h(
             'div',
             { className: 'dide-picker-foot' },
             h('span', { className: 'dide-picker-current', title: picker.path }, picker.path),
-            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePicker }, '取消'),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePicker }, t('common.cancel')),
             h(
               'button',
               {
@@ -3586,7 +4179,7 @@ window.__ModuleLoader__.load({
                   void applyRoot(picker.path)
                 },
               },
-              picker.busy ? '切换中…' : '使用此文件夹',
+              picker.busy ? t('picker.busy') : t('picker.use'),
             ),
           ),
         ),
@@ -3614,7 +4207,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-picker', onPointerDown: (event) => event.stopPropagation() },
-          h('div', { className: 'dide-picker-head' }, '打开工作区'),
+          h('div', { className: 'dide-picker-head' }, t('welcome.openWorkspace')),
           h(
             'div',
             { className: 'dide-picker-list' },
@@ -3632,7 +4225,7 @@ window.__ModuleLoader__.load({
                         {
                           type: 'button',
                           className: 'dide-ws-toggle' + (expanded ? ' is-open' : ''),
-                          title: expanded ? '收起会话' : '展开会话',
+                          title: expanded ? t('picker.collapse') : t('picker.expand'),
                           onClick: () => toggleWorkspace(item.id),
                         },
                         h(Icon, { name: 'chevron' }),
@@ -3641,7 +4234,7 @@ window.__ModuleLoader__.load({
                         'div',
                         {
                           className: 'dide-ws-main',
-                          title: item.path + '\n点击打开该工作区最近的会话',
+                          title: t('picker.workspaceRow', { path: item.path }),
                           onClick: () => void openWorkspaceItem(item),
                         },
                         h('span', { className: 'dide-ws-title' }, item.title),
@@ -3667,23 +4260,23 @@ window.__ModuleLoader__.load({
                                   h(
                                     'span',
                                     { className: 'dide-ws-session-title' },
-                                    session.blank ? '（新会话）' : session.title,
+                                    session.blank ? t('picker.newSession') : session.title,
                                   ),
                                   h('span', { className: 'dide-ws-session-time' }, shortTime(session.updatedAt)),
                                 ),
                               )
-                            : h('div', { className: 'dide-picker-note' }, '这个工作区还没有会话'),
+                            : h('div', { className: 'dide-picker-note' }, t('picker.noSessions')),
                         )
                       : null,
                   )
                 })
-              : h('div', { className: 'dide-picker-note' }, '还没有工作区。用「打开文件夹」选一个目录，会自动登记为工作区。'),
+              : h('div', { className: 'dide-picker-note' }, t('picker.noWorkspaces')),
           ),
           h(
             'div',
             { className: 'dide-picker-foot' },
-            h('span', { className: 'dide-picker-current' }, `${menu.items.length} 个工作区 · 点会话直接打开`),
-            h('button', { type: 'button', className: 'dide-top-btn', onClick: closeWorkspaceMenu }, '关闭'),
+            h('span', { className: 'dide-picker-current' }, t('picker.workspaceCount', { count: menu.items.length })),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closeWorkspaceMenu }, t('common.close')),
           ),
         ),
       )
@@ -3740,7 +4333,7 @@ window.__ModuleLoader__.load({
             className: 'dide-palette-input',
             autoFocus: true,
             spellCheck: false,
-            placeholder: '按文件名跳转（↑↓ 选择，Enter 打开，Esc 关闭）',
+            placeholder: t('picker.pathPlaceholder'),
             value: palette.query,
             onChange: (event) => paletteStore.set({ query: event.target.value, active: 0 }),
             onKeyDown: (event) => {
@@ -3765,7 +4358,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dide-palette-list' },
             palette.loading
-              ? h('div', { className: 'dide-picker-note' }, '建立索引…')
+              ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
               : ranked.length
                 ? ranked.map((item, index) =>
                     h(
@@ -3780,13 +4373,13 @@ window.__ModuleLoader__.load({
                       item.file,
                     ),
                   )
-                : h('div', { className: 'dide-picker-note' }, query ? '没有匹配的文件' : '先打开一个工作区'),
+                : h('div', { className: 'dide-picker-note' }, query ? t('picker.noMatch') : t('picker.openFirst')),
           ),
           h(
             'div',
             { className: 'dide-picker-foot' },
-            h('span', { className: 'dide-picker-current' }, `${palette.files.length} 个文件 · Ctrl+P`),
-            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePalette }, '关闭'),
+            h('span', { className: 'dide-picker-current' }, t('picker.fileCount', { count: palette.files.length })),
+            h('button', { type: 'button', className: 'dide-top-btn', onClick: closePalette }, t('common.close')),
           ),
         ),
       )
@@ -3808,7 +4401,7 @@ window.__ModuleLoader__.load({
             void openPathFromSession(path)
           },
         },
-        '在 IDE 中打开',
+        t('menu.openInIde'),
       )
     }
 
@@ -3825,7 +4418,7 @@ window.__ModuleLoader__.load({
         await openFile(path)
         return
       }
-      setMessage(`无法在 IDE 中定位：${path}`)
+      setMessage(t('msg.locateFailed', { path }))
     }
 
     function IdeShell() {
@@ -3908,21 +4501,21 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               className: 'dide-top-btn dide-top-btn-quiet',
-              title: '选择文件夹：已有工作区就切换，没有就新建',
+              title: t('topbar.openFolderHint'),
               onClick: () => void chooseFolder(),
             },
             h(Icon, { name: 'folder' }),
-            '打开文件夹',
+            t('welcome.openFolder'),
           ),
           h(
             'button',
             {
               type: 'button',
               className: 'dide-top-btn',
-              title: '打开已有工作区（会话一起切过去）',
+              title: t('topbar.openWorkspaceHint'),
               onClick: openWorkspaceMenu,
             },
-            '打开工作区',
+            t('welcome.openWorkspace'),
           ),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
@@ -3930,15 +4523,15 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               className: 'dide-top-btn',
-              title: '重载客户端以加载最新代码（Ctrl+Alt+R）；IDE 会自动回到打开状态',
+              title: t('topbar.reloadHint'),
               onClick: () => window.location.reload(),
             },
-            '重载',
+            t('topbar.reload'),
           ),
           h(
             'button',
             { type: 'button', className: 'dide-top-btn dide-top-btn-close', onClick: () => closeIde() },
-            '退出 IDE',
+            t('toggle.exit'),
             h('kbd', { className: 'dide-kbd' }, 'Esc'),
           ),
         ),
@@ -4077,8 +4670,8 @@ window.__ModuleLoader__.load({
 .dide-find-case{display:inline-flex;align-items:center;gap:3px;font-size:11px;cursor:pointer;color:var(--dide-label-3)}
 .dide-find-case input{margin:0}
 .dide-mark{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e6b450) 34%,transparent);color:inherit;border-radius:2px}
-button[title^="上一个"] .dide-icon{transform:rotate(-90deg)}
-button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
+.dide-find-prev .dide-icon{transform:rotate(-90deg)}
+.dide-find-next .dide-icon{transform:rotate(90deg)}
 .dide-files{display:flex;flex-direction:column;min-height:0;flex:1;position:relative}
 .dide-files-head{display:flex;align-items:center;gap:2px;padding:7px 8px 5px 10px}
 .dide-files-title{font-weight:600;font-size:11.5px;letter-spacing:.3px;overflow:hidden;text-overflow:ellipsis;
@@ -4214,6 +4807,8 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
 .dide-status-sep{color:var(--dide-border-2);user-select:none}
 .dide-status-strong{color:var(--dide-label-2)}
 .dide-status-msg{color:var(--dide-label-3);overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.dide-undo{flex:none;height:18px;padding:0 7px;border:1px solid var(--dide-border,#3a3a3a);border-radius:5px;background:transparent;color:var(--dide-label-2);font-size:11px;cursor:pointer}
+.dide-undo:hover{background:var(--dide-hover);color:var(--dide-label)}
 /* Transparent on purpose: the minimap and the scrollbar share the editor's own
    background, so no plate tint and no divider between them - the two strips read
    as one continuous rail, and only their contents (glyphs, box, thumb) show. */
@@ -4509,7 +5104,7 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
           // Build watcher: the status bar must say which bundle this page really
           // loaded, and a newer build on disk is announced instead of applied.
           // Auto-reloading here threw away every unsaved tab, so it is gone: the
-          // top-bar "重载" button is the only way to swap builds.
+          // top-bar t('topbar.reload') button is the only way to swap builds.
           if (typeof window !== 'undefined' && typeof performance !== 'undefined') {
             let loadedRev = null
             try {
@@ -4544,11 +5139,15 @@ button[title^="下一个"] .dide-icon{transform:rotate(90deg)}
                     }
                     if (short === seen) return
                     seen = short
-                    if (uiStore.get().open) uiStore.set({ message: '有新构建 ' + short + '，点右上角「重载」生效' })
+                    if (uiStore.get().open) uiStore.set({ message: t('msg.buildNewer', { rev: short }) })
                   })
                   .catch(() => {})
               }
-              const timer = window.setInterval(check, 5000)
+              // A build only changes while someone is working: check on focus and
+              // on a slow tick, never in a hidden tab.
+              const timer = window.setInterval(() => {
+                if (typeof document === 'undefined' || !document.hidden) check()
+              }, 20000)
               const onFocus = () => check()
               window.addEventListener('focus', onFocus)
               ctx.effect(() => () => {

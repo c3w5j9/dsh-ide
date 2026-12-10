@@ -1,24 +1,23 @@
-// Host half: a small confined file service under /dsh-ide/fs for the IDE shell.
+// Host half: a confined local file service under /dsh-ide/fs for the IDE shell.
+//
+// Scope model (0.5): the caller never decides the root. A request names a
+// session (`sid`) or a workspace (`wsid`) and the Host resolves the directory
+// from its own registries; a plain `root` string is honoured only when it
+// canonicalises to a directory the Host already knows (a registered workspace
+// or a live session cwd). Every root and every target goes through
+// `fs.realpath`, so a symlink or an NTFS junction inside the workspace cannot
+// redirect the IO outside it.
 import { promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
 
 const LOG_PATH = nodePath.join(tmpdir(), 'dsh-ide-client.log')
+const LOG_MAX_BYTES = 512 * 1024
+const LOG_LINE_MAX = 8 * 1024
+
 // Large text files open with their head instead of an empty buffer: a 7MB
 // .jsonl used to render as a blank tab, which reads like a broken file.
 const MAX_READ_BYTES = 8 * 1024 * 1024
-
-// Live client-bundle revision, so a renderer can notice that the Host is
-// serving a newer bundle and reload itself instead of waiting for a restart.
-function currentClientRev(ctx) {
-  try {
-    const raw = ctx.get('clientModules')?.graph?.()
-    const mine = (raw?.entries ?? []).find((item) => String(item.id ?? '').includes('dsh-ide'))
-    return mine?.rev ?? null
-  } catch {
-    return null
-  }
-}
 const MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -28,16 +27,61 @@ const MIME_BY_EXT = {
   '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
 }
-const MAX_BLOB_BYTES = 24 * 1024 * 1024
+const MAX_RAW_BYTES = 24 * 1024 * 1024
 // The request body carries the text plus JSON framing, so a file that reads
 // under MAX_READ_BYTES has to stay writable: the write cap sits one MB higher.
 const MAX_WRITE_BYTES = MAX_READ_BYTES + 1024 * 1024
 const MAX_SCAN_FILES = 4000
-const SKIP_DIRS = new Set(['node_modules', '.git', '.hg', '.svn', 'dist', 'build', '__pycache__', '.venv', '.next'])
+const MAX_SCAN_MS = 3000
+const MAX_SCAN_DEPTH = 8
+const MAX_SEARCH_LIMIT = 200
+const MAX_REGEX_LENGTH = 200
+// A single line longer than this is only matched on its head: `test()` cannot be
+// interrupted, so an unbounded line is where a pathological pattern wins.
+const MAX_MATCH_LINE = 4096
+// Classic nested-quantifier shapes, e.g. (a+)+ / (x*)* / (\d{1,}). A complete
+// ReDoS analysis is out of scope; the scan budget is the backstop.
+const NESTED_QUANT = /\([^()]*[*+}][^()]*\)[*+{]/
+const MAX_BROWSE_ENTRIES = 500
+const MAX_STAT_BATCH = 64
+// Deletion is reversible: everything goes to a trash folder inside the workspace
+// (same volume, so the move is a rename), and the tree never lists it.
+const TRASH_DIR = '.dsh-ide-trash'
+const TRASH_ID = /^[0-9]{8}-[0-9]{6}-[a-z0-9]{4}$/
+const TRASH_KEEP = 200
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.hg',
+  '.svn',
+  'dist',
+  'build',
+  '__pycache__',
+  '.venv',
+  '.next',
+  TRASH_DIR,
+])
 
 export const name = 'dsh-ide'
 export const inject = ['webServer']
+
+// Windows compares paths case-insensitively; everything else keeps its case.
+const REL = process.platform === 'win32' ? (value) => value.toLowerCase() : (value) => value
+
+class HttpError extends Error {
+  constructor(status, message, extra) {
+    super(message)
+    this.status = status
+    this.extra = extra || null
+  }
+}
+
+function text(value) {
+  if (value === undefined || value === null) return ''
+  return String(value)
+}
 
 function send(res, status, payload) {
   const body = JSON.stringify(payload)
@@ -49,11 +93,35 @@ function send(res, status, payload) {
   res.end(body)
 }
 
+function sendBytes(res, status, mime, bytes) {
+  res.writeHead(status, {
+    'content-type': mime,
+    'cache-control': 'no-store',
+    'content-length': String(bytes.length),
+  })
+  res.end(bytes)
+}
+
 function isLoopbackHost(host) {
   if (!host) return false
-  const name = String(host).toLowerCase().replace(/^\[/, '').replace(/\](:\d+)?$/, '')
-  const bare = name.includes(':') ? name : name.split(':')[0]
-  return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1' || bare === '0.0.0.0'
+  let name = String(host).toLowerCase()
+  // Strip the port without mangling a bracketed IPv6 literal; the previous
+  // version compared "127.0.0.1:57559" against "127.0.0.1" and rejected its own
+  // origin whenever the app ran on a non-default port.
+  if (name.startsWith('[')) {
+    const end = name.indexOf(']')
+    name = end > 0 ? name.slice(1, end) : name.slice(1)
+  } else {
+    const colon = name.indexOf(':')
+    if (colon >= 0) name = name.slice(0, colon)
+  }
+  return (
+    name === 'localhost' ||
+    name === '127.0.0.1' ||
+    name === '::1' ||
+    name === '0.0.0.0' ||
+    name === '::ffff:127.0.0.1'
+  )
 }
 
 // Same-origin browser fence; a cross-site page must not drive local file IO.
@@ -72,37 +140,211 @@ function fenced(req) {
   }
 }
 
-function inside(root, target) {
-  if (!root) return true
-  const rel = nodePath.relative(root, target)
-  return rel === '' || (!rel.startsWith('..') && !nodePath.isAbsolute(rel))
-}
+/* ------------------------------------------------------------------ paths */
 
-function abs(rawPath) {
-  if (typeof rawPath !== 'string' || rawPath.length === 0) throw new Error('missing path')
-  const resolved = nodePath.resolve(rawPath)
-  if (!nodePath.isAbsolute(resolved)) throw new Error('path must be absolute')
-  return resolved
-}
-
-async function readBody(req) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_WRITE_BYTES) throw new Error('body too large')
-    chunks.push(chunk)
+async function realOrNull(target) {
+  try {
+    return await fsp.realpath(target)
+  } catch {
+    return null
   }
-  if (!chunks.length) return {}
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
+
+// A root has to exist and be a directory: canonicalising it here means every
+// later prefix comparison runs against the real spelling on disk. Results are
+// cached briefly because one tree expansion asks for the same root dozens of
+// times in a row.
+const rootCache = new Map()
+const ROOT_CACHE_MS = 5000
+async function canonicalRoot(raw) {
+  const key = text(raw)
+  const cached = rootCache.get(key)
+  if (cached && Date.now() - cached.at < ROOT_CACHE_MS) return cached.path
+  const abs = nodePath.resolve(key)
+  const real = await realOrNull(abs)
+  if (!real) throw new HttpError(400, 'workspace directory is not available')
+  const stat = await fsp.stat(real).catch(() => null)
+  if (!stat || !stat.isDirectory()) throw new HttpError(400, 'workspace path is not a directory')
+  if (rootCache.size > 64) rootCache.clear()
+  rootCache.set(key, { at: Date.now(), path: real })
+  return real
+}
+
+// Reads canonicalise when the target exists (a link resolves to where it really
+// points) and fall back to the literal path otherwise, so a missing file still
+// answers 404 instead of leaking a different error. Writes canonicalise the
+// parent, because the file itself usually does not exist yet.
+async function canonicalTarget(raw, options) {
+  const abs = nodePath.resolve(text(raw))
+  const real = await realOrNull(abs)
+  if (real) return real
+  if (!options || !options.forWrite) return abs
+  const parent = (await realOrNull(nodePath.dirname(abs))) || nodePath.dirname(abs)
+  return nodePath.join(parent, nodePath.basename(abs))
+}
+
+function within(root, target) {
+  const rel = nodePath.relative(REL(root), REL(target))
+  if (rel === '') return true
+  if (nodePath.isAbsolute(rel)) return false
+  const lower = REL(rel)
+  return lower !== '..' && !lower.startsWith('..' + nodePath.sep) && !lower.startsWith('../')
+}
+
+/* --------------------------------------------------------------- registries */
+
+function sessionCwd(ctx, sessionId) {
+  if (!sessionId) return null
+  try {
+    const sessions = ctx.get('sessions')
+    const session = sessions && typeof sessions.get === 'function' ? sessions.get(sessionId) : null
+    const cwd = session && session.header ? session.header.cwd : null
+    return typeof cwd === 'string' && cwd ? cwd : null
+  } catch {
+    return null
+  }
+}
+
+function workspaceRows(ctx) {
+  try {
+    const registry = ctx.get('workspaceRegistry')
+    const rows = registry && typeof registry.list === 'function' ? registry.list() : null
+    return Array.isArray(rows) ? rows : []
+  } catch {
+    return []
+  }
+}
+
+function workspacePaths(ctx) {
+  const out = []
+  for (const row of workspaceRows(ctx)) {
+    const path = row && typeof row === 'object' ? row.path : row
+    if (typeof path === 'string' && path) out.push(path)
+  }
+  return out
+}
+
+function workspacePathById(ctx, id) {
+  if (!id) return null
+  for (const row of workspaceRows(ctx)) {
+    if (!row || typeof row !== 'object') continue
+    const keys = [row.id, row.workspaceId]
+    if (keys.some((key) => key && String(key) === String(id))) {
+      return typeof row.path === 'string' && row.path ? row.path : null
+    }
+  }
+  return null
+}
+
+// The live sessions service exposes its rows in a couple of shapes depending on
+// the build; try each one and stay silent when the service is absent.
+function liveSessionCwds(ctx) {
+  const out = []
+  const push = (row) => {
+    const cwd = row && row.header ? row.header.cwd : row
+    if (typeof cwd === 'string' && cwd) out.push(cwd)
+  }
+  try {
+    const sessions = ctx.get('sessions')
+    if (!sessions) return out
+    if (typeof sessions.getSnapshot === 'function') {
+      const snapshot = sessions.getSnapshot()
+      if (snapshot && snapshot.byId) Object.values(snapshot.byId).forEach(push)
+    }
+    if (typeof sessions.list === 'function') {
+      let value = null
+      try {
+        value = sessions.list()
+      } catch {
+        value = null
+      }
+      if (Array.isArray(value)) value.forEach(push)
+      else if (value && value.byId && typeof value.byId === 'object') Object.values(value.byId).forEach(push)
+      else if (value && typeof value.getSnapshot === 'function') {
+        const snapshot = value.getSnapshot()
+        if (snapshot && snapshot.byId) Object.values(snapshot.byId).forEach(push)
+      }
+    }
+  } catch {
+    /* optional service */
+  }
+  return out
+}
+
+// The known-root set is what makes a literal `root` acceptable, so it is read
+// from the registries rather than from the request. Listing it costs a walk over
+// the session snapshot, hence the short cache.
+let knownRootsCache = { at: 0, exact: new Set(), workspaces: [] }
+function knownRoots(ctx) {
+  const now = Date.now()
+  if (now - knownRootsCache.at < 1000) return knownRootsCache
+  const workspaces = workspacePaths(ctx)
+  const exact = new Set()
+  for (const candidate of [...workspaces, ...liveSessionCwds(ctx)]) {
+    if (typeof candidate !== 'string' || !candidate) continue
+    exact.add(REL(nodePath.resolve(candidate)))
+  }
+  knownRootsCache = { at: now, exact, workspaces }
+  return knownRootsCache
+}
+
+async function isKnownRoot(ctx, canonical) {
+  const state = knownRoots(ctx)
+  const target = REL(canonical)
+  // Cheap path: both sides are already canonical spellings, so a string compare
+  // settles almost every request without touching the disk.
+  if (state.exact.has(target)) return true
+  // A workspace can still be recorded through a link; only the workspace rows
+  // (a handful) are worth a realpath retry.
+  for (const path of state.workspaces) {
+    const real = await realOrNull(path)
+    if (real && REL(real) === target) return true
+  }
+  return false
+}
+
+// Resolves the enforcement root for one request. This is the only place that
+// decides what the file service may touch: an explicit workspace id wins, a
+// literal path is honoured only when it canonicalises to a directory the Host
+// already knows, and a session id is the fallback the caller cannot forge.
+async function resolveScope(ctx, input) {
+  const wsid = text(input && input.wsid)
+  if (wsid) {
+    const path = workspacePathById(ctx, wsid)
+    if (!path) throw new HttpError(409, 'unknown workspace')
+    return { root: await canonicalRoot(path), source: 'workspace' }
+  }
+  const claimed = text(input && input.root)
+  if (claimed) {
+    const canonical = await canonicalRoot(claimed)
+    if (!(await isKnownRoot(ctx, canonical))) throw new HttpError(403, 'outside workspace')
+    return { root: canonical, source: 'known-root' }
+  }
+  const sid = text(input && input.sid)
+  if (sid) {
+    const cwd = sessionCwd(ctx, sid)
+    if (!cwd) throw new HttpError(409, 'session has no working directory')
+    return { root: await canonicalRoot(cwd), source: 'session' }
+  }
+  throw new HttpError(403, 'workspace scope required')
+}
+
+async function guardPath(ctx, input, rawPath, options) {
+  const scope = await resolveScope(ctx, input)
+  const target = await canonicalTarget(rawPath, options)
+  if (!within(scope.root, target)) throw new HttpError(403, 'outside workspace')
+  return { root: scope.root, path: target }
+}
+
+/* -------------------------------------------------------------------- read */
 
 function versionOf(stat) {
-  return `${Math.round(stat.mtimeMs)}:${stat.size}`
+  // mtime alone misses two writes inside one millisecond; the inode catches a
+  // delete-and-recreate, and the size catches a same-millisecond truncation.
+  return `${Math.round(stat.mtimeMs)}:${stat.size}:${stat.ino || 0}`
 }
 
-// Read once from the manifest so /ping cannot drift away from package.json
-// the way the hardcoded string did.
+// Read once from the manifest so /ping cannot drift away from package.json.
 let cachedVersion = null
 async function readVersion() {
   if (cachedVersion) return cachedVersion
@@ -115,30 +357,47 @@ async function readVersion() {
   return cachedVersion
 }
 
-async function listDir(dir, { hidden }) {
+async function statEntry(dir, dirent, hidden, root) {
+  // Skipped directories stay skipped even when hidden files are shown: the trash
+  // folder is plumbing rather than content, and node_modules alone can bury the
+  // tree under 30k rows.
+  if (SKIP_DIRS.has(dirent.name)) return null
+  if (!hidden && dirent.name.startsWith('.')) return null
+  const full = nodePath.join(dir, dirent.name)
+  let isDir = dirent.isDirectory()
+  let size = 0
+  try {
+    if (dirent.isSymbolicLink()) {
+      // A link that resolves outside the workspace is not listed at all: showing
+      // it would advertise a row that every read then refuses.
+      const real = await realOrNull(full)
+      if (root && real && !within(root, real)) return null
+      const stat = await fsp.stat(full)
+      isDir = stat.isDirectory()
+      size = stat.isFile() ? stat.size : 0
+    } else if (dirent.isFile()) {
+      size = (await fsp.stat(full)).size
+    } else if (!isDir) {
+      return null
+    }
+  } catch {
+    return null
+  }
+  return { name: dirent.name, path: full, dir: isDir, size }
+}
+
+async function listDir(dir, options) {
+  const hidden = Boolean(options && options.hidden)
+  const root = (options && options.root) || null
   const dirents = await fsp.readdir(dir, { withFileTypes: true })
   const entries = []
-  for (const dirent of dirents) {
-    if (!hidden && (dirent.name.startsWith('.') || SKIP_DIRS.has(dirent.name))) continue
-    const full = nodePath.join(dir, dirent.name)
-    let dirEntry = dirent.isDirectory()
-    let size = 0
-    if (dirent.isSymbolicLink()) {
-      try {
-        const stat = await fsp.stat(full)
-        dirEntry = stat.isDirectory()
-        size = stat.isFile() ? stat.size : 0
-      } catch {
-        continue
-      }
-    } else if (dirent.isFile()) {
-      try {
-        size = (await fsp.stat(full)).size
-      } catch {
-        size = 0
-      }
-    }
-    entries.push({ name: dirent.name, path: full, dir: dirEntry, size })
+  // Batched instead of one sequential stat per entry: a 2000-file directory used
+  // to serialise 2000 round trips through the thread pool.
+  const BATCH = 64
+  for (let index = 0; index < dirents.length; index += BATCH) {
+    const slice = dirents.slice(index, index + BATCH)
+    const done = await Promise.all(slice.map((dirent) => statEntry(dir, dirent, hidden, root)))
+    for (const entry of done) if (entry) entries.push(entry)
   }
   entries.sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1
@@ -147,9 +406,33 @@ async function listDir(dir, { hidden }) {
   return entries
 }
 
+// Directory-only listing for the folder picker. This is the one op that reaches
+// outside a workspace on purpose, so it never returns file contents or sizes.
+async function listDirs(dir) {
+  const dirents = await fsp.readdir(dir, { withFileTypes: true })
+  const entries = []
+  for (const dirent of dirents) {
+    if (dirent.name.startsWith('.') || SKIP_DIRS.has(dirent.name)) continue
+    const full = nodePath.join(dir, dirent.name)
+    let isDir = dirent.isDirectory()
+    if (dirent.isSymbolicLink()) {
+      try {
+        isDir = (await fsp.stat(full)).isDirectory()
+      } catch {
+        continue
+      }
+    }
+    if (!isDir) continue
+    entries.push({ name: dirent.name, path: full, dir: true })
+    if (entries.length >= MAX_BROWSE_ENTRIES) break
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+  return entries
+}
+
 async function readFile(file) {
   const stat = await fsp.stat(file)
-  if (stat.isDirectory()) throw new Error('is a directory')
+  if (stat.isDirectory()) throw new HttpError(400, 'is a directory')
   if (stat.size > MAX_READ_BYTES) {
     const handle = await fsp.open(file, 'r')
     try {
@@ -179,11 +462,115 @@ async function readFile(file) {
     truncated: false,
     binary,
     bytes: stat.size,
+    loaded: buffer.length,
   }
 }
 
-async function walkFiles(root, out, depth) {
-  if (depth > 8 || out.length >= MAX_SCAN_FILES) return
+/* --------------------------------------------------------------- mutations */
+
+let atomicCounter = 0
+
+// Write through a sibling temp file and rename: a crash or a full disk leaves
+// the original intact instead of a half-written file.
+async function writeAtomic(file, content) {
+  const tmp = `${file}.dsh-ide-${process.pid}-${(atomicCounter += 1)}.tmp`
+  await fsp.writeFile(tmp, content, 'utf8')
+  try {
+    await fsp.rename(tmp, file)
+  } catch (error) {
+    await fsp.rm(tmp, { force: true }).catch(() => {})
+    throw new HttpError(409, `写入失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/* ------------------------------------------------------------------- trash */
+
+function trashRoot(root) {
+  return nodePath.join(root, TRASH_DIR)
+}
+
+function trashStamp() {
+  const now = new Date()
+  const pad = (value) => String(value).padStart(2, '0')
+  const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+  const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  const salt = Math.random().toString(36).slice(2, 6).padEnd(4, '0')
+  return `${date}-${time}-${salt}`
+}
+
+// Keeps the bracket bounded, oldest first.
+async function trimTrash(root) {
+  const dir = trashRoot(root)
+  let names
+  try {
+    names = await fsp.readdir(dir)
+  } catch {
+    return
+  }
+  const ids = names.filter((name) => TRASH_ID.test(name)).sort()
+  const extra = ids.length - TRASH_KEEP
+  for (let index = 0; index < extra; index += 1) {
+    await fsp.rm(nodePath.join(dir, ids[index]), { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function moveToTrash(root, target) {
+  const stat = await fsp.stat(target).catch(() => null)
+  if (!stat) throw new HttpError(404, 'not found')
+  const id = trashStamp()
+  const dir = trashRoot(root)
+  await fsp.mkdir(dir, { recursive: true })
+  const bucket = nodePath.join(dir, id)
+  await fsp.mkdir(bucket)
+  const payload = nodePath.join(bucket, 'payload')
+  // rename keeps the original bytes and metadata; a copy would double the space
+  // and lose the inode the version check relies on.
+  await fsp.rename(target, payload)
+  const meta = {
+    id,
+    path: target,
+    name: nodePath.basename(target),
+    kind: stat.isDirectory() ? 'dir' : 'file',
+    at: new Date().toISOString(),
+  }
+  await fsp.writeFile(nodePath.join(bucket, 'meta.json'), JSON.stringify(meta), 'utf8')
+  await trimTrash(root)
+  return meta
+}
+
+async function readTrashMeta(root, id) {
+  if (!TRASH_ID.test(String(id || ''))) throw new HttpError(400, 'invalid trash id')
+  const bucket = nodePath.join(trashRoot(root), String(id))
+  const raw = await fsp.readFile(nodePath.join(bucket, 'meta.json'), 'utf8').catch(() => null)
+  if (!raw) throw new HttpError(404, 'trash entry not found')
+  let meta
+  try {
+    meta = JSON.parse(raw)
+  } catch {
+    throw new HttpError(400, 'trash entry is corrupt')
+  }
+  if (!meta || typeof meta.path !== 'string') throw new HttpError(400, 'trash entry is corrupt')
+  return { bucket, meta }
+}
+
+async function restoreFromTrash(root, id) {
+  const { bucket, meta } = await readTrashMeta(root, id)
+  const target = nodePath.resolve(meta.path)
+  if (!within(root, target)) throw new HttpError(403, 'outside workspace')
+  const exists = await fsp.stat(target).catch(() => null)
+  if (exists) throw new HttpError(409, '原位置已有同名文件', { path: target })
+  const payload = nodePath.join(bucket, 'payload')
+  const hasPayload = await fsp.stat(payload).catch(() => null)
+  if (!hasPayload) throw new HttpError(404, 'trash payload is gone')
+  await fsp.rename(payload, target)
+  await fsp.rm(bucket, { recursive: true, force: true }).catch(() => {})
+  return meta
+}
+
+/* -------------------------------------------------------------------- scan */
+
+async function walkFiles(root, out, depth, deadline) {
+  if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES || Date.now() > deadline) return
   let dirents
   try {
     dirents = await fsp.readdir(root, { withFileTypes: true })
@@ -191,11 +578,11 @@ async function walkFiles(root, out, depth) {
     return
   }
   for (const dirent of dirents) {
-    if (out.length >= MAX_SCAN_FILES) return
+    if (out.length >= MAX_SCAN_FILES || Date.now() > deadline) return
     if (dirent.name.startsWith('.') || SKIP_DIRS.has(dirent.name)) continue
     const full = nodePath.join(root, dirent.name)
     if (dirent.isDirectory()) {
-      await walkFiles(full, out, depth + 1)
+      await walkFiles(full, out, depth + 1, deadline)
       continue
     }
     if (!dirent.isFile()) continue
@@ -215,44 +602,112 @@ async function searchIn(root, query, limit, options) {
   const regex = Boolean(options && options.regex)
   let match
   if (regex) {
+    if (query.length > MAX_REGEX_LENGTH) {
+      throw new HttpError(400, `正则表达式过长（上限 ${MAX_REGEX_LENGTH} 字符）`)
+    }
+    if (NESTED_QUANT.test(query)) {
+      throw new HttpError(400, '正则包含嵌套量词，可能灾难性回溯，请改写后再试')
+    }
     let pattern
     try {
       pattern = new RegExp(query, caseSensitive ? '' : 'i')
     } catch (error) {
-      throw new Error(`无效的正则表达式：${error instanceof Error ? error.message : String(error)}`)
+      throw new HttpError(400, `无效的正则表达式：${error instanceof Error ? error.message : String(error)}`)
     }
-    match = (text) => pattern.test(text)
+    match = (content) => pattern.test(content)
   } else if (caseSensitive) {
-    match = (text) => text.includes(query)
+    match = (content) => content.includes(query)
   } else {
     const needle = query.toLowerCase()
-    match = (text) => text.toLowerCase().includes(needle)
+    match = (content) => content.toLowerCase().includes(needle)
   }
+  const started = Date.now()
+  const deadline = started + MAX_SCAN_MS
   const files = []
-  await walkFiles(root, files, 0)
+  await walkFiles(root, files, 0, deadline)
   const results = []
+  let timedOut = Date.now() > deadline
   for (const file of files) {
     if (results.length >= limit) break
+    if (Date.now() > deadline) {
+      timedOut = true
+      break
+    }
     const relative = nodePath.relative(root, file)
     if (nameOnly) {
       if (match(relative)) results.push({ path: file, line: 0, text: relative })
       continue
     }
-    let text
+    let content
     try {
-      text = await fsp.readFile(file, 'utf8')
+      content = await fsp.readFile(file, 'utf8')
     } catch {
       continue
     }
-    if (text.includes('\u0000')) continue
-    const lines = text.split('\n')
-    for (let i = 0; i < lines.length; i += 1) {
-      if (!match(lines[i])) continue
-      results.push({ path: file, line: i + 1, text: lines[i].slice(0, 400) })
+    if (content.includes('\u0000')) continue
+    const lines = content.split('\n')
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]
+      const probe = line.length > MAX_MATCH_LINE ? line.slice(0, MAX_MATCH_LINE) : line
+      if (!match(probe)) continue
+      results.push({ path: file, line: index + 1, text: line.slice(0, 400) })
       if (results.length >= limit) break
     }
   }
-  return { results, scanned: files.length }
+  return { results, scanned: files.length, timedOut }
+}
+
+/* -------------------------------------------------------------------- log */
+
+async function appendLog(payload) {
+  const line = JSON.stringify(payload).slice(0, LOG_LINE_MAX) + '\n'
+  try {
+    const stat = await fsp.stat(LOG_PATH).catch(() => null)
+    if (stat && stat.size > LOG_MAX_BYTES) await fsp.writeFile(LOG_PATH, '', 'utf8')
+    await fsp.appendFile(LOG_PATH, line, 'utf8')
+  } catch {
+    /* logging is best effort */
+  }
+}
+
+/* --------------------------------------------------------------- dispatch */
+
+async function readBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > MAX_WRITE_BYTES) throw new HttpError(400, 'body too large')
+    chunks.push(chunk)
+  }
+  if (!chunks.length) return {}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new HttpError(400, 'invalid JSON body')
+  }
+}
+
+function requirePath(value) {
+  const raw = text(value)
+  if (!raw) throw new HttpError(400, 'missing path')
+  return raw
+}
+
+function requirePost(req) {
+  if (req.method !== 'POST') throw new HttpError(405, 'POST required')
+}
+
+// Live client-bundle revision, so a renderer can notice that the Host is
+// serving a newer bundle and reload itself instead of waiting for a restart.
+function currentClientRev(ctx) {
+  try {
+    const raw = ctx.get('clientModules')?.graph?.()
+    const mine = (raw?.entries ?? []).find((item) => String(item.id ?? '').includes('dsh-ide'))
+    return mine?.rev ?? null
+  } catch {
+    return null
+  }
 }
 
 async function handle(ctx, req, res) {
@@ -264,205 +719,168 @@ async function handle(ctx, req, res) {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const op = url.pathname.replace(/^\/dsh-ide\/fs\/?/, '') || 'ping'
   const params = url.searchParams
+  // Scope resolution reads plain fields (`sid` / `wsid` / `root`), so the query
+  // string is flattened once instead of being probed through URLSearchParams.
+  const query = Object.fromEntries(params.entries())
 
   try {
-    if (op === 'log') {
-      const payload = await readBody(req).catch(() => ({}))
-      const line = JSON.stringify({ at: new Date().toISOString(), ...payload })
-      try {
-        await fsp.appendFile(LOG_PATH, line + '\n', 'utf8')
-      } catch {
-        // logging is best effort
-      }
-      send(res, 200, { ok: true })
-      return
-    }
-
-    if (op === 'logs') {
-      let text = ''
-      try {
-        text = await fsp.readFile(LOG_PATH, 'utf8')
-      } catch {
-        text = ''
-      }
-      const lines = text.split('\n').filter(Boolean).slice(-100)
-      send(res, 200, { ok: true, path: LOG_PATH, lines })
-      return
-    }
-
     if (op === 'ping') {
       send(res, 200, { ok: true, version: await readVersion() })
       return
     }
 
-    if (op === 'debug') {
-      const registry = ctx.get('clientModules')
-      let graph = null
-      let error = null
-      try {
-        const raw = registry?.graph?.()
-        graph = raw
-          ? {
-              keys: Object.keys(raw),
-              rev: raw.rev,
-              batches: raw.batches,
-              mine: (raw.entries ?? []).filter((item) => String(item.id ?? '').includes('dsh-ide')),
-            }
-          : null
-      } catch (thrown) {
-        error = String(thrown && thrown.message ? thrown.message : thrown)
-      }
-      send(res, 200, { ok: true, hasRegistry: Boolean(registry), graph, error })
+    if (op === 'rev') {
+      send(res, 200, { ok: true, rev: currentClientRev(ctx) })
       return
     }
 
     if (op === 'session') {
-      const sessionId = params.get('sessionId') ?? ''
-      const sessions = ctx.get('sessions')
-      const session = sessionId && sessions ? sessions.get(sessionId) : undefined
-      const cwd = session?.header?.cwd ?? process.cwd()
-      send(res, 200, { ok: true, cwd, sessionId })
+      const sessionId = text(params.get('sessionId') || params.get('sid'))
+      const cwd = sessionCwd(ctx, sessionId)
+      send(res, 200, { ok: true, cwd: cwd || process.cwd(), sessionId, resolved: Boolean(cwd) })
+      return
+    }
+
+    // Diagnostics stay, but bounded: one line per event, and the file resets
+    // instead of growing without limit. The client only posts when DEBUG is on
+    // or a stage failed.
+    if (op === 'log') {
+      const payload = await readBody(req).catch(() => ({}))
+      await appendLog({ at: new Date().toISOString(), ...payload })
+      send(res, 200, { ok: true })
+      return
+    }
+
+    // Folder picker: directories only, no contents, no sizes.
+    if (op === 'browse') {
+      const raw = text(params.get('path'))
+      if (!raw) throw new HttpError(400, 'missing path')
+      const dir = await canonicalTarget(raw)
+      const stat = await fsp.stat(dir).catch(() => null)
+      if (!stat || !stat.isDirectory()) throw new HttpError(404, 'not a directory')
+      send(res, 200, { ok: true, path: dir, entries: await listDirs(dir) })
       return
     }
 
     if (op === 'tree') {
-      const root = params.get('root') ? abs(params.get('root')) : null
-      const dir = abs(params.get('path') ?? root ?? process.cwd())
-      if (root && !inside(root, dir)) {
-        send(res, 403, { ok: false, error: 'outside workspace' })
-        return
-      }
-      const entries = await listDir(dir, { hidden: params.get('hidden') === '1' })
-      send(res, 200, { ok: true, path: dir, entries })
-      return
-    }
-
-    if (op === 'blob') {
-      const root = params.get('root') ? abs(params.get('root')) : null
-      const blob = abs(params.get('path') ?? '')
-      if (root && !inside(root, blob)) {
-        send(res, 403, { ok: false, error: 'outside workspace' })
-        return
-      }
-      const stats = await fsp.stat(blob).catch(() => null)
-      if (!stats || !stats.isFile()) {
-        send(res, 404, { ok: false, error: 'not found' })
-        return
-      }
-      if (stats.size > MAX_BLOB_BYTES) {
-        send(res, 400, { ok: false, error: 'image too large' })
-        return
-      }
-      const bytes = await fsp.readFile(blob)
-      send(res, 200, {
-        ok: true,
-        mime: MIME_BY_EXT[nodePath.extname(blob).toLowerCase()] || 'application/octet-stream',
-        base64: bytes.toString('base64'),
-        size: bytes.length,
-      })
+      const scope = await resolveScope(ctx, query)
+      const dir = await canonicalTarget(text(params.get('path')) || scope.root)
+      if (!within(scope.root, dir)) throw new HttpError(403, 'outside workspace')
+      const entries = await listDir(dir, { hidden: params.get('hidden') === '1', root: scope.root })
+      send(res, 200, { ok: true, root: scope.root, path: dir, entries })
       return
     }
 
     if (op === 'file') {
-      const root = params.get('root') ? abs(params.get('root')) : null
-      const file = abs(params.get('path') ?? '')
-      if (root && !inside(root, file)) {
-        send(res, 403, { ok: false, error: 'outside workspace' })
-        return
-      }
+      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
       send(res, 200, { ok: true, ...(await readFile(file)) })
       return
     }
 
+    // Binary passthrough for images: the browser loads it with `<img src>` and
+    // nothing has to be base64-inflated into the renderer anymore.
+    if (op === 'raw') {
+      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
+      if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'image too large')
+      const bytes = await fsp.readFile(file)
+      sendBytes(res, 200, MIME_BY_EXT[nodePath.extname(file).toLowerCase()] || 'application/octet-stream', bytes)
+      return
+    }
+
     if (op === 'write') {
-      if (req.method !== 'POST') {
-        send(res, 405, { ok: false, error: 'POST required' })
-        return
-      }
+      requirePost(req)
       const body = await readBody(req)
-      const root = body.root ? abs(body.root) : null
-      const file = abs(body.path ?? '')
-      if (root && !inside(root, file)) {
-        send(res, 403, { ok: false, error: 'outside workspace' })
-        return
+      const { path: file } = await guardPath(ctx, body, body.path, { forWrite: true })
+      if (typeof body.text !== 'string') throw new HttpError(400, 'text required')
+      const current = await fsp.stat(file).catch(() => null)
+      if (current && current.isDirectory()) throw new HttpError(400, 'is a directory')
+      if (body.version && current) {
+        const version = versionOf(current)
+        if (version !== body.version) {
+          throw new HttpError(409, 'file changed on disk', { version })
+        }
       }
-      if (typeof body.text !== 'string') {
-        send(res, 400, { ok: false, error: 'text required' })
-        return
-      }
-      let current = null
-      try {
-        current = await fsp.stat(file)
-      } catch {
-        current = null
-      }
-      if (body.version && current && versionOf(current) !== body.version) {
-        send(res, 409, { ok: false, error: 'file changed on disk', version: versionOf(current) })
-        return
-      }
-      await fsp.writeFile(file, body.text, 'utf8')
-      const stat = await fsp.stat(file)
-      send(res, 200, { ok: true, path: file, version: versionOf(stat) })
+      await writeAtomic(file, body.text)
+      send(res, 200, { ok: true, path: file, version: versionOf(await fsp.stat(file)) })
+      return
+    }
+
+    // Batched version probe for the external-edit watcher: one request per tick
+    // instead of one per open tab.
+    if (op === 'stats') {
+      requirePost(req)
+      const body = await readBody(req)
+      const paths = Array.isArray(body.paths) ? body.paths.slice(0, MAX_STAT_BATCH) : []
+      const scope = await resolveScope(ctx, body)
+      const versions = {}
+      await Promise.all(
+        paths.map(async (raw) => {
+          if (typeof raw !== 'string' || !raw) return
+          const target = await canonicalTarget(raw)
+          if (!within(scope.root, target)) {
+            versions[raw] = null
+            return
+          }
+          const stat = await fsp.stat(target).catch(() => null)
+          versions[raw] = stat && stat.isFile() ? versionOf(stat) : null
+        }),
+      )
+      send(res, 200, { ok: true, root: scope.root, versions })
       return
     }
 
     if (op === 'search') {
-      const root = abs(params.get('root') ?? process.cwd())
-      const query = params.get('q') ?? ''
-      if (query.length < 2) {
-        send(res, 200, { ok: true, results: [], scanned: 0 })
+      const scope = await resolveScope(ctx, query)
+      const term = text(params.get('q'))
+      if (term.length < 2) {
+        send(res, 200, { ok: true, root: scope.root, results: [], scanned: 0, timedOut: false })
         return
       }
-      const limit = Math.min(Number(params.get('limit') ?? 80) || 80, 200)
+      const limit = Math.min(Number(params.get('limit') ?? 80) || 80, MAX_SEARCH_LIMIT)
       const options = {
         nameOnly: params.get('mode') === 'name',
         caseSensitive: params.get('case') === '1',
         regex: params.get('regex') === '1',
       }
-      send(res, 200, { ok: true, root, ...(await searchIn(root, query, limit, options)) })
+      send(res, 200, { ok: true, root: scope.root, ...(await searchIn(scope.root, term, limit, options)) })
       return
     }
 
     // File index for the quick-open palette (names only, no contents).
     if (op === 'files') {
-      const root = abs(params.get('root') ?? process.cwd())
+      const scope = await resolveScope(ctx, query)
       const found = []
-      await walkFiles(root, found, 0)
+      await walkFiles(scope.root, found, 0, Date.now() + MAX_SCAN_MS)
       send(res, 200, {
         ok: true,
-        root,
-        files: found.map((file) => nodePath.relative(root, file)),
+        root: scope.root,
+        files: found.map((file) => nodePath.relative(scope.root, file)),
       })
       return
     }
 
     if (op === 'stat') {
-      const target = abs(params.get('path') ?? '')
-      const stats = await fsp.stat(target)
+      const { path: target } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const stat = await fsp.stat(target)
       send(res, 200, {
         ok: true,
         path: target,
-        version: versionOf(stats),
-        size: stats.size,
-        mtimeMs: Math.round(stats.mtimeMs),
+        version: versionOf(stat),
+        size: stat.size,
+        mtimeMs: Math.round(stat.mtimeMs),
       })
       return
     }
 
-    // Tree mutations: mkdir / create / rename / remove. Every path is checked
-    // against the caller's root exactly like the read ops.
-    if (op === 'mkdir' || op === 'create' || op === 'rename' || op === 'remove') {
-      if (req.method !== 'POST') {
-        send(res, 405, { ok: false, error: 'POST required' })
-        return
-      }
+    // Tree mutations: mkdir / create / rename. Every path is checked against the
+    // resolved root exactly like the read ops. Deletion goes through /trash so it
+    // stays reversible; there is no "unlink now" endpoint anymore.
+    if (op === 'mkdir' || op === 'create' || op === 'rename') {
+      requirePost(req)
       const body = await readBody(req)
-      const root = body.root ? abs(body.root) : null
-      const target = abs(body.path ?? '')
-      if (root && !inside(root, target)) {
-        send(res, 403, { ok: false, error: 'outside workspace' })
-        return
-      }
+      const { path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
       if (op === 'mkdir') {
         await fsp.mkdir(target)
         send(res, 200, { ok: true, path: target })
@@ -475,31 +893,48 @@ async function handle(ctx, req, res) {
         send(res, 200, { ok: true, path: target, version: versionOf(await fsp.stat(target)) })
         return
       }
-      if (op === 'rename') {
-        const next = abs(body.to ?? '')
-        if (root && !inside(root, next)) {
-          send(res, 403, { ok: false, error: 'outside workspace' })
-          return
-        }
-        await fsp.rename(target, next)
-        send(res, 200, { ok: true, path: next, from: target })
-        return
-      }
-      const stats = await fsp.stat(target)
-      if (stats.isDirectory()) await fsp.rmdir(target)
-      else await fsp.unlink(target)
-      send(res, 200, { ok: true, path: target })
+      // Both ends are checked against the same resolved root, so a rename can
+      // never move a file out of the workspace.
+      const next = await guardPath(ctx, body, body.to, { forWrite: true })
+      await fsp.rename(target, next.path)
+      send(res, 200, { ok: true, path: next.path, from: target })
       return
     }
 
-    if (op === 'rev') {
-      send(res, 200, { ok: true, rev: currentClientRev(ctx) })
+    if (op === 'trash') {
+      requirePost(req)
+      const body = await readBody(req)
+      const { root, path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
+      if (target === trashRoot(root)) throw new HttpError(400, 'cannot delete the trash folder itself')
+      const meta = await moveToTrash(root, target)
+      send(res, 200, { ok: true, ...meta })
       return
     }
 
-    send(res, 404, { ok: false, error: `unknown op ${op}` })
+    if (op === 'restore') {
+      requirePost(req)
+      const body = await readBody(req)
+      const scope = await resolveScope(ctx, body)
+      const meta = await restoreFromTrash(scope.root, body.id)
+      send(res, 200, { ok: true, ...meta })
+      return
+    }
+
+    if (op === 'purge') {
+      requirePost(req)
+      const body = await readBody(req)
+      const scope = await resolveScope(ctx, body)
+      const { bucket } = await readTrashMeta(scope.root, body.id)
+      await fsp.rm(bucket, { recursive: true, force: true })
+      send(res, 200, { ok: true, id: body.id })
+      return
+    }
+
+    throw new HttpError(404, `unknown op ${op}`)
   } catch (error) {
-    send(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+    const status = error instanceof HttpError ? error.status : 400
+    const message = error instanceof Error ? error.message : String(error)
+    send(res, status, { ok: false, error: message, ...((error && error.extra) || {}) })
   }
 }
 
@@ -515,7 +950,9 @@ export function apply(ctx) {
     try {
       disposers.push(webServer.register(route))
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-ide: route registration failed: ${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(
+        `dsh-ide: route registration failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
     inner.effect(() => () => {
       for (const dispose of disposers) {

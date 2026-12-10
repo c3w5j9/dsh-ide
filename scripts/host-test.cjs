@@ -1,0 +1,397 @@
+// Offline regression for the Host half: boots index.js against a fake Cordis
+// context and a captured route, then drives the handler over real temp
+// directories. No DSH instance, no browser.
+//
+//   node scripts/host-test.cjs
+//
+// The point of most cases here is the scope model: a request must not be able to
+// name its own root, and a link inside the workspace must not lead outside it.
+const fs = require('node:fs')
+const fsp = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { Readable } = require('node:stream')
+const { pathToFileURL } = require('node:url')
+
+const failures = []
+let passed = 0
+function check(name, condition, detail) {
+  if (condition) {
+    passed += 1
+    console.log('  ok   ' + name)
+    return
+  }
+  failures.push(name + (detail ? ' :: ' + detail : ''))
+  console.log('  FAIL ' + name + (detail ? ' :: ' + detail : ''))
+}
+
+function makeRes() {
+  const state = { status: 0, headers: null, chunks: [] }
+  return {
+    state,
+    writeHead(status, headers) {
+      state.status = status
+      state.headers = headers || null
+    },
+    end(body) {
+      if (body !== undefined && body !== null) state.chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(String(body)))
+    },
+    text() {
+      return Buffer.concat(state.chunks).toString('utf8')
+    },
+    json() {
+      try {
+        return JSON.parse(this.text())
+      } catch {
+        return null
+      }
+    },
+  }
+}
+
+function makeReq(url, options) {
+  const opts = options || {}
+  const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body))
+  const stream = Readable.from(payload ? [payload] : [])
+  stream.url = url
+  stream.method = opts.method || 'GET'
+  stream.headers = opts.headers || {}
+  return stream
+}
+
+async function main() {
+  console.log('== dsh-ide host regression ==')
+  const mod = await import(pathToFileURL(path.join(__dirname, '..', 'index.js')).href)
+
+  const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-ide-host-'))
+  const workspace = path.join(base, 'workspace')
+  await fsp.mkdir(path.join(workspace, 'src'), { recursive: true })
+  await fsp.writeFile(path.join(workspace, 'README.md'), '# hello\nname: dsh-ide\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'src', 'app.js'), 'const answer = 42\n// needle here\n', 'utf8')
+  await fsp.mkdir(path.join(base, 'outside'), { recursive: true })
+  await fsp.writeFile(path.join(base, 'outside', 'secret.txt'), 'TOP SECRET\n', 'utf8')
+
+  // A junction inside the workspace that points at a directory outside it.
+  const junction = path.join(workspace, 'link-out')
+  let junctionReady = false
+  try {
+    await fsp.symlink(path.join(base, 'outside'), junction, 'junction')
+    junctionReady = true
+  } catch {
+    junctionReady = false
+  }
+
+  const services = {
+    sessions: {
+      get: (id) => (id === 'sess-1' ? { header: { cwd: workspace } } : undefined),
+      list: () => [],
+    },
+    workspaceRegistry: {
+      list: () => [{ id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' }],
+    },
+  }
+
+  let route = null
+  const ctx = {
+    get: (name) => services[name],
+    effect(fn) {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    inject(names, fn) {
+      fn({
+        get: (name) => services[name],
+        effect: (inner) => {
+          const dispose = inner()
+          return typeof dispose === 'function' ? dispose : () => {}
+        },
+      })
+      return () => {}
+    },
+    logger: { warn() {}, info() {} },
+  }
+
+  const webServer = {
+    register(definition) {
+      route = definition
+      return () => {
+        route = null
+      }
+    },
+  }
+  services.webServer = webServer
+  mod.apply(ctx)
+  check('route registered on /dsh-ide/fs', Boolean(route) && route.path === '/dsh-ide/fs')
+
+  const call = async (op, options) => {
+    const opts = options || {}
+    const query = new URLSearchParams(opts.query || {}).toString()
+    const res = makeRes()
+    await route.handler(makeReq('/dsh-ide/fs/' + op + (query ? '?' + query : ''), opts), res)
+    return { status: res.state.status, body: res.json(), raw: res.text(), headers: res.state.headers }
+  }
+  const post = (op, body, headers) => call(op, { method: 'POST', body, headers })
+
+  // --- liveness ---------------------------------------------------------
+  const ping = await call('ping')
+  check('ping answers 200 with a version', ping.status === 200 && Boolean(ping.body.version), ping.raw)
+
+  // --- scope model ------------------------------------------------------
+  const noScope = await call('tree', { query: { path: workspace } })
+  check('tree without any scope is rejected', noScope.status === 403, noScope.raw)
+
+  const unknownRoot = await call('tree', { query: { root: path.join(base, 'outside'), path: path.join(base, 'outside') } })
+  check('tree on an unregistered root is rejected', unknownRoot.status === 403, unknownRoot.raw)
+
+  const bySid = await call('tree', { query: { sid: 'sess-1', path: workspace } })
+  check(
+    'tree resolves the root from the session',
+    bySid.status === 200 && Array.isArray(bySid.body.entries) && bySid.body.root === workspace,
+    bySid.raw,
+  )
+  check(
+    'tree lists folders before files',
+    bySid.body && bySid.body.entries.length > 0 && bySid.body.entries[0].dir === true,
+    JSON.stringify(bySid.body && bySid.body.entries),
+  )
+
+  const byKnownRoot = await call('tree', { query: { root: workspace, path: workspace } })
+  check('tree accepts a registered workspace as root', byKnownRoot.status === 200, byKnownRoot.raw)
+
+  const byWorkspaceId = await call('tree', { query: { wsid: 'ws-1', path: workspace } })
+  check('tree accepts a workspace id', byWorkspaceId.status === 200, byWorkspaceId.raw)
+
+  const badSid = await call('tree', { query: { sid: 'nope', path: workspace } })
+  check('unknown session id is refused', badSid.status === 409, badSid.raw)
+
+  const escape = await call('file', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
+  check('absolute path outside the root is refused', escape.status === 403, escape.raw)
+
+  const dotdot = await call('file', { query: { sid: 'sess-1', path: path.join(workspace, '..', 'outside', 'secret.txt') } })
+  check('dot-dot traversal is refused', dotdot.status === 403, dotdot.raw)
+
+  if (junctionReady) {
+    const viaLink = await call('file', { query: { sid: 'sess-1', path: path.join(junction, 'secret.txt') } })
+    check('junction inside the workspace cannot read outside', viaLink.status === 403, viaLink.raw)
+    const linkTree = await call('tree', { query: { sid: 'sess-1', path: junction } })
+    check('junction cannot be listed through the workspace', linkTree.status === 403, linkTree.raw)
+    const linkWrite = await post('write', { sid: 'sess-1', path: path.join(junction, 'planted.txt'), text: 'x' })
+    check('junction cannot be written through the workspace', linkWrite.status === 403, linkWrite.raw)
+    const planted = await fsp.stat(path.join(base, 'outside', 'planted.txt')).catch(() => null)
+    check('no file escaped through the junction', planted === null)
+    const listing = await call('tree', { query: { sid: 'sess-1' } })
+    const names = listing.status === 200 ? listing.body.entries.map((entry) => entry.name) : []
+    check('a fence-crossing link is not advertised in the tree', !names.includes('link-out'), names.join(','))
+  } else {
+    console.log('  skip junction cases (could not create a junction here)')
+  }
+
+  // --- reads ------------------------------------------------------------
+  const read = await call('file', { query: { sid: 'sess-1', path: path.join(workspace, 'README.md') } })
+  check('file reads text inside the workspace', read.status === 200 && read.body.text.includes('hello'), read.raw)
+  check('file returns a version token', read.status === 200 && /^\d+:\d+:\d+$/.test(String(read.body.version)), read.body && read.body.version)
+
+  const missing = await call('file', { query: { sid: 'sess-1', path: path.join(workspace, 'nope.txt') } })
+  check('missing file answers 404-ish instead of crashing', missing.status === 400 || missing.status === 404, missing.raw)
+
+  const noPath = await call('file', { query: { sid: 'sess-1' } })
+  check('file without a path is refused', noPath.status === 400, noPath.raw)
+
+  const noPathStat = await call('stat', { query: { sid: 'sess-1' } })
+  check('stat without a path is refused', noPathStat.status === 400, noPathStat.raw)
+
+  const rawImage = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'README.md') } })
+  check('raw serves bytes with a content type', rawImage.status === 200 && String(rawImage.headers['content-type']).length > 0, rawImage.raw.slice(0, 120))
+
+  // --- browse (folder picker) ------------------------------------------
+  const browse = await call('browse', { query: { path: base } })
+  check('browse lists directories only', browse.status === 200 && browse.body.entries.every((entry) => entry.dir === true), browse.raw)
+  const browseMissing = await call('browse', { query: { path: path.join(base, 'nothing-here') } })
+  check('browse on a missing directory answers 404', browseMissing.status === 404, browseMissing.raw)
+
+  // --- writes -----------------------------------------------------------
+  const target = path.join(workspace, 'src', 'app.js')
+  const before = await call('stat', { query: { sid: 'sess-1', path: target } })
+  const firstWrite = await post('write', { sid: 'sess-1', path: target, text: 'const answer = 43\n', version: before.body.version })
+  check('write succeeds with a matching version', firstWrite.status === 200, firstWrite.raw)
+  check('write reports a new version', firstWrite.status === 200 && firstWrite.body.version !== before.body.version)
+  const onDisk = await fsp.readFile(target, 'utf8')
+  check('write lands the exact content', onDisk === 'const answer = 43\n', JSON.stringify(onDisk))
+
+  const stale = await post('write', { sid: 'sess-1', path: target, text: 'nope', version: before.body.version })
+  check('stale version conflicts with 409', stale.status === 409, stale.raw)
+  check('conflict answers with the current version', stale.status === 409 && typeof stale.body.version === 'string')
+  check('conflicting write left the file alone', (await fsp.readFile(target, 'utf8')) === 'const answer = 43\n')
+
+  const leftovers = (await fsp.readdir(path.join(workspace, 'src'))).filter((name) => name.includes('.dsh-ide-'))
+  check('atomic write leaves no temp file behind', leftovers.length === 0, leftovers.join(','))
+
+  const newFile = await post('write', { sid: 'sess-1', path: path.join(workspace, 'src', 'fresh.js'), text: 'export {}\n' })
+  check('write creates a new file inside the workspace', newFile.status === 200, newFile.raw)
+
+  const outsideWrite = await post('write', { sid: 'sess-1', path: path.join(base, 'outside', 'pwn.txt'), text: 'x' })
+  check('write outside the root is refused', outsideWrite.status === 403, outsideWrite.raw)
+
+  const create = await post('create', { sid: 'sess-1', path: path.join(workspace, 'created.txt') })
+  check('create makes an empty file', create.status === 200, create.raw)
+  const createAgain = await post('create', { sid: 'sess-1', path: path.join(workspace, 'created.txt') })
+  check('create refuses to overwrite', createAgain.status === 400, createAgain.raw)
+
+  const mkdir = await post('mkdir', { sid: 'sess-1', path: path.join(workspace, 'docs') })
+  check('mkdir creates a directory', mkdir.status === 200, mkdir.raw)
+
+  const renamed = await post('rename', {
+    sid: 'sess-1',
+    path: path.join(workspace, 'created.txt'),
+    to: path.join(workspace, 'renamed.txt'),
+  })
+  check('rename works inside the workspace', renamed.status === 200, renamed.raw)
+
+  const escapeRename = await post('rename', {
+    sid: 'sess-1',
+    path: path.join(workspace, 'renamed.txt'),
+    to: path.join(base, 'outside', 'renamed.txt'),
+  })
+  check('rename cannot leave the workspace', escapeRename.status === 403, escapeRename.raw)
+
+  // --- deletion is reversible -------------------------------------------
+  const renamedPath = path.join(workspace, 'renamed.txt')
+  const trashed = await post('trash', { sid: 'sess-1', path: renamedPath })
+  check('trash answers with an entry id', trashed.status === 200 && typeof trashed.body.id === 'string', trashed.raw)
+  check('trashed file leaves its old path', (await fsp.stat(renamedPath).catch(() => null)) === null)
+
+  const listedWithHidden = await call('tree', { query: { sid: 'sess-1', hidden: '1' } })
+  const hiddenNames = listedWithHidden.status === 200 ? listedWithHidden.body.entries.map((entry) => entry.name) : []
+  check('the trash folder is never listed', !hiddenNames.includes('.dsh-ide-trash'), hiddenNames.join(','))
+
+  const restored = await post('restore', { sid: 'sess-1', id: trashed.body.id })
+  check('restore puts the file back', restored.status === 200, restored.raw)
+  check('restored file keeps its bytes', (await fsp.readFile(renamedPath, 'utf8')) === '')
+
+  const restoredAgain = await post('restore', { sid: 'sess-1', id: trashed.body.id })
+  check('restoring the same entry twice is refused', restoredAgain.status === 404 || restoredAgain.status === 409, restoredAgain.raw)
+
+  const badTrashId = await post('restore', { sid: 'sess-1', id: '../../etc/passwd' })
+  check('restore rejects a traversal id', badTrashId.status === 400, badTrashId.raw)
+
+  const missingTrashId = await post('restore', { sid: 'sess-1', id: '20200101-000000-zzzz' })
+  check('restore on an unknown id answers 404', missingTrashId.status === 404, missingTrashId.raw)
+
+  const trashedFolder = await post('trash', { sid: 'sess-1', path: path.join(workspace, 'docs') })
+  check('trash accepts a folder', trashedFolder.status === 200, trashedFolder.raw)
+  const folderBack = await post('restore', { sid: 'sess-1', id: trashedFolder.body.id })
+  check('restore brings a folder back', folderBack.status === 200, folderBack.raw)
+  const purgedGone = await post('purge', { sid: 'sess-1', id: trashedFolder.body.id })
+  check('purge on an already restored entry answers 404', purgedGone.status === 404, purgedGone.raw)
+
+  const trashedSrc = await post('trash', { sid: 'sess-1', path: path.join(workspace, 'src') })
+  check('trash accepts a non-empty folder', trashedSrc.status === 200, trashedSrc.raw)
+  const srcBack = await post('restore', { sid: 'sess-1', id: trashedSrc.body.id })
+  const srcContent = await fsp.readFile(path.join(workspace, 'src', 'app.js'), 'utf8').catch(() => '')
+  check('restored folder keeps its contents', srcBack.status === 200 && srcContent.includes('answer'), srcContent)
+  check(
+    'rename is gone: there is no unlink endpoint left',
+    (await post('remove', { sid: 'sess-1', path: renamedPath })).status === 404,
+  )
+
+  const writeToDir = await post('write', { sid: 'sess-1', path: path.join(workspace, 'src'), text: 'x' })
+  check('write refuses a directory target', writeToDir.status === 400, writeToDir.raw)
+
+  const writeViaGet = await call('write', { query: { sid: 'sess-1', path: target } })
+  check('write requires POST', writeViaGet.status === 405, writeViaGet.raw)
+
+  // --- stats batch ------------------------------------------------------
+  const stats = await post('stats', {
+    sid: 'sess-1',
+    paths: [target, path.join(workspace, 'nope.txt'), path.join(base, 'outside', 'secret.txt')],
+  })
+  check('stats answers for every requested path', stats.status === 200 && Object.keys(stats.body.versions).length === 3, stats.raw)
+  check('stats reports a missing file as null', stats.body.versions[path.join(workspace, 'nope.txt')] === null)
+  check('stats never leaks an outside version', stats.body.versions[path.join(base, 'outside', 'secret.txt')] === null)
+
+  const emptyStats = await post('stats', { sid: 'sess-1', paths: [] })
+  check('stats tolerates an empty list', emptyStats.status === 200 && Object.keys(emptyStats.body.versions).length === 0, emptyStats.raw)
+
+  const hiddenTree = await call('tree', { query: { sid: 'sess-1', hidden: '1' } })
+  check('tree with hidden=1 still answers', hiddenTree.status === 200, hiddenTree.raw)
+
+  // --- search -----------------------------------------------------------
+  // Note: the write cases above rewrote src/app.js, so search for what is on
+  // disk now instead of the fixture's original comment.
+  const found = await call('search', { query: { sid: 'sess-1', q: 'answer' } })
+  check('search finds a hit', found.status === 200 && found.body.results.length > 0, found.raw)
+
+  const shortQuery = await call('search', { query: { sid: 'sess-1', q: 'n' } })
+  check('search ignores one-character queries', shortQuery.status === 200 && shortQuery.body.results.length === 0)
+
+  const redos = await call('search', { query: { sid: 'sess-1', q: '(a+)+$', regex: '1' } })
+  check('search rejects nested quantifiers', redos.status === 400, redos.raw)
+
+  const longRegex = await call('search', { query: { sid: 'sess-1', q: 'a'.repeat(300), regex: '1' } })
+  check('search rejects an oversized pattern', longRegex.status === 400, longRegex.raw)
+
+  const brokenRegex = await call('search', { query: { sid: 'sess-1', q: '([a-z', regex: '1' } })
+  check('search rejects an invalid pattern', brokenRegex.status === 400, brokenRegex.raw)
+
+  const namedOnly = await call('search', { query: { sid: 'sess-1', q: 'app', mode: 'name' } })
+  check('name-mode search matches paths', namedOnly.status === 200 && namedOnly.body.results.some((hit) => hit.path.endsWith('app.js')), namedOnly.raw)
+
+  const outsideSearch = await call('search', { query: { root: path.join(base, 'outside'), q: 'secret' } })
+  check('search on an unregistered root is refused', outsideSearch.status === 403, outsideSearch.raw)
+
+  // --- files index ------------------------------------------------------
+  const index = await call('files', { query: { sid: 'sess-1' } })
+  check('files index returns workspace-relative paths', index.status === 200 && index.body.files.every((entry) => !path.isAbsolute(entry)), index.raw.slice(0, 200))
+
+  // --- retired endpoints ------------------------------------------------
+  const debug = await call('debug')
+  check('debug endpoint is gone', debug.status === 404, debug.raw)
+  const logs = await call('logs')
+  check('logs endpoint is gone', logs.status === 404, logs.raw)
+
+  const logPost = await post('log', { stage: 'fail-x', detail: 'y'.repeat(9000) })
+  check('log still accepts a bounded entry', logPost.status === 200, logPost.raw)
+
+  // --- cross-site fence -------------------------------------------------
+  const crossSite = await call('ping', { headers: { 'sec-fetch-site': 'cross-site' } })
+  check('cross-site request is rejected', crossSite.status === 403, crossSite.raw)
+  const crossOrigin = await call('ping', { headers: { origin: 'https://evil.example' } })
+  check('foreign origin is rejected', crossOrigin.status === 403, crossOrigin.raw)
+  const sameOrigin = await call('ping', { headers: { origin: 'http://127.0.0.1:57559', host: '127.0.0.1:57559' } })
+  check('loopback same-origin request is accepted', sameOrigin.status === 200, sameOrigin.raw)
+
+  // --- contract: the two halves agree on the op table --------------------
+  // A renamed endpoint fails silently in the browser (a 404 the UI reports as a
+  // generic error), so the names are checked here instead.
+  const clientSource = await fsp.readFile(path.join(__dirname, '..', 'client.js'), 'utf8')
+  const hostSource = await fsp.readFile(path.join(__dirname, '..', 'index.js'), 'utf8')
+  // `(?<![.\w])` keeps service lookups like `clientCtx.get('sessions')` out of the
+  // HTTP op list.
+  const called = new Set([...clientSource.matchAll(/(?<![.\w])(?:get|postTo)\('([a-z]+)'/g)].map((match) => match[1]))
+  if (/await post\(/.test(clientSource)) called.add('write')
+  const served = new Set([...hostSource.matchAll(/op === '([a-z]+)'/g)].map((match) => match[1]))
+  // Ops the client reaches without a literal op name: `/raw` is built by rawUrl(),
+  // and mkdir/create share one call with a computed name.
+  const dynamicOps = new Set(['raw', 'mkdir', 'create', 'purge'])
+  const unknownOps = [...called].filter((op) => !served.has(op))
+  check('every op the client calls is served by the Host', unknownOps.length === 0, unknownOps.join(','))
+  const unusedOps = [...served].filter(
+    (op) => !called.has(op) && !dynamicOps.has(op) && op !== 'log' && op !== 'ping' && op !== 'rev',
+  )
+  check('no Host op is left without a client caller', unusedOps.length === 0, unusedOps.join(','))
+
+  // --- cleanup ----------------------------------------------------------
+  await fsp.rm(base, { recursive: true, force: true }).catch(() => {})
+
+  console.log('')
+  console.log(`${passed} passed, ${failures.length} failed`)
+  if (failures.length) {
+    for (const failure of failures) console.log(' - ' + failure)
+    process.exit(1)
+  }
+}
+
+main().catch((error) => {
+  console.error('HOST TEST THREW:', error && error.stack ? error.stack : error)
+  process.exit(1)
+})

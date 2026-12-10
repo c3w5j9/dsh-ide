@@ -1004,3 +1004,156 @@ Remove-Item $p
 
 
 
+
+## 17. 0.5.0 修复对照（2026-12-10）
+
+本节是 0.1.1 基线审计在 0.5.0 之后的状态。第 7 章的表格保留作历史记录，**以本节为准**。
+
+### 17.1 缺陷表状态
+
+| ID | 位置 | 0.4.0 | 0.5.0 处理 |
+| --- | --- | --- | --- |
+| C1 | `scrollerChain()` 死循环 | 已修 | — |
+| C2 | minimap 双 `onPointerMove` | 已修 | — |
+| C3 | 截断文件可保存 | 已修 | 另补：`saveTab` 在写回前检查 `truncated`，提示文案走词表 |
+| C4 | 超 2 万行不可见 | 已修（`plainMode`） | — |
+| C5 | rev 轮询自动 reload | 已修 | 轮询降频 5s → 20s，且隐藏页跳过 |
+| C6 | 搜索无防抖 | 已修（220 ms） | 另加：Host 侧 3 秒时间预算 + `timedOut` 反馈 |
+| C7 | `openIde` 清空标签 | 保留（同工作区不再清） | — |
+| C8 | 每次渲染 4 次 O(n) 扫描 | 未动 | 结构性重构，见 §17.4 |
+| C9 | minimap 缓存 key 含长度 | 未动 | 同上 |
+| C10 | `updateCaret` 全量 split | 未动 | 同上 |
+| C11 | chip 样式 1s 常驻轮询 | 未动 | 2.5s + `document.hidden` 跳过 |
+| C12 | 恢复逻辑 14×700ms 重试 | 保留（恢复路径本身有效） | — |
+| C13 | 24MB 图 base64 塞进 data URL | 未动 | `/blob` → `/raw`，`<img src>` 直连，带版本号做缓存键 |
+| C14 | 预览静默截断 4000 行 | 未动 | 保留，已在 DETAIL 的限制里写明 |
+| C15 | 文案硬编码、`en.json` 只有 meta | 未动 | **已修**：151 条文案进 `STRINGS.zh/en`，`t()` 支持占位，冒烟测试校验键对齐 |
+| C16 | `--dide-label-2` 重复声明 | 保留 | — |
+| C17 | 空规则 `.dide-icon-btn-down{}` | 保留 | 该 class 现在承载 `dide-find-next` 语义，规则可后续补 |
+| C18 | `button[title^="上一个"]` 依赖中文 | 未动 | **已修**：改用 `.dide-find-prev/.dide-find-next` |
+| C19 | 渲染期改模块变量 `currentTheme` | 保留 | — |
+| C20 | `String(child.className)` 在 SVG 上是 `SVGAnimatedString` | 保留 | — |
+| C21 | `measureLayout` 的 `[aria-label^="IDE 模式"]` | 未动 | **已修**：按钮加 `data-dide-toggle`，选择器改为属性 hook |
+| C22 | `probeHeader` 定时器未随 dispose 清理 | 保留（仅 DEBUG 生效） | — |
+| C23 | `window.__dshIde` 挂上不摘除 | 保留 | — |
+| C24 | 注入的 `<style>` 不随 dispose 移除 | 保留（有 id 去重） | — |
+| C25 | 树无新建/重命名/删除 | 0.3.0 已补 | — |
+| C26 | SVG 当图片打开，无法编辑源码 | 保留 | — |
+
+### 17.2 安全模型：从「客户端自证」到「Host 解析」
+
+0.1.1 审计的结论是「路径围栏由客户端自证，属于能跑、能演示、不宜长期维护」。0.5.0 换成 Host 侧解析：
+
+| 项 | 0.4.0 | 0.5.0 |
+| --- | --- | --- |
+| 作用域来源 | 客户端 `root` 参数，不传即全盘 | `wsid` → `root`（须等于已登记工作区 / 会话 cwd）→ `sid` |
+| 不带作用域的请求 | 回落到 `process.cwd()` 并放行 | 403 `workspace scope required` |
+| 符号链接 / junction | 只比字符串前缀，链接可穿墙 | 根与目标都 `realpath` 后比较 |
+| `/stat` | 无任何围栏 | 与其他读操作同一套 `guardPath` |
+| `/debug` `/logs` | 对外暴露 clientModules 图与宿主临时路径 | 删除（404） |
+| `write` | 直接 `writeFile`，中断即截断 | 临时文件 + rename，失败清理 |
+| 版本检测 | `mtime:size` | `mtime:size:inode` |
+| 正则搜索 | 直接 `new RegExp(query)` 逐行 test | 长度 ≤200、拒绝嵌套量词、单行 4KB、总预算 3s |
+| `isLoopbackHost` | `127.0.0.1:57579` 判为非环回 | 正确剥离端口，含 `::ffff:127.0.0.1` |
+
+证据方式：`scripts/host-test.cjs` 用真实临时目录 + junction 复现，63 个用例全绿；0.5.0 前的手工验证记录见第 13 章。
+
+### 17.3 数据通路变更
+
+| 端点 | 变更 |
+| --- | --- |
+| `/browse` | 新增。目录选择器专用，只列目录，不返回内容与大小 |
+| `/raw` | 新增。二进制直出，替代 `/blob` 的 base64 包装 |
+| `/stats` | 新增。批量版本探测（≤64 路径），替代逐标签 `/stat` |
+| `/blob` | 删除 |
+| `/debug` `/logs` | 删除 |
+| `/log` | 保留，单行 8KB、文件 512KB 轮转 |
+
+### 17.4 结构性欠账（0.5.0 时的状态，已在 0.6.0 处理，见 §18）
+
+这四条 0.5.0 时仍未动，0.6.0 全部落地：
+
+1. **`client.js` 单文件**（4700 行）→ 拆成 `src/` 29 段 + 构建层。
+2. **编辑器渲染成本**（C8/C9/C10）→ 派生值 memo 化、命中按行分桶、行元素缓存、caret 增量、minimap 节流。
+3. **右侧会话靠搬 DOM** → 重挂识别 + MutationObserver 驱动。
+4. **删除不可撤销** → 工作区内回收站 + 30 秒撤销。
+
+### 17.5 验证命令
+
+```bash
+npm run build       # 拼接 src/ → client.js，并校验分段 @needs
+npm test            # build --check + 客户端冒烟（槽位/i18n）+ Host 回归（围栏/原子写/回收站/搜索）
+node --check index.js
+```
+
+`npm test` 的输出里，Host 回归会打印 `63 passed, 0 failed`，客户端冒烟会打印 `i18n keys = 151 used = 148` 与 `i18n OK; unused keys = none`。
+
+## 18. 0.6.0：四条结构性欠账的落地（2026-12-10）
+
+### 18.1 拆文件与构建层
+
+`client.js` 从 5159 行拆成 `src/` 29 段，`scripts/build.mjs` 按 `src/manifest.json` 拼回单文件。构建层不是打包器：没有 import/export，段与段仍在同一个 factory 作用域里，产物就是 DSH 唯一加载的那个文件。
+
+它换来的是**可校验的依赖声明**：每段头部的 `// @needs` 列出它从前序段读到的 `const/let/class` 绑定，构建时逐段核对——
+
+- 段里读了某个绑定却没写进 @needs → 失败；
+- @needs 写了但段里没读 → 失败；
+- 读到的绑定其实还没被任何前序段声明（真正的 TDZ 崩溃） → 失败。
+
+函数声明不计入：同一 factory 作用域内它们被提升，位置无关（原代码本来就依赖这一点，例如 `scopeFields` 调用后面才声明的 `resolveSessionId`）。判断「是否在 factory 顶层」用缩进：4 空格且非注释才算，函数体内的引用不算——那里读后声明的 const 不会崩，因为函数体在全量求值之后才跑。
+
+拆分本身是机械的：切分完成后立即重建，产物与拆分前**逐行比对 0 差异**，证明没有搬运损耗。
+
+| 分段 | 行数（拆分时） |
+| --- | --- |
+| 01-i18n | 346 |
+| 21-editorpane | 830 |
+| 28-css | 476 |
+| 20-treeview | 373 |
+| 10-workspaces | 285 |
+| 27-popups | 273 |
+| 25-status / 23-minimap | 259 / 253 |
+| 其余 21 段 | 5–224 |
+
+### 18.2 编辑器渲染（C8/C9/C10）
+
+| 项 | 之前 | 现在 |
+| --- | --- | --- |
+| 行数组 / 行首偏移 / 最长行 / plain 判定 | 每次渲染重算 | 一次 `useMemo`（依赖 text） |
+| 命中高亮 | 每渲染一行 `matches.filter` 全量 → O(行×命中) | 先按行分桶一次，再按行取桶 |
+| 行元素 | 每键全量重建 | 按行文本缓存元素数组（上限 3 万） |
+| caret 行列 | `text.slice(0,at).split('\n')`，每次 keyup/click/select | 字符码扫描、无分配，文本不变时从上次偏移续扫 |
+| minimap | 每键重排最多 8000 行 | 280 ms 停顿后一次 |
+| 命中计算 | 每键全量扫描（即使 find 关闭） | `useMemo`，query 为空直接跳过 |
+
+行缓存的关键副作用：改一行时其余行返回**同一批元素引用**，React 对这些子树直接 bail out，不再重建 1.5 万个 token span。
+
+未做（明确记录）：虚拟滚动。20000 行仍会创建 20000 个行容器，只是不再每键重建。真正的上限要等虚拟化。
+
+### 18.3 会话搬迁
+
+| 项 | 之前 | 现在 |
+| --- | --- | --- |
+| 触发 | 400 ms 轮询 | MutationObserver（childList，120 ms 防抖）+ 1 s 兜底 |
+| DSH 重挂后 | 旧节点留在面板里，`slot.contains(node)` 仍为真 → 不 detach 也不 attach，面板里是陈旧副本 | 检测到 `querySelector(selector) !== entry.node` 即判定重挂，丢弃旧节点并接收新节点 |
+| 副作用控制 | — | observer 只看 childList；sweep 幂等，搬完即无变更，不会自激 |
+
+### 18.4 删除可撤销
+
+| 项 | 之前 | 现在 |
+| --- | --- | --- |
+| 端点 | `POST /remove`（rmdir/unlink） | 下线；`/trash` `/restore` `/purge` |
+| 实现 | 直接删 | 移到 `<root>/.dsh-ide-trash/<id>/payload`，同卷 rename，保留字节与 inode；`meta.json` 记原路径 |
+| 撤销 | 无 | 状态栏 30 秒撤销按钮 → `/restore`（原位置已占用则 409） |
+| 边界 | 只能删空目录 | 文件与目录都可以；回收站保留最近 200 项 |
+| id 校验 | — | 正则白名单 `^\d{8}-\d{6}-[a-z0-9]{4}$`，穿越型 id 直接 400 |
+| 可见性 | — | `.dsh-ide-trash` 从不进树、不进搜索（`hidden=1` 也不列） |
+
+顺带修正：`hidden=1` 以前会连 `node_modules`/`.git` 一起列出来，现在「跳过目录」与「隐藏文件」分开——前者永远跳过，后者按开关走。
+
+### 18.5 仍然开放
+
+1. **`21-editorpane.js` 仍是 830 行单函数**（`EditorPane`）。继续拆需要先把它内部的 minimap/find/status 子逻辑提成独立组件，属于行为重构，不适合和本轮的性能改动混在一起。
+2. **没有虚拟滚动**：2 万行文件的首次渲染仍要建 2 万个行容器；每键重建的问题已解决，首屏成本没有。
+3. **仍是隐式共享作用域**：分段 + `@needs` 校验只保证声明顺序，不是真正的模块隔离；要真隔离得引入 ESM 打包器，`client.js` 仍可以是产物。
+4. **右侧会话仍是搬 DOM**：重挂识别让它不再留陈旧副本，但「把节点搬到另一个容器」这个手段本身没变。
