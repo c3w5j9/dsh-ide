@@ -46,6 +46,39 @@
       return hidden && hidden.textContent ? hidden.textContent.trim() : ''
     }
 
+    // The review panel (the app's own diff tab) lists files relative to the
+    // session cwd, so a relative entry is resolved against the cwd the Host
+    // reports for this session - not against whatever folder the IDE has open.
+    let reviewCwd = ''
+
+    async function resolveSessionRelativePath(raw) {
+      if (!raw) return ''
+      if (ABSOLUTE_PATH.test(raw)) return raw
+      const root = reviewCwd || uiStore.get().root || ''
+      if (!root) return raw
+      const separator = root.includes('\\') ? '\\' : '/'
+      const rest = raw.replace(/^(?:\.?[\\/])+/, '').replace(/[\\/]+/g, separator)
+      return root.replace(/[\\/]+$/, '') + separator + rest
+    }
+
+    async function reviewFilePath(node) {
+      if (!node) return ''
+      // The diff header keeps the current file on its selector button.
+      const panel = node.closest ? node.closest('[data-changes-review]') : null
+      const selector = (panel && panel.querySelector('[data-review-file]')) || (node.closest && node.closest('[data-review-file]'))
+      const raw = selector ? selector.getAttribute('data-review-file') : ''
+      if (!raw) return ''
+      if (!reviewCwd) {
+        try {
+          const info = await get('session', { sessionId: uiStore.get().sessionId || '' })
+          reviewCwd = String((info && info.cwd) || '') || uiStore.get().root || ''
+        } catch {
+          reviewCwd = uiStore.get().root || ''
+        }
+      }
+      return resolveSessionRelativePath(raw)
+    }
+
     function ChatPane({ contentRef, composerRef }) {
       const paneRef = React.useRef(null)
       React.useEffect(() => {

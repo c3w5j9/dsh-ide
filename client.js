@@ -4589,6 +4589,39 @@ window.__ModuleLoader__.load({
       return hidden && hidden.textContent ? hidden.textContent.trim() : ''
     }
 
+    // The review panel (the app's own diff tab) lists files relative to the
+    // session cwd, so a relative entry is resolved against the cwd the Host
+    // reports for this session - not against whatever folder the IDE has open.
+    let reviewCwd = ''
+
+    async function resolveSessionRelativePath(raw) {
+      if (!raw) return ''
+      if (ABSOLUTE_PATH.test(raw)) return raw
+      const root = reviewCwd || uiStore.get().root || ''
+      if (!root) return raw
+      const separator = root.includes('\\') ? '\\' : '/'
+      const rest = raw.replace(/^(?:\.?[\\/])+/, '').replace(/[\\/]+/g, separator)
+      return root.replace(/[\\/]+$/, '') + separator + rest
+    }
+
+    async function reviewFilePath(node) {
+      if (!node) return ''
+      // The diff header keeps the current file on its selector button.
+      const panel = node.closest ? node.closest('[data-changes-review]') : null
+      const selector = (panel && panel.querySelector('[data-review-file]')) || (node.closest && node.closest('[data-review-file]'))
+      const raw = selector ? selector.getAttribute('data-review-file') : ''
+      if (!raw) return ''
+      if (!reviewCwd) {
+        try {
+          const info = await get('session', { sessionId: uiStore.get().sessionId || '' })
+          reviewCwd = String((info && info.cwd) || '') || uiStore.get().root || ''
+        } catch {
+          reviewCwd = uiStore.get().root || ''
+        }
+      }
+      return resolveSessionRelativePath(raw)
+    }
+
     function ChatPane({ contentRef, composerRef }) {
       const paneRef = React.useRef(null)
       React.useEffect(() => {
@@ -5359,6 +5392,29 @@ window.__ModuleLoader__.load({
         }, 1500)
         return () => window.clearInterval(timer)
       }, [])
+
+      // The diff tab lives outside our panes, so this one listens on the document.
+      // Its file-name button must keep opening the switch menu; what is taken over
+      // is the header's "open file" tool, plus Ctrl/Cmd+click on the name itself.
+      React.useEffect(() => {
+        if (!ui.open) return undefined
+        const onClick = (event) => {
+          if (event.button !== 0) return
+          const target = event.target
+          if (!target || typeof target.closest !== 'function') return
+          const tool = target.closest('[data-review-tool="open-file"]')
+          const selector = target.closest('[data-review-file]')
+          const modified = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+          if (!tool && !(selector && modified)) return
+          event.preventDefault()
+          event.stopPropagation()
+          void reviewFilePath(tool || selector).then((path) => {
+            if (path) void openPathFromSession(path)
+          })
+        }
+        document.addEventListener('click', onClick, true)
+        return () => document.removeEventListener('click', onClick, true)
+      }, [ui.open])
 
       React.useEffect(() => {
         if (!ui.open || !DEBUG) return undefined

@@ -204,6 +204,29 @@
         return () => window.clearInterval(timer)
       }, [])
 
+      // The diff tab lives outside our panes, so this one listens on the document.
+      // Its file-name button must keep opening the switch menu; what is taken over
+      // is the header's "open file" tool, plus Ctrl/Cmd+click on the name itself.
+      React.useEffect(() => {
+        if (!ui.open) return undefined
+        const onClick = (event) => {
+          if (event.button !== 0) return
+          const target = event.target
+          if (!target || typeof target.closest !== 'function') return
+          const tool = target.closest('[data-review-tool="open-file"]')
+          const selector = target.closest('[data-review-file]')
+          const modified = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+          if (!tool && !(selector && modified)) return
+          event.preventDefault()
+          event.stopPropagation()
+          void reviewFilePath(tool || selector).then((path) => {
+            if (path) void openPathFromSession(path)
+          })
+        }
+        document.addEventListener('click', onClick, true)
+        return () => document.removeEventListener('click', onClick, true)
+      }, [ui.open])
+
       React.useEffect(() => {
         if (!ui.open || !DEBUG) return undefined
         const timer = window.setTimeout(measureLayout, 1500)
