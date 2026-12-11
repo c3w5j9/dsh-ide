@@ -45,6 +45,19 @@
       return parts
     }
 
+    // scrollHeight/clientHeight force a layout flush; the scroll path writes the
+    // layers' scrollTop right before asking for them, so the box is cached briefly.
+    const scrollBoxCache = new WeakMap()
+
+    function scrollBox(node) {
+      const at = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
+      const cached = scrollBoxCache.get(node)
+      if (cached && at - cached.at < 300) return cached
+      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight, at: at }
+      scrollBoxCache.set(node, next)
+      return next
+    }
+
     // Thin overlay scrollbar. Position comes from the textarea's own scroll
     // event and is written straight to the DOM inside one rAF, so the thumb
     // tracks the native scroll frame for frame instead of sampling it on a timer.
@@ -713,13 +726,15 @@
             : h(
                 'div',
                 { className: 'dide-edit-wrap' },
-                h(LineGutter, {
-                  targetRef: textareaRef,
-                  gutterRef: gutterRef,
-                  lineCount: lineCount,
-                  plain: plainMode,
-                  resetKey: tab ? tab.path : '',
-                }),
+                h(
+                  'div',
+                  { className: 'dide-gutter', ref: gutterRef },
+                  plainMode
+                    ? null
+                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
+                        h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
+                      ),
+                ),
                 plainMode
                   ? null
                   : h(
@@ -774,13 +789,15 @@
                 h(
                   'div',
                   { className: 'dide-code' },
-                  h(CodeHighlight, {
-                    targetRef: textareaRef,
-                    layerRef: highlightRef,
-                    doc: doc,
-                    renderLine: renderLine,
-                    resetKey: tab ? tab.path : '',
-                  }),
+                  h(
+                    'pre',
+                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
+                    plainMode
+                      ? tab.text
+                      : lines.slice(0, 20000).map((line, index) =>
+                          h('div', { key: index, className: 'dide-hl-line' }, renderLine(line, index)),
+                        ),
+                  ),
                   h('textarea', {
                     ref: textareaRef,
                     className: 'dide-textarea',
@@ -792,9 +809,13 @@
                     onScroll: (event) => {
                       const node = event.target
                       if (tab) editorScroll.set(tab.path, { top: node.scrollTop, left: node.scrollLeft })
-                      // The paint layers track this scroll with their own passive
-                      // listener and a transform; writing their scrollTop here would
-                      // repaint two more scroll boxes every frame.
+                      // The gutter and the paint layer do not scroll themselves; they
+                      // are moved to the textarea's offset.
+                      if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+                      if (highlightRef.current) {
+                        highlightRef.current.scrollTop = node.scrollTop
+                        highlightRef.current.scrollLeft = node.scrollLeft
+                      }
                       syncMinimap(node)
                     },
                     onSelect: (event) => updateCaret(event.target, tab.text),

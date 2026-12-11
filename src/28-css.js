@@ -190,10 +190,7 @@
 .dide-gutter{flex:none;position:relative;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
-.dide-gutter-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px}
-/* The canvas is as tall as the document so the gutter scrolls in step with the
-   textarea; only the rows inside the viewport are mounted. */
-.dide-gutter-canvas{position:relative;contain:layout style}
+.dide-gutter-line{height:20px}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
@@ -201,9 +198,7 @@
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
-.dide-hl-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px;white-space:pre}
-/* Same shape as the gutter: document-tall canvas, viewport-tall mounted window. */
-.dide-hl-canvas{position:relative;contain:layout style}
+.dide-hl-line{height:20px;white-space:pre}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}

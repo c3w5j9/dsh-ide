@@ -111,13 +111,8 @@
   },
   {
     "name": "21-editorpane",
-    "lines": 906,
-    "bytes": 40395
-  },
-  {
-    "name": "21b-codelayers",
-    "lines": 300,
-    "bytes": 11404
+    "lines": 927,
+    "bytes": 41539
   },
   {
     "name": "22-welcome",
@@ -151,8 +146,8 @@
   },
   {
     "name": "28-css",
-    "lines": 545,
-    "bytes": 40589
+    "lines": 540,
+    "bytes": 40134
   },
   {
     "name": "29-apply",
