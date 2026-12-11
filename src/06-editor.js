@@ -123,7 +123,15 @@
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
           setMessage(data.truncated ? t('msg.docxTruncated') : '')
         } catch (error) {
-          setMessage(t('msg.docxFailed', { name: nameOf(path), error: error.message }))
+          // The op itself is new: a Host that predates 0.7.0 answers 404
+          // "unknown op docx", and "重启 DSH" is the whole fix - say so instead
+          // of echoing the endpoint error.
+          const detail = String((error && error.message) || '')
+          setMessage(
+            /unknown op|HTTP 404/i.test(detail)
+              ? t('msg.docxNeedsRestart')
+              : t('msg.docxFailed', { name: nameOf(path), error: detail }),
+          )
         }
         return
       }

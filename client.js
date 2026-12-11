@@ -171,6 +171,7 @@ window.__ModuleLoader__.load({
         'msg.legacyDoc': '{name} 是旧版二进制格式，无法预览（仅 .docx 可预览）',
         'msg.pdfTooLarge': 'PDF 过大（{size}MB），超过 24MB 上限',
         'msg.docxFailed': '无法预览 {name}：{error}',
+        'msg.docxNeedsRestart': '宿主还是旧版本，没有 .docx 预览接口：重启 DSH 后生效',
         'msg.docxTruncated': '文档很长，只显示了前面一部分',
         'msg.openFailed': '打开失败：{error}',
         'msg.imageFailed': '打开图片失败：{error}',
@@ -338,6 +339,7 @@ window.__ModuleLoader__.load({
         'msg.legacyDoc': '{name} uses the old binary format and cannot be previewed (only .docx)',
         'msg.pdfTooLarge': 'PDF too large ({size}MB); the cap is 24MB',
         'msg.docxFailed': 'Cannot preview {name}: {error}',
+        'msg.docxNeedsRestart': 'This Host predates the .docx endpoint: restart DSH and it will work',
         'msg.docxTruncated': 'Long document; only the first part is shown',
         'msg.openFailed': 'Open failed: {error}',
         'msg.imageFailed': 'Opening the image failed: {error}',
@@ -795,7 +797,15 @@ window.__ModuleLoader__.load({
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
           setMessage(data.truncated ? t('msg.docxTruncated') : '')
         } catch (error) {
-          setMessage(t('msg.docxFailed', { name: nameOf(path), error: error.message }))
+          // The op itself is new: a Host that predates 0.7.0 answers 404
+          // "unknown op docx", and "重启 DSH" is the whole fix - say so instead
+          // of echoing the endpoint error.
+          const detail = String((error && error.message) || '')
+          setMessage(
+            /unknown op|HTTP 404/i.test(detail)
+              ? t('msg.docxNeedsRestart')
+              : t('msg.docxFailed', { name: nameOf(path), error: detail }),
+          )
         }
         return
       }
