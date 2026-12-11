@@ -44,6 +44,7 @@
           text,
           saved: text,
           version: data.version,
+          encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
           loaded: data.loaded || text.length,
           bytes: data.bytes || 0,

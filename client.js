@@ -109,6 +109,7 @@ window.__ModuleLoader__.load({
         'banner.keep': '保留当前内容',
         'banner.plainMode': '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）',
         'banner.truncated': '文件共 {total}MB，仅加载前 {loaded}MB（只读预览）',
+        'banner.encoding': '{encoding} 编码：已按该编码解码显示；写回会改变文件编码，因此本标签只读',
         'banner.renderError': 'IDE 渲染出错：{message}',
         'status.caret': '行 {line}，列 {col}',
         'status.lines': '共 {count} 行',
@@ -202,6 +203,8 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title}（未拿到工作区 id，会话未切换）',
         'msg.locateFailed': '无法在 IDE 中定位：{path}',
         'msg.truncatedLocked': '{name} 只读取了前 {loaded}MB，已禁止写回',
+        'msg.encodingDetected': '检测到 {encoding} 编码，已按该编码解码显示（只读）',
+        'msg.encodingReadOnly': '该文件是 {encoding} 编码，保存会改变编码，已禁止写入',
         'msg.staleWarn': '{name} 在磁盘上已被改动，再次保存将覆盖',
         'msg.saveFailed': '保存失败：{error}',
         'msg.searchFailed': '搜索失败：{error}',
@@ -283,6 +286,7 @@ window.__ModuleLoader__.load({
         'banner.keep': 'Keep my version',
         'banner.plainMode': 'Large file: per-line highlighting is off to stay responsive (editing and saving still work)',
         'banner.truncated': '{total}MB total, first {loaded}MB loaded (read-only preview)',
+        'banner.encoding': 'Encoding: {encoding} — decoded for display. Saving would re-encode the file, so this tab is read-only.',
         'banner.renderError': 'IDE render failed: {message}',
         'status.caret': 'Ln {line}, Col {col}',
         'status.lines': '{count} lines',
@@ -376,6 +380,8 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title} (no workspace id, so the session did not move)',
         'msg.locateFailed': 'Cannot locate this file in the IDE: {path}',
         'msg.truncatedLocked': '{name} only loaded its first {loaded}MB, so writing back is disabled',
+        'msg.encodingDetected': 'Detected {encoding}; decoded for display (read-only)',
+        'msg.encodingReadOnly': 'This file is {encoding}; saving would change its encoding, so writing is disabled',
         'msg.staleWarn': '{name} changed on disk; saving again overwrites it',
         'msg.saveFailed': 'Save failed: {error}',
         'msg.searchFailed': 'Search failed: {error}',
@@ -730,6 +736,13 @@ window.__ModuleLoader__.load({
       return isTextTab(tab) && TABLE_TEXT_EXTS.has(tab.ext)
     }
 
+    // A tab may hold text the editor is not allowed to write back: only the head
+    // of a huge file, or a file decoded from GBK/UTF-16.
+    function isWritable(tab) {
+      if (!tab || tab.truncated) return false
+      return !tab.encoding || tab.encoding === 'utf-8'
+    }
+
     function tabIcon(tab) {
       if (!tab) return 'file'
       if (tab.kind === 'image') return 'image'
@@ -903,6 +916,9 @@ window.__ModuleLoader__.load({
           text: data.text,
           saved: data.text,
           version: data.version,
+          // The Host reports what it decoded with. Anything but UTF-8 stays
+          // read-only: writing it back would silently re-encode the file.
+          encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
           loaded: data.loaded || (data.text ? data.text.length : 0),
           bytes: data.bytes || 0,
@@ -911,7 +927,13 @@ window.__ModuleLoader__.load({
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-        setMessage(data.truncated ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) }) : '')
+        setMessage(
+          data.truncated
+            ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
+            : data.encoding && data.encoding !== 'utf-8'
+              ? t('msg.encodingDetected', { encoding: data.encoding })
+              : '',
+        )
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
       }
@@ -970,6 +992,12 @@ window.__ModuleLoader__.load({
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
         setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
+        return
+      }
+      // A GBK/UTF-16 file was decoded for display; writing UTF-8 back would
+      // change the file's encoding behind the user's back.
+      if (tab.encoding && tab.encoding !== 'utf-8') {
+        setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
         return
       }
       uiStore.set({ busy: true })
@@ -1748,6 +1776,7 @@ window.__ModuleLoader__.load({
           text,
           saved: text,
           version: data.version,
+          encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
           loaded: data.loaded || text.length,
           bytes: data.bytes || 0,
@@ -3878,7 +3907,7 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: 'search' }),
                 )
               : null,
-            tab && isTextTab(tab) && !tab.truncated
+            tab && isTextTab(tab) && isWritable(tab)
               ? h(
                   'button',
                   {
@@ -4013,7 +4042,7 @@ window.__ModuleLoader__.load({
                     className: 'dide-textarea',
                     spellCheck: false,
                     wrap: 'off',
-                    readOnly: Boolean(tab.truncated),
+                    readOnly: !isWritable(tab),
                     value: tab.text,
                     onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
                     onScroll: (event) => {
@@ -4118,6 +4147,9 @@ window.__ModuleLoader__.load({
               { className: 'dide-banner' },
               t('banner.truncated', { total: (tab.bytes / 1048576).toFixed(1), loaded: (tab.loaded / 1048576).toFixed(1) }),
             )
+          : null,
+        tab && tab.encoding && tab.encoding !== 'utf-8' && isTextTab(tab)
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.encoding', { encoding: tab.encoding }))
           : null,
       )
     }
@@ -4746,7 +4778,12 @@ window.__ModuleLoader__.load({
                 t('status.chars', { count: text.length }),
                 caret.sel ? t('status.selected', { value: caret.sel }) : '',
               ].filter(Boolean),
-              right: [langName(tab.path), 'UTF-8', t('status.indent'), build.rev ? 'rev ' + build.rev : ''].filter(Boolean),
+              right: [
+                langName(tab.path),
+                String(tab.encoding || 'utf-8').toUpperCase(),
+                t('status.indent'),
+                build.rev ? 'rev ' + build.rev : '',
+              ].filter(Boolean),
             }
           : {
               left: [tab.name],

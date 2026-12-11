@@ -438,6 +438,53 @@ async function listDirs(dir) {
   return entries
 }
 
+// Chinese exports (Alipay / WeChat / bank statements) are still mostly GBK, and a
+// UTF-8 decode of those bytes produces replacement characters instead of text.
+// Decode strictly, fall back once, and report which encoding won: the renderer
+// needs it to explain why such a file is read-only.
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
+const GBK_STRICT = new TextDecoder('gb18030', { fatal: true })
+
+function decodeText(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return { text: buffer.toString('utf8', 3), encoding: 'utf-8', binary: false }
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return { text: buffer.toString('utf16le', 2), encoding: 'utf-16le', binary: false }
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    const swapped = Buffer.from(buffer.subarray(2))
+    swapped.swap16()
+    return { text: swapped.toString('utf16le'), encoding: 'utf-16be', binary: false }
+  }
+  // A NUL in the head usually means binary - except a BOM-less UTF-16LE file,
+  // whose NULs sit in every second byte.
+  if (buffer.subarray(0, 4096).includes(0)) {
+    const probe = buffer.subarray(0, Math.min(buffer.length, 8192))
+    let odd = 0
+    let even = 0
+    for (let index = 0; index < probe.length; index += 1) {
+      if (probe[index] !== 0) continue
+      if (index % 2) odd += 1
+      else even += 1
+    }
+    if (odd > probe.length / 4 && even < probe.length / 20) {
+      return { text: buffer.toString('utf16le'), encoding: 'utf-16le', binary: false }
+    }
+    return { text: '', encoding: '', binary: true }
+  }
+  try {
+    return { text: UTF8_STRICT.decode(buffer), encoding: 'utf-8', binary: false }
+  } catch {
+    try {
+      return { text: GBK_STRICT.decode(buffer), encoding: 'gb18030', binary: false }
+    } catch {
+      // Neither UTF-8 nor GBK: treat it as opaque rather than showing garbage.
+      return { text: '', encoding: '', binary: true }
+    }
+  }
+}
+
 async function readFile(file) {
   const stat = await fsp.stat(file)
   if (stat.isDirectory()) throw new HttpError(400, 'is a directory')
@@ -447,13 +494,14 @@ async function readFile(file) {
       const buffer = Buffer.alloc(MAX_READ_BYTES)
       const { bytesRead } = await handle.read(buffer, 0, MAX_READ_BYTES, 0)
       const slice = buffer.subarray(0, bytesRead)
-      const binary = slice.subarray(0, 4096).includes(0)
+      const decoded = decodeText(slice)
       return {
         path: file,
-        text: binary ? '' : slice.toString('utf8'),
+        text: decoded.text,
+        encoding: decoded.encoding,
         version: versionOf(stat),
         truncated: true,
-        binary,
+        binary: decoded.binary,
         bytes: stat.size,
         loaded: bytesRead,
       }
@@ -462,13 +510,14 @@ async function readFile(file) {
     }
   }
   const buffer = await fsp.readFile(file)
-  const binary = buffer.subarray(0, 4096).includes(0)
+  const decoded = decodeText(buffer)
   return {
     path: file,
-    text: binary ? '' : buffer.toString('utf8'),
+    text: decoded.text,
+    encoding: decoded.encoding,
     version: versionOf(stat),
     truncated: false,
-    binary,
+    binary: decoded.binary,
     bytes: stat.size,
     loaded: buffer.length,
   }
@@ -1324,13 +1373,15 @@ async function searchIn(root, query, limit, options) {
       if (match(relative)) results.push({ path: file, line: 0, text: relative })
       continue
     }
-    let content
+    let decoded
     try {
-      content = await fsp.readFile(file, 'utf8')
+      // Same decoder as the editor, so a GBK export is searchable by its real text.
+      decoded = decodeText(await fsp.readFile(file))
     } catch {
       continue
     }
-    if (content.includes('\u0000')) continue
+    if (decoded.binary) continue
+    const content = decoded.text
     const lines = content.split('\n')
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index]

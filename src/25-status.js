@@ -200,7 +200,12 @@
                 t('status.chars', { count: text.length }),
                 caret.sel ? t('status.selected', { value: caret.sel }) : '',
               ].filter(Boolean),
-              right: [langName(tab.path), 'UTF-8', t('status.indent'), build.rev ? 'rev ' + build.rev : ''].filter(Boolean),
+              right: [
+                langName(tab.path),
+                String(tab.encoding || 'utf-8').toUpperCase(),
+                t('status.indent'),
+                build.rev ? 'rev ' + build.rev : '',
+              ].filter(Boolean),
             }
           : {
               left: [tab.name],

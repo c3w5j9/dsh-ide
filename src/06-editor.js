@@ -44,6 +44,13 @@
       return isTextTab(tab) && TABLE_TEXT_EXTS.has(tab.ext)
     }
 
+    // A tab may hold text the editor is not allowed to write back: only the head
+    // of a huge file, or a file decoded from GBK/UTF-16.
+    function isWritable(tab) {
+      if (!tab || tab.truncated) return false
+      return !tab.encoding || tab.encoding === 'utf-8'
+    }
+
     function tabIcon(tab) {
       if (!tab) return 'file'
       if (tab.kind === 'image') return 'image'
@@ -217,6 +224,9 @@
           text: data.text,
           saved: data.text,
           version: data.version,
+          // The Host reports what it decoded with. Anything but UTF-8 stays
+          // read-only: writing it back would silently re-encode the file.
+          encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
           loaded: data.loaded || (data.text ? data.text.length : 0),
           bytes: data.bytes || 0,
@@ -225,7 +235,13 @@
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-        setMessage(data.truncated ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) }) : '')
+        setMessage(
+          data.truncated
+            ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
+            : data.encoding && data.encoding !== 'utf-8'
+              ? t('msg.encodingDetected', { encoding: data.encoding })
+              : '',
+        )
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
       }
@@ -284,6 +300,12 @@
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
         setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
+        return
+      }
+      // A GBK/UTF-16 file was decoded for display; writing UTF-8 back would
+      // change the file's encoding behind the user's back.
+      if (tab.encoding && tab.encoding !== 'utf-8') {
+        setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
         return
       }
       uiStore.set({ busy: true })

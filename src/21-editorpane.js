@@ -583,7 +583,7 @@
                   h(Icon, { name: 'search' }),
                 )
               : null,
-            tab && isTextTab(tab) && !tab.truncated
+            tab && isTextTab(tab) && isWritable(tab)
               ? h(
                   'button',
                   {
@@ -718,7 +718,7 @@
                     className: 'dide-textarea',
                     spellCheck: false,
                     wrap: 'off',
-                    readOnly: Boolean(tab.truncated),
+                    readOnly: !isWritable(tab),
                     value: tab.text,
                     onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
                     onScroll: (event) => {
@@ -823,6 +823,9 @@
               { className: 'dide-banner' },
               t('banner.truncated', { total: (tab.bytes / 1048576).toFixed(1), loaded: (tab.loaded / 1048576).toFixed(1) }),
             )
+          : null,
+        tab && tab.encoding && tab.encoding !== 'utf-8' && isTextTab(tab)
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.encoding', { encoding: tab.encoding }))
           : null,
       )
     }

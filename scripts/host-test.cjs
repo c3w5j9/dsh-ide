@@ -329,6 +329,38 @@ async function main() {
   const rawImage = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'README.md') } })
   check('raw serves bytes with a content type', rawImage.status === 200 && String(rawImage.headers['content-type']).length > 0, rawImage.raw.slice(0, 120))
 
+  // --- encodings --------------------------------------------------------
+  // Alipay and WeChat exports are GBK; decoding them as UTF-8 is what turned a
+  // statement into replacement characters.
+  const gbkPath = path.join(workspace, 'gbk.csv')
+  await fsp.writeFile(gbkPath, Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x31, 0x0a]))
+  const gbk = await call('file', { query: { sid: 'sess-1', path: gbkPath } })
+  check('GBK text is decoded, not mangled', gbk.status === 200 && gbk.body.text.startsWith('中文'), JSON.stringify(gbk.body && gbk.body.text))
+  check('GBK text reports its encoding', gbk.body && gbk.body.encoding === 'gb18030', gbk.body && gbk.body.encoding)
+
+  const bomPath = path.join(workspace, 'bom.txt')
+  await fsp.writeFile(bomPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('你好', 'utf8')]))
+  const bom = await call('file', { query: { sid: 'sess-1', path: bomPath } })
+  check('a UTF-8 BOM is stripped', bom.status === 200 && bom.body.text === '你好', JSON.stringify(bom.body && bom.body.text))
+
+  const utf16Path = path.join(workspace, 'utf16.txt')
+  await fsp.writeFile(utf16Path, Buffer.from('abc', 'utf16le'))
+  const utf16 = await call('file', { query: { sid: 'sess-1', path: utf16Path } })
+  check('BOM-less UTF-16LE is detected', utf16.status === 200 && utf16.body.text === 'abc', JSON.stringify(utf16.body && utf16.body.text))
+  check('UTF-16 reports its encoding', utf16.body && utf16.body.encoding === 'utf-16le', utf16.body && utf16.body.encoding)
+
+  const binaryPath = path.join(workspace, 'blob.bin')
+  await fsp.writeFile(binaryPath, Buffer.from([0x00, 0x01, 0x02, 0x00, 0xff, 0xfe, 0x00]))
+  const blob = await call('file', { query: { sid: 'sess-1', path: binaryPath } })
+  check('a real binary still reports binary', blob.status === 200 && blob.body.binary === true, blob.raw)
+
+  const gbkSearch = await call('search', { query: { sid: 'sess-1', q: '中文' } })
+  check(
+    'search matches text inside a GBK file',
+    gbkSearch.status === 200 && gbkSearch.body.results.some((hit) => hit.path.endsWith('gbk.csv')),
+    gbkSearch.raw.slice(0, 200),
+  )
+
   // --- documents --------------------------------------------------------
   const doc = await call('docx', { query: { sid: 'sess-1', path: path.join(workspace, 'report.docx') } })
   const blocks = doc.body && Array.isArray(doc.body.blocks) ? doc.body.blocks : []
