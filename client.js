@@ -102,6 +102,8 @@ window.__ModuleLoader__.load({
         'docx.empty': '文档没有可显示的正文',
         'docx.images': '文档含 {count} 个图片/图形，当前只显示文字与表格',
         'docx.truncated': '内容过长，已截断显示',
+        'sheet.empty': '这张表是空的',
+        'sheet.truncated': '工作表过大，已截断显示',
         'banner.stale': '磁盘上的文件已改变（可能是会话里的修改）。',
         'banner.reload': '重新载入',
         'banner.keep': '保留当前内容',
@@ -173,6 +175,10 @@ window.__ModuleLoader__.load({
         'msg.docxFailed': '无法预览 {name}：{error}',
         'msg.docxNeedsRestart': '宿主还是旧版本，没有 .docx 预览接口：重启 DSH 后生效',
         'msg.docxTruncated': '文档很长，只显示了前面一部分',
+        'msg.sheetFailed': '无法预览 {name}：{error}',
+        'msg.sheetNeedsRestart': '宿主还是旧版本，没有表格预览接口：重启 DSH 后生效',
+        'msg.sheetTruncated': '表格较大，只显示了前面一部分',
+        'msg.legacySheet': '{name} 是旧版 .xls 格式，无法预览（.xlsx 才支持）',
         'msg.openFailed': '打开失败：{error}',
         'msg.imageFailed': '打开图片失败：{error}',
         'msg.created': '已创建 {name}',
@@ -270,6 +276,8 @@ window.__ModuleLoader__.load({
         'docx.empty': 'No body text to show',
         'docx.images': 'The document has {count} image(s); only text and tables are drawn',
         'docx.truncated': 'Content truncated for display',
+        'sheet.empty': 'This sheet is empty',
+        'sheet.truncated': 'Sheet truncated for display',
         'banner.stale': 'The file changed on disk (the session may have edited it).',
         'banner.reload': 'Reload',
         'banner.keep': 'Keep my version',
@@ -341,6 +349,10 @@ window.__ModuleLoader__.load({
         'msg.docxFailed': 'Cannot preview {name}: {error}',
         'msg.docxNeedsRestart': 'This Host predates the .docx endpoint: restart DSH and it will work',
         'msg.docxTruncated': 'Long document; only the first part is shown',
+        'msg.sheetFailed': 'Cannot preview {name}: {error}',
+        'msg.sheetNeedsRestart': 'This Host predates the spreadsheet endpoint: restart DSH and it will work',
+        'msg.sheetTruncated': 'Large sheet; only the first part is shown',
+        'msg.legacySheet': '{name} uses the old .xls format and cannot be previewed (only .xlsx)',
         'msg.openFailed': 'Open failed: {error}',
         'msg.imageFailed': 'Opening the image failed: {error}',
         'msg.created': 'Created {name}',
@@ -699,14 +711,33 @@ window.__ModuleLoader__.load({
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
     const PDF_EXTS = new Set(['pdf'])
     const DOCX_EXTS = new Set(['docx'])
+    const SHEET_EXTS = new Set(['xlsx', 'xlsm'])
+    // Delimited text stays a text tab: source in edit mode, grid in preview.
+    const TABLE_TEXT_EXTS = new Set(['csv', 'tsv', 'tab'])
     // Old containers (.doc is OLE, .odt is another XML package): they keep the
     // "binary" notice instead of pretending to be previewable.
-    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'xls', 'xlsx', 'ppt', 'pptx'])
+    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'ppt', 'pptx'])
+    const LEGACY_SHEET_EXTS = new Set(['xls'])
 
     // Only these two kinds have a text body: editing, saving, find and the
     // minimap all hang off this.
     function isTextTab(tab) {
       return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+    }
+
+    // A text tab whose preview is a grid instead of highlighted source.
+    function isTableText(tab) {
+      return isTextTab(tab) && TABLE_TEXT_EXTS.has(tab.ext)
+    }
+
+    function tabIcon(tab) {
+      if (!tab) return 'file'
+      if (tab.kind === 'image') return 'image'
+      if (tab.kind === 'markdown') return 'markdown'
+      if (tab.kind === 'pdf') return 'pdf'
+      if (tab.kind === 'docx') return 'docx'
+      if (tab.kind === 'sheet') return 'sheet'
+      return isTableText(tab) ? 'sheet' : 'file'
     }
 
     async function openFile(path) {
@@ -809,6 +840,37 @@ window.__ModuleLoader__.load({
         }
         return
       }
+      if (SHEET_EXTS.has(ext)) {
+        try {
+          // Same split as .docx: the Host owns the package format, the renderer
+          // gets a grid model with values already formatted (dates, percents,
+          // thousands separators).
+          const data = await get('sheet', { path })
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'sheet',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: data.version,
+            size: data.size,
+            sheets: Array.isArray(data.sheets) ? data.sheets : [],
+            truncated: Boolean(data.truncated),
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(data.truncated ? t('msg.sheetTruncated') : '')
+        } catch (error) {
+          const detail = String((error && error.message) || '')
+          setMessage(
+            /unknown op|HTTP 404/i.test(detail)
+              ? t('msg.sheetNeedsRestart')
+              : t('msg.sheetFailed', { name: nameOf(path), error: detail }),
+          )
+        }
+        return
+      }
       try {
         const data = await get('file', { path })
         if (data.binary) {
@@ -825,9 +887,11 @@ window.__ModuleLoader__.load({
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
           setMessage(
-            LEGACY_DOC_EXTS.has(ext)
-              ? t('msg.legacyDoc', { name: nameOf(path) })
-              : t('msg.binaryHidden', { name: nameOf(path) }),
+            LEGACY_SHEET_EXTS.has(ext)
+              ? t('msg.legacySheet', { name: nameOf(path) })
+              : LEGACY_DOC_EXTS.has(ext)
+                ? t('msg.legacyDoc', { name: nameOf(path) })
+                : t('msg.binaryHidden', { name: nameOf(path) }),
           )
           return
         }
@@ -1666,6 +1730,18 @@ window.__ModuleLoader__.load({
           setMessage(t('msg.reloaded', { name: nameOf(path) }))
           return
         }
+        if (tab && tab.kind === 'sheet') {
+          const data = await get('sheet', { path })
+          patchTab(path, () => ({
+            version: data.version,
+            size: data.size,
+            sheets: Array.isArray(data.sheets) ? data.sheets : [],
+            truncated: Boolean(data.truncated),
+            stale: false,
+          }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
         const data = await get('file', { path })
         const text = data.binary ? '' : data.text
         patchTab(path, () => ({
@@ -1695,7 +1771,12 @@ window.__ModuleLoader__.load({
           .get()
           .tabs.filter(
             (tab) =>
-              tab.version && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'pdf' || tab.kind === 'docx'),
+              tab.version &&
+              (tab.kind === 'text' ||
+                tab.kind === 'markdown' ||
+                tab.kind === 'pdf' ||
+                tab.kind === 'docx' ||
+                tab.kind === 'sheet'),
           )
         if (!tabs.length) return
         let versions
@@ -2154,6 +2235,7 @@ window.__ModuleLoader__.load({
         markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
         pdf: 'M6 3h8l4 4v14H6zM14 3v5h4M8.5 17v-5h1.2a1.3 1.3 0 010 2.6H8.5M12.5 17v-5h1a1.7 1.7 0 010 5z',
         docx: 'M6 3h8l4 4v14H6zM14 3v5h4M8 12.5h8M8 15.5h8M8 18.5h5',
+        sheet: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
       }
       return h(
         'svg',
@@ -2436,6 +2518,305 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ------------------------------------------------------------ spreadsheets */
+
+    const SHEET_ROW_PX = 24
+
+    function columnName(index) {
+      let name = ''
+      let value = index + 1
+      while (value > 0) {
+        const rest = (value - 1) % 26
+        name = String.fromCharCode(65 + rest) + name
+        value = Math.floor((value - 1) / 26)
+      }
+      return name
+    }
+
+    // Text width in a proportional UI font: ~7px per ASCII glyph, ~12px per CJK
+    // one. The cap keeps a long paragraph from pushing every column off screen.
+    function sheetTextWidth(text) {
+      let width = 0
+      for (const char of String(text)) width += char.codePointAt(0) > 0x2e80 ? 12 : 7
+      return width
+    }
+
+    function sheetWidths(rows, cols) {
+      const widths = new Array(cols).fill(56)
+      const limit = Math.min(rows.length, 400)
+      for (let row = 0; row < limit; row += 1) {
+        const line = rows[row]
+        if (!line) continue
+        for (let col = 0; col < cols; col += 1) {
+          const cell = line[col]
+          if (!cell || cell.h) continue
+          const text = typeof cell === 'string' ? cell : cell.v == null ? '' : cell.v
+          if (!text) continue
+          const width = Math.min(380, Math.max(56, sheetTextWidth(text) + 18))
+          if (width > widths[col]) widths[col] = width
+        }
+      }
+      return widths
+    }
+
+    function sheetCell(cell) {
+      if (typeof cell === 'string') return { v: cell }
+      return cell || null
+    }
+
+    // One grid for both readers: .xlsx arrives as a cell model, CSV is parsed in
+    // the renderer into the same shape. Rows are virtualised - a 2000-row sheet
+    // is 48k pixels of table and only the visible window is mounted.
+    function SpreadsheetGrid(props) {
+      const sheet = props.sheet
+      const rows = sheet.rows || []
+      const cols = sheet.cols || 0
+      const widths = sheet.widths && sheet.widths.length === cols ? sheet.widths : sheetWidths(rows, cols)
+      const wrapRef = React.useRef(null)
+      const [win, setWin] = React.useState({ start: 0, end: 60 })
+
+      const measure = () => {
+        const node = wrapRef.current
+        if (!node) return
+        const viewport = node.clientHeight || 600
+        const start = Math.max(0, Math.floor(node.scrollTop / SHEET_ROW_PX) - 6)
+        const end = Math.min(rows.length, start + Math.ceil(viewport / SHEET_ROW_PX) + 12)
+        setWin((current) => (current.start === start && current.end === end ? current : { start: start, end: end }))
+      }
+
+      React.useEffect(() => {
+        measure()
+      }, [sheet, rows.length, cols])
+
+      React.useEffect(() => {
+        const node = wrapRef.current
+        if (!node) return undefined
+        let frame = 0
+        const onScroll = () => {
+          if (frame) return
+          frame = window.requestAnimationFrame(() => {
+            frame = 0
+            measure()
+          })
+        }
+        node.addEventListener('scroll', onScroll, { passive: true })
+        return () => {
+          node.removeEventListener('scroll', onScroll)
+          if (frame) window.cancelAnimationFrame(frame)
+        }
+      }, [rows.length])
+
+      if (!cols || !rows.length) {
+        return h(
+          'div',
+          { className: 'dide-binary' },
+          h(Icon, { name: 'sheet' }),
+          h('div', { className: 'dide-binary-title' }, t('sheet.empty')),
+          h('div', { className: 'dide-binary-sub' }, props.subtitle || ''),
+        )
+      }
+
+      const rowNodes = []
+      if (win.start > 0) {
+        rowNodes.push(
+          h(
+            'tr',
+            { key: 'gap-top', className: 'dide-sheet-gap' },
+            h('td', {
+              colSpan: cols + 1,
+              style: { height: win.start * SHEET_ROW_PX + 'px', padding: 0, border: 0 },
+            }),
+          ),
+        )
+      }
+      for (let row = win.start; row < win.end; row += 1) {
+        const line = rows[row] || []
+        const cells = []
+        for (let col = 0; col < cols; col += 1) {
+          const cell = sheetCell(line[col])
+          // A covered cell of a merged range is dropped, not drawn empty: the
+          // span on the anchor already occupies this slot.
+          if (cell && cell.h) continue
+          const style = {}
+          if (cell && cell.bg) style.background = '#' + cell.bg
+          if (cell && cell.b) style.fontWeight = 600
+          if (cell && cell.i) style.fontStyle = 'italic'
+          const numeric = cell && cell.t === 'n'
+          const align = cell && cell.al ? (cell.al === 'c' ? 'center' : 'right') : numeric ? 'right' : undefined
+          if (align) style.textAlign = align
+          cells.push(
+            h(
+              'td',
+              {
+                key: col,
+                className: 'dide-sheet-cell' + (numeric ? ' dide-sheet-num' : '') + (cell && cell.t === 'e' ? ' dide-sheet-err' : ''),
+                style: Object.keys(style).length ? style : undefined,
+                colSpan: cell && cell.cs ? cell.cs : undefined,
+                rowSpan: cell && cell.rs ? cell.rs : undefined,
+              },
+              cell ? String(cell.v == null ? '' : cell.v) : '',
+            ),
+          )
+        }
+        rowNodes.push(
+          h(
+            'tr',
+            { key: row, className: 'dide-sheet-row' },
+            h('th', { className: 'dide-sheet-rowhead', scope: 'row' }, String(row + 1)),
+            cells,
+          ),
+        )
+      }
+      if (win.end < rows.length) {
+        rowNodes.push(
+          h(
+            'tr',
+            { key: 'gap-bottom', className: 'dide-sheet-gap' },
+            h('td', {
+              colSpan: cols + 1,
+              style: { height: (rows.length - win.end) * SHEET_ROW_PX + 'px', padding: 0, border: 0 },
+            }),
+          ),
+        )
+      }
+
+      return h(
+        'div',
+        { className: 'dide-sheet-wrap', ref: wrapRef },
+        h(
+          'table',
+          { className: 'dide-sheet-table' },
+          h(
+            'colgroup',
+            null,
+            h('col', { style: { width: '48px' } }),
+            widths.map((width, index) => h('col', { key: index, style: { width: width + 'px' } })),
+          ),
+          h(
+            'thead',
+            null,
+            h(
+              'tr',
+              null,
+              h('th', { className: 'dide-sheet-corner' }, ''),
+              Array.from({ length: cols }, (_, index) =>
+                h('th', { key: index, className: 'dide-sheet-colhead' }, columnName(index)),
+              ),
+            ),
+          ),
+          h('tbody', null, rowNodes),
+        ),
+      )
+    }
+
+    function SheetView(props) {
+      const tab = props.tab
+      const sheets = tab.sheets || []
+      const [active, setActive] = React.useState(0)
+      React.useEffect(() => {
+        setActive(0)
+      }, [tab.path])
+      const index = Math.min(Math.max(active, 0), Math.max(0, sheets.length - 1))
+      const sheet = sheets[index]
+      if (!sheet) {
+        return h(
+          'div',
+          { className: 'dide-binary' },
+          h(Icon, { name: 'sheet' }),
+          h('div', { className: 'dide-binary-title' }, t('sheet.empty')),
+          h('div', { className: 'dide-binary-sub' }, `${tab.name} · ${((tab.size || 0) / 1024).toFixed(1)} KB`),
+        )
+      }
+      return h(
+        'div',
+        { className: 'dide-sheet' },
+        sheets.length > 1
+          ? h(
+              'div',
+              { className: 'dide-sheet-tabs' },
+              sheets.map((item, sheetIndex) =>
+                h(
+                  'button',
+                  {
+                    key: item.name + sheetIndex,
+                    type: 'button',
+                    className: 'dide-sheet-tab' + (sheetIndex === index ? ' is-on' : ''),
+                    onClick: () => setActive(sheetIndex),
+                  },
+                  item.name,
+                ),
+              ),
+            )
+          : null,
+        h(SpreadsheetGrid, {
+          sheet: sheet,
+          subtitle: `${sheet.name} · ${(sheet.rows || []).length} × ${sheet.cols || 0}`,
+        }),
+        tab.truncated ? h('div', { className: 'dide-sheet-note' }, t('sheet.truncated')) : null,
+      )
+    }
+
+    // CSV/TSV: quoted fields, doubled quotes, CRLF. Caps match the xlsx reader so
+    // the same grid can draw either.
+    function parseDelimited(text, delimiter) {
+      const rows = []
+      let row = []
+      let field = ''
+      let quoted = false
+      for (let index = 0; index < text.length; index += 1) {
+        const char = text[index]
+        if (quoted) {
+          if (char === '"') {
+            if (text[index + 1] === '"') {
+              field += '"'
+              index += 1
+            } else {
+              quoted = false
+            }
+          } else {
+            field += char
+          }
+          continue
+        }
+        if (char === '"') quoted = true
+        else if (char === delimiter) {
+          row.push(field)
+          field = ''
+        } else if (char === '\n') {
+          row.push(field)
+          rows.push(row)
+          row = []
+          field = ''
+          if (rows.length >= 5000) break
+        } else if (char !== '\r') {
+          field += char
+        }
+      }
+      if (field || row.length) {
+        row.push(field)
+        rows.push(row)
+      }
+      let cols = 0
+      for (const line of rows) if (line.length > cols) cols = line.length
+      cols = Math.min(cols, 120)
+      return { rows, cols }
+    }
+
+    function CsvView(props) {
+      const tab = props.tab
+      const delimiter = tab.ext === 'csv' ? ',' : '\t'
+      const model = React.useMemo(() => parseDelimited(tab.text || '', delimiter), [tab.text, delimiter])
+      const rows = React.useMemo(() => model.rows.map((line) => line.slice(0, model.cols)), [model])
+      return h(
+        'div',
+        { className: 'dide-sheet' },
+        h(SpreadsheetGrid, {
+          sheet: { rows: rows, cols: model.cols },
+          subtitle: `${rows.length} × ${model.cols}`,
+        }),
+      )
+    }
+
     function readChipStyle() {
       const candidates = ['[class*="headerActions"] > *', '[class*="headerMenuButton"]']
       for (const selector of candidates) {
@@ -2567,6 +2948,11 @@ window.__ModuleLoader__.load({
       pdf: '#e5484d',
       docx: '#2b6cb0',
       doc: '#2b6cb0',
+      xlsx: '#1d7a46',
+      xlsm: '#1d7a46',
+      xls: '#1d7a46',
+      csv: '#2f9e6b',
+      tsv: '#2f9e6b',
     }
 
     function fileColor(name) {
@@ -3447,18 +3833,7 @@ window.__ModuleLoader__.load({
                   tabDragPath = null
                 },
               },
-              h(Icon, {
-                name:
-                  item.kind === 'image'
-                    ? 'image'
-                    : item.kind === 'markdown'
-                      ? 'markdown'
-                      : item.kind === 'pdf'
-                        ? 'pdf'
-                        : item.kind === 'docx'
-                          ? 'docx'
-                          : 'file',
-              }),
+              h(Icon, { name: tabIcon(item) }),
                 h('span', { className: 'dide-tab-name' }, item.name),
                 isDirty(item) ? h('span', { className: 'dide-dirty-dot' }) : null,
                 h(
@@ -3521,6 +3896,7 @@ window.__ModuleLoader__.load({
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
         tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
         tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
+        tab && tab.kind === 'sheet' ? h(SheetView, { tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -3535,7 +3911,9 @@ window.__ModuleLoader__.load({
           : null,
         tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
           ? tab.mode === 'preview'
-            ? h(
+            ? isTableText(tab)
+              ? h(CsvView, { tab: tab })
+              : h(
                 'div',
                 { className: 'dide-preview-wrap' },
                 h(
@@ -4379,7 +4757,9 @@ window.__ModuleLoader__.load({
                     ? 'PDF'
                     : tab.kind === 'docx'
                       ? 'DOCX'
-                      : t('status.binary'),
+                      : tab.kind === 'sheet'
+                        ? String(tab.ext || 'xlsx').toUpperCase()
+                        : t('status.binary'),
                 Math.round((tab.size || tab.bytes || 0) / 1024) + ' KB',
                 build.rev ? 'rev ' + build.rev : '',
               ].filter(Boolean),
@@ -5259,6 +5639,31 @@ window.__ModuleLoader__.load({
 .dide-docx-table td{border:1px solid var(--dide-border);padding:5px 9px;vertical-align:top;min-width:56px}
 .dide-docx-table td > .dide-docx-block:last-child{margin-bottom:0}
 .dide-docx-note{margin:22px 0 0;padding-top:10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
+/* Spreadsheet: sticky row/column headers inside one scroll container, rows
+   virtualised in the renderer. */
+.dide-sheet{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,transparent)}
+.dide-sheet-tabs{flex:none;display:flex;align-items:center;gap:2px;padding:4px 8px;overflow-x:auto;
+  border-bottom:1px solid var(--dide-border);scrollbar-width:none}
+.dide-sheet-tabs::-webkit-scrollbar{height:0}
+.dide-sheet-tab{flex:none;padding:3px 10px;border:1px solid transparent;border-radius:6px;background:transparent;
+  color:var(--dide-label-2);font-family:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.dide-sheet-tab:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-sheet-tab.is-on{border-color:var(--dide-border);background:var(--dide-surface-2);color:var(--dide-label)}
+.dide-sheet-wrap{flex:1;min-height:0;overflow:auto}
+.dide-sheet-table{border-collapse:separate;border-spacing:0;table-layout:fixed;
+  font-size:12.5px;line-height:1;color:var(--dide-label)}
+.dide-sheet-table th,.dide-sheet-table td{height:24px;box-sizing:border-box;padding:0 8px;
+  border-right:1px solid var(--dide-border);border-bottom:1px solid var(--dide-border);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-sheet-table thead th{position:sticky;top:0;z-index:2;height:26px;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:500;text-align:center}
+.dide-sheet-table tbody th{position:sticky;left:0;z-index:1;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:400;text-align:right;font-variant-numeric:tabular-nums}
+.dide-sheet-table .dide-sheet-corner{position:sticky;left:0;top:0;z-index:3;background:var(--dide-surface-2)}
+.dide-sheet-num{font-variant-numeric:tabular-nums}
+.dide-sheet-err{color:#e5484d}
+.dide-sheet-note{flex:none;padding:6px 10px;border-top:1px solid var(--dide-border);
   font-size:11.5px;color:var(--dide-label-3)}
 .dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
 .dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}

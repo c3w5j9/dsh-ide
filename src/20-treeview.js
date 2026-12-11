@@ -34,6 +34,11 @@
       pdf: '#e5484d',
       docx: '#2b6cb0',
       doc: '#2b6cb0',
+      xlsx: '#1d7a46',
+      xlsm: '#1d7a46',
+      xls: '#1d7a46',
+      csv: '#2f9e6b',
+      tsv: '#2f9e6b',
     }
 
     function fileColor(name) {

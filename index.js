@@ -710,6 +710,448 @@ function docxBlocks(xml) {
   return { blocks: body.blocks, images, truncated }
 }
 
+/* ------------------------------------------------------------------- xlsx */
+
+// A workbook is the same kind of package as a .docx: a ZIP of XML parts. The
+// reader below turns the first sheets into dense arrays of cells, formats
+// numbers and dates Host-side, and applies merged ranges, so the renderer only
+// has to draw a grid.
+const MAX_SHEET_BYTES = 32 * 1024 * 1024
+const MAX_SHEET_XML = 24 * 1024 * 1024
+const MAX_SHEET_COUNT = 12
+const MAX_SHEET_ROWS = 2000
+const MAX_SHEET_COLS = 200
+const MAX_SHEET_CELLS = 60000
+const MAX_SHEET_MERGES = 2000
+const MAX_SHEET_TEXT = 2000
+const SHEET_TOKENS = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/\s*[A-Za-z_][\w.:-]*\s*>|<[A-Za-z_][\w.:-]*(?:\s+[^<>]*?)?\/?>|[^<]+/g
+// Builtin number formats that Excel treats as dates or times.
+const DATE_FMT_IDS = new Set([
+  14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51, 52, 53, 54, 55, 56,
+  57, 58,
+])
+
+function xmlUnescape(raw) {
+  if (!raw || raw.indexOf('&') < 0) return raw
+  return raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (all, hex) => {
+      const code = parseInt(hex, 16)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : all
+    })
+    .replace(/&#(\d+);/g, (all, dec) => {
+      const code = Number(dec)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : all
+    })
+    .replace(/&amp;/g, '&')
+}
+
+function columnIndex(letters) {
+  let value = 0
+  for (let index = 0; index < letters.length; index += 1) {
+    const code = letters.charCodeAt(index) - 64
+    if (code < 1 || code > 26) break
+    value = value * 26 + code
+  }
+  return Math.max(0, value - 1)
+}
+
+function splitRef(ref) {
+  const match = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(String(ref || '').trim())
+  if (!match) return null
+  return { col: columnIndex(match[1].toUpperCase()), row: Math.max(0, Number(match[2]) - 1) }
+}
+
+// `<si>` holds either one `<t>` or a run list; `<rPh>` is phonetic metadata and
+// must not leak into the value.
+function xlsxSharedStrings(xml) {
+  const out = []
+  if (!xml) return out
+  let current = null
+  let inText = false
+  let phonetic = 0
+  for (const token of xml.match(SHEET_TOKENS) || []) {
+    if (token.charCodeAt(0) !== 60) {
+      if (inText && current !== null && !phonetic) current += xmlUnescape(token)
+      continue
+    }
+    if (token.startsWith('<!--') || token.startsWith('<?')) continue
+    const name = (/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1]
+    if (!name) continue
+    const key = name.toLowerCase()
+    const closing = token[1] === '/'
+    if (key === 'si') {
+      if (closing) {
+        out.push(current || '')
+        current = null
+      } else if (!token.endsWith('/>')) {
+        current = ''
+      }
+    } else if (key === 'rph') {
+      if (closing) phonetic = Math.max(0, phonetic - 1)
+      else if (!token.endsWith('/>')) phonetic += 1
+    } else if (key === 't') {
+      inText = !closing && !token.endsWith('/>')
+    }
+    if (out.length > 400000) break
+  }
+  return out
+}
+
+function xlsxStyles(xml) {
+  const fonts = []
+  const fills = []
+  const xfs = []
+  const formats = new Map()
+  if (!xml) return { fonts, fills, xfs, formats }
+  let scope = ''
+  let font = null
+  let fill = null
+  let xf = null
+  for (const token of xml.match(SHEET_TOKENS) || []) {
+    if (token.charCodeAt(0) !== 60) continue
+    if (token.startsWith('<!--') || token.startsWith('<?')) continue
+    const name = ((/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1] || '').toLowerCase()
+    if (!name) continue
+    const closing = token[1] === '/'
+    const selfClosing = token.endsWith('/>')
+    const attrs = closing ? {} : docxAttrs(token)
+    if (name === 'fonts' || name === 'fills' || name === 'cellxfs' || name === 'numfmts') {
+      scope = closing ? '' : name
+      continue
+    }
+    if (scope === 'numfmts' && name === 'numfmt' && !closing) {
+      const id = Number(attrs.numFmtId)
+      if (Number.isFinite(id) && attrs.formatCode) formats.set(id, attrs.formatCode)
+      continue
+    }
+    if (scope === 'fonts') {
+      if (name === 'font') {
+        if (closing) {
+          fonts.push(font || { b: false, i: false })
+          font = null
+        } else if (!selfClosing) {
+          font = { b: false, i: false }
+        } else {
+          // <font/> keeps the index alignment: style indices point into this list.
+          fonts.push({ b: false, i: false })
+        }
+      } else if (font) {
+        if (name === 'b') font.b = docxOn(attrs)
+        else if (name === 'i') font.i = docxOn(attrs)
+      }
+      continue
+    }
+    if (scope === 'fills') {
+      if (name === 'fill') {
+        if (closing) {
+          fills.push(fill)
+          fill = null
+        } else if (!selfClosing) {
+          fill = null
+        } else {
+          fills.push(null)
+        }
+      } else if (name === 'fgcolor' && !closing) {
+        const rgb = String(attrs.rgb || '')
+        // Only literal colours are usable; theme/indexed ones need the theme part.
+        if (/^[0-9a-fA-F]{8}$/.test(rgb)) fill = rgb.slice(2).toUpperCase()
+      }
+      continue
+    }
+    if (scope === 'cellxfs') {
+      if (name === 'xf') {
+        if (closing) {
+          xfs.push(xf || { numFmtId: 0, fontId: 0, fillId: 0, align: '' })
+          xf = null
+        } else {
+          xf = {
+            numFmtId: Number(attrs.numFmtId) || 0,
+            fontId: Number(attrs.fontId) || 0,
+            fillId: Number(attrs.fillId) || 0,
+            align: '',
+          }
+          if (selfClosing) {
+            xfs.push(xf)
+            xf = null
+          }
+        }
+      } else if (name === 'alignment' && xf && !closing) {
+        xf.align = String(attrs.horizontal || '')
+      } else if (name === 'protection' || name === 'applyalignment') {
+        // formatting-only leaves
+      }
+    }
+  }
+  return { fonts, fills, xfs, formats }
+}
+
+function groupThousands(text) {
+  const [whole, fraction] = String(text).split('.')
+  const sign = whole.startsWith('-') ? '-' : ''
+  const digits = sign ? whole.slice(1) : whole
+  return sign + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (fraction ? '.' + fraction : '')
+}
+
+function trimNumber(value) {
+  if (!Number.isFinite(value)) return ''
+  if (Number.isInteger(value) && Math.abs(value) < 1e15) return String(value)
+  return String(Number(value.toFixed(6)))
+}
+
+// Excel counts days from 1899-12-30 (the 1900 leap-year bug is folded into the
+// epoch), so 25569 days separate it from the Unix epoch.
+function excelDate(serial) {
+  if (!Number.isFinite(serial)) return ''
+  const ms = Math.round((serial - 25569) * 86400000)
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return trimNumber(serial)
+  const pad = (value) => String(value).padStart(2, '0')
+  const day = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`
+  if (Math.abs(serial % 1) < 1e-9) return day
+  return `${day} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`
+}
+
+function formatSheetNumber(value, kind) {
+  if (kind.date) return excelDate(value)
+  if (kind.percent) return trimNumber(value * 100) + '%'
+  if (kind.thousands) return groupThousands(trimNumber(value))
+  return trimNumber(value)
+}
+
+function xlsxNumberKind(styleIndex, styles) {
+  const xf = styles.xfs[styleIndex] || null
+  const id = xf ? xf.numFmtId : 0
+  const code = styles.formats.get(id) || ''
+  // Quoted literals and bracketed sections describe text, not date tokens.
+  const bare = code.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').replace(/\\./g, '')
+  const date = DATE_FMT_IDS.has(id) || (bare !== '' && /[yd]/i.test(bare))
+  const percent = bare.indexOf('%') >= 0 || id === 9 || id === 10
+  return { date, percent, thousands: /#,##0/.test(bare) }
+}
+
+function xlsxWorkbook(xml) {
+  const sheets = []
+  if (!xml) return sheets
+  for (const token of xml.match(SHEET_TOKENS) || []) {
+    if (!/^<sheet[\s/>]/.test(token)) continue
+    const attrs = docxAttrs(token)
+    const rid = attrs['r:id'] || attrs.id || ''
+    if (attrs.name && rid) sheets.push({ name: xmlUnescape(attrs.name), rid: rid })
+  }
+  return sheets
+}
+
+function xlsxRels(xml) {
+  const map = new Map()
+  if (!xml) return map
+  for (const token of xml.match(SHEET_TOKENS) || []) {
+    if (!/^<Relationship[\s/>]/.test(token)) continue
+    const attrs = docxAttrs(token)
+    if (attrs.Id && attrs.Target) map.set(attrs.Id, attrs.Target)
+  }
+  return map
+}
+
+// One worksheet: cells are sparse in the XML (only populated ones are written),
+// so they are addressed by reference and only then densified into rows.
+function xlsxWorksheet(xml, shared, styles, budget) {
+  const rows = new Map()
+  const merges = []
+  let maxCol = -1
+  let cells = 0
+  let truncated = false
+
+  let rowIndex = -1
+  let rowCells = null
+  let cell = null
+  let inValue = false
+  let value = ''
+  let formula = ''
+  let inFormula = false
+
+  const flush = () => {
+    if (!cell) return
+    const current = cell
+    cell = null
+    if (!rowCells) return
+    if (current.col < 0 || current.col >= MAX_SHEET_COLS) return
+    if (cells >= budget.cells) {
+      truncated = true
+      return
+    }
+    const text = value.length > MAX_SHEET_TEXT ? value.slice(0, MAX_SHEET_TEXT) : value
+    const output = { v: text }
+    const style = styles.xfs[current.style] || null
+    const font = style ? styles.fonts[style.fontId] : null
+    if (font && font.b) output.b = 1
+    if (font && font.i) output.i = 1
+    if (style && style.align === 'center') output.al = 'c'
+    else if (style && (style.align === 'right' || style.align === 'end')) output.al = 'r'
+    if (style && style.fillId) {
+      const fill = styles.fills[style.fillId]
+      if (typeof fill === 'string' && fill !== 'FFFFFF') output.bg = fill
+    }
+    if (current.type === 'n' && text !== '') {
+      const number = Number(text)
+      if (Number.isFinite(number)) output.v = formatSheetNumber(number, xlsxNumberKind(current.style, styles))
+      output.t = 'n'
+    } else if (current.type === 'f' || (text === '' && formula)) {
+      // No cached result (openpyxl and some exporters write only <f>): show the
+      // formula instead of an empty cell.
+      output.v = '=' + (formula || text)
+      output.t = 'f'
+    } else if (current.type === 'd') {
+      output.t = 'd'
+    } else if (current.type === 'b') {
+      output.v = text === '1' || text.toLowerCase() === 'true' ? 'TRUE' : 'FALSE'
+    } else if (current.type === 'e') {
+      output.t = 'e'
+    }
+    rowCells.set(current.col, output)
+    cells += 1
+    if (current.col > maxCol) maxCol = current.col
+  }
+
+  for (const token of xml.match(SHEET_TOKENS) || []) {
+    if (token.charCodeAt(0) !== 60) {
+      if (inFormula) formula += xmlUnescape(token)
+      else if (inValue) value += xmlUnescape(token)
+      continue
+    }
+    if (token.startsWith('<!--') || token.startsWith('<?')) continue
+    const name = ((/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1] || '').toLowerCase()
+    if (!name) continue
+    const closing = token[1] === '/'
+    const selfClosing = token.endsWith('/>')
+    const attrs = closing ? {} : docxAttrs(token)
+    if (name === 'row') {
+      if (closing) {
+        flush()
+        if (rowCells && rowCells.size) rows.set(rowIndex, rowCells)
+        rowCells = null
+      } else {
+        flush()
+        // A row reference may be letters+digits or bare digits.
+        const ref = splitRef(attrs.r || '')
+        const plain = /^\d+$/.test(String(attrs.r || '')) ? Number(attrs.r) : 0
+        rowIndex = ref ? ref.row : plain ? plain - 1 : rowIndex + 1
+        rowCells = new Map()
+        if (rowIndex >= MAX_SHEET_ROWS) truncated = true
+        if (selfClosing) {
+          rowCells = null
+        }
+      }
+      continue
+    }
+    if (name === 'c') {
+      if (closing) {
+        flush()
+        value = ''
+        formula = ''
+        inValue = false
+        inFormula = false
+        continue
+      }
+      flush()
+      value = ''
+      formula = ''
+      inFormula = false
+      const ref = splitRef(attrs.r || '')
+      const type = String(attrs.t || 'n')
+      cell = {
+        col: ref ? ref.col : 0,
+        style: Number(attrs.s) || 0,
+        // Inline strings keep their text in <is>, everything else in <v>.
+        type: type === 's' || type === 'str' || type === 'inlineStr' || type === 'b' || type === 'e' ? type : type === 'd' ? 'd' : 'n',
+        inline: type === 'inlineStr',
+      }
+      if (selfClosing) {
+        value = ''
+        flush()
+        value = ''
+        formula = ''
+      }
+      continue
+    }
+    if (name === 'f') {
+      // Formula source; only used when the exporter wrote no cached value.
+      inFormula = !closing && !selfClosing
+      continue
+    }
+    if (name === 'v') {
+      inValue = !closing && !selfClosing
+      if (closing && cell && cell.type === 's') {
+        const index = Number(value)
+        value = Number.isFinite(index) ? shared[index] || '' : ''
+      }
+      if (closing && cell && cell.inline) value = ''
+      continue
+    }
+    if (name === 'is') {
+      if (closing && cell && cell.inline && !value) value = ''
+      continue
+    }
+    if (name === 't') {
+      // <t> inside <is> (inline string); shared strings never appear here.
+      if (!closing && cell && cell.inline && !selfClosing) inValue = true
+      else if (closing && cell && cell.inline) inValue = false
+      continue
+    }
+    if (name === 'mergecell') {
+      if (closing) continue
+      const ref = String(attrs.ref || '')
+      const [from, to] = ref.split(':')
+      const start = splitRef(from)
+      const end = splitRef(to || from)
+      if (start && end && merges.length < MAX_SHEET_MERGES) {
+        merges.push({
+          r1: Math.min(start.row, end.row),
+          c1: Math.min(start.col, end.col),
+          r2: Math.min(Math.max(start.row, end.row), MAX_SHEET_ROWS - 1),
+          c2: Math.min(Math.max(start.col, end.col), MAX_SHEET_COLS - 1),
+        })
+      }
+    }
+  }
+  flush()
+
+  const height = Math.min(MAX_SHEET_ROWS, rows.size ? Math.max(...rows.keys()) + 1 : 0)
+  const width = Math.min(MAX_SHEET_COLS, maxCol + 1)
+  const grid = []
+  for (let row = 0; row < height; row += 1) {
+    const source = rows.get(row)
+    const line = new Array(width).fill(null)
+    if (source) {
+      for (const [col, value2] of source) if (col < width) line[col] = value2
+    }
+    grid.push(line)
+  }
+  // Exporters often leave a block of styled-but-empty rows at the bottom; they
+  // only add scroll height, so the trailing run is dropped.
+  while (grid.length && grid[grid.length - 1].every((cell) => cell === null)) grid.pop()
+  const used = grid.length
+  // Merged ranges: the anchor carries the span, the covered cells are dropped so
+  // the renderer does not shift the row.
+  for (const merge of merges) {
+    if (merge.r1 >= used || merge.c1 >= width) continue
+    const anchor = grid[merge.r1][merge.c1]
+    if (!anchor) continue
+    if (merge.c2 > merge.c1) anchor.cs = Math.min(merge.c2, width - 1) - merge.c1 + 1
+    if (merge.r2 > merge.r1) anchor.rs = Math.min(merge.r2, used - 1) - merge.r1 + 1
+    for (let row = merge.r1; row <= Math.min(merge.r2, used - 1); row += 1) {
+      for (let col = merge.c1; col <= Math.min(merge.c2, width - 1); col += 1) {
+        if (row === merge.r1 && col === merge.c1) continue
+        grid[row][col] = { h: 1 }
+      }
+    }
+  }
+  return { rows: grid, cols: width, merges: merges.length, truncated, used: cells }
+}
+
 /* --------------------------------------------------------------- mutations */
 
 let atomicCounter = 0
@@ -1052,6 +1494,60 @@ async function handle(ctx, req, res) {
         images: parsed.images,
         truncated: parsed.truncated,
       })
+      return
+    }
+
+    // Spreadsheet preview: the same package reader as .docx, then the workbook,
+    // shared-string and style parts, one worksheet at a time.
+    if (op === 'sheet') {
+      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
+      if (stat.size > MAX_SHEET_BYTES) throw new HttpError(400, '表格过大（上限 32MB）')
+      const bytes = await fsp.readFile(file)
+      let part
+      try {
+        const wanted = new Map()
+        part = (name) => {
+          if (!wanted.has(name)) wanted.set(name, zipEntry(bytes, name))
+          const entry = wanted.get(name)
+          return entry ? entry.toString('utf8') : ''
+        }
+        const shared = xlsxSharedStrings(part('xl/sharedstrings.xml'))
+        const styles = xlsxStyles(part('xl/styles.xml'))
+        const book = xlsxWorkbook(part('xl/workbook.xml'))
+        if (!book.length) throw new HttpError(400, '不是 .xlsx：缺少 xl/workbook.xml')
+        const rels = xlsxRels(part('xl/_rels/workbook.xml.rels'))
+        const budget = { cells: MAX_SHEET_CELLS }
+        const sheets = []
+        let truncated = false
+        for (const sheet of book.slice(0, MAX_SHEET_COUNT)) {
+          const target = rels.get(sheet.rid)
+          if (!target) continue
+          const path = (target.startsWith('/') ? target.slice(1) : 'xl/' + target).replace(/^\/+/, '')
+          const xml = part(path.toLowerCase())
+          if (!xml) continue
+          const parsed = xlsxWorksheet(xml, shared, styles, budget)
+          budget.cells = Math.max(0, budget.cells - parsed.used)
+          sheets.push({ name: sheet.name, cols: parsed.cols, rows: parsed.rows })
+          if (parsed.truncated) truncated = true
+          if (budget.cells <= 0) {
+            truncated = true
+            break
+          }
+        }
+        send(res, 200, {
+          ok: true,
+          path: file,
+          version: versionOf(stat),
+          size: stat.size,
+          sheets: sheets,
+          truncated: truncated || book.length > sheets.length,
+        })
+      } catch (error) {
+        if (error instanceof HttpError) throw error
+        throw new HttpError(400, `表格解析失败：${error instanceof Error ? error.message : String(error)}`)
+      }
       return
     }
 

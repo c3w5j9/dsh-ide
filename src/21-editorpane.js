@@ -538,18 +538,7 @@
                   tabDragPath = null
                 },
               },
-              h(Icon, {
-                name:
-                  item.kind === 'image'
-                    ? 'image'
-                    : item.kind === 'markdown'
-                      ? 'markdown'
-                      : item.kind === 'pdf'
-                        ? 'pdf'
-                        : item.kind === 'docx'
-                          ? 'docx'
-                          : 'file',
-              }),
+              h(Icon, { name: tabIcon(item) }),
                 h('span', { className: 'dide-tab-name' }, item.name),
                 isDirty(item) ? h('span', { className: 'dide-dirty-dot' }) : null,
                 h(
@@ -612,6 +601,7 @@
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
         tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
         tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
+        tab && tab.kind === 'sheet' ? h(SheetView, { tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -626,7 +616,9 @@
           : null,
         tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
           ? tab.mode === 'preview'
-            ? h(
+            ? isTableText(tab)
+              ? h(CsvView, { tab: tab })
+              : h(
                 'div',
                 { className: 'dide-preview-wrap' },
                 h(

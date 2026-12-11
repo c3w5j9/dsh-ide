@@ -65,6 +65,7 @@
 | `GET /file?path=` | 读取文本（超过 8MB 只读头部，并标记为只读） |
 | `GET /raw?path=&v=` | 图片等二进制直出（上限 24MB），供 `<img src>` 与 PDF 的 `<iframe>` 使用 |
 | `GET /docx?path=` | 解开 `.docx` 包，返回 `word/document.xml` 解析出的块（段落/表格/图片计数），上限 32MB |
+| `GET /sheet?path=` | 解开 `.xlsx` 包，返回各工作表的单元格网格（共享字符串、样式、日期/百分比已格式化、合并区域已展开），上限 32MB |
 | `POST /write` | 原子写入（临时文件 + rename），携带 `version` 做冲突检测（409 表示磁盘已变） |
 | `POST /stats` | 批量版本探测（≤64 个路径），外部改动监听用 |
 | `GET /search?q=&limit=` | 内容搜索（跳过 node_modules/.git 等，最多 4000 文件 / 3 秒） |

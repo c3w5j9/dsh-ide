@@ -85,7 +85,7 @@ function zipStore(files) {
   let offset = 0
   for (const file of files) {
     const name = Buffer.from(file.name, 'utf8')
-    const data = file.data
+    const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(String(file.data), 'utf8')
     const crc = crc32(data)
     const local = Buffer.alloc(30)
     local.writeUInt32LE(0x04034b50, 0)
@@ -135,6 +135,47 @@ const DOCX_XML = [
   '</w:body></w:document>',
 ].join('')
 
+// A minimal but structurally real workbook: shared strings, two worksheets, a
+// custom date format, a percent format, a solid fill, an inline string, a formula
+// without a cached value and a merged range.
+const XLSX_PARTS = [
+  {
+    name: 'xl/workbook.xml',
+    data: '<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Sheet2" sheetId="2" r:id="rId2"/></sheets></workbook>',
+  },
+  {
+    name: 'xl/_rels/workbook.xml.rels',
+    data: '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>',
+  },
+  {
+    name: 'xl/sharedStrings.xml',
+    data: '<sst><si><t>月份</t></si><si><t>金额</t></si><si><r><t>合</t></r><r><t>计</t></r></si></sst>',
+  },
+  {
+    name: 'xl/styles.xml',
+    data:
+      '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>' +
+      '<fonts><font><b/></font><font/></fonts>' +
+      '<fills><fill/><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill></fills>' +
+      '<cellXfs><xf numFmtId="0" fontId="0" fillId="1"/>' +
+      '<xf numFmtId="164" fontId="1"/><xf numFmtId="9" fontId="1"><alignment horizontal="center"/></xf></cellXfs></styleSheet>',
+  },
+  {
+    name: 'xl/worksheets/sheet1.xml',
+    data:
+      '<worksheet><sheetData>' +
+      '<row r="1"><c r="A1" t="s" s="0"><v>0</v></c><c r="B1" t="s" s="0"><v>1</v></c></row>' +
+      '<row r="2"><c r="A2" s="1"><v>45292</v></c><c r="B2"><v>1234.5</v></c></row>' +
+      '<row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3" s="2"><v>0.42</v></c></row>' +
+      '<row r="5"><c r="A5" t="inlineStr"><is><t>内联字符串</t></is></c><c r="C5"><f>SUM(B2:B3)</f></c></row>' +
+      '</sheetData><mergeCells count="1"><mergeCell ref="A5:B5"/></mergeCells></worksheet>',
+  },
+  {
+    name: 'xl/worksheets/sheet2.xml',
+    data: '<worksheet><sheetData/></worksheet>',
+  },
+]
+
 
 async function main() {
   console.log('== dsh-ide host regression ==')
@@ -153,6 +194,8 @@ async function main() {
   )
   await fsp.writeFile(path.join(workspace, 'fake.docx'), 'not a zip at all\n', 'utf8')
   await fsp.writeFile(path.join(workspace, 'manual.pdf'), '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'books.xlsx'), zipStore(XLSX_PARTS))
+  await fsp.writeFile(path.join(workspace, 'fake.xlsx'), 'definitely not a workbook\n', 'utf8')
 
   // A junction inside the workspace that points at a directory outside it.
   const junction = path.join(workspace, 'link-out')
@@ -316,6 +359,34 @@ async function main() {
 
   const docxEscape = await call('docx', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
   check('docx outside the root is refused', docxEscape.status === 403, docxEscape.raw)
+
+  // --- spreadsheets -----------------------------------------------------
+  const book = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'books.xlsx') } })
+  const sheets = book.body && Array.isArray(book.body.sheets) ? book.body.sheets : []
+  const first = sheets[0] || { rows: [], cols: 0 }
+  const cell = (row, col) => (first.rows[row] ? first.rows[row][col] : null)
+  check('sheet answers with worksheets', book.status === 200 && sheets.length === 2, book.raw.slice(0, 200))
+  check('sheet keeps workbook order and names', sheets[0] && sheets[0].name === 'Sheet1' && sheets[1].name === 'Sheet2', JSON.stringify(sheets.map((sheet) => sheet.name)))
+  check('sheet resolves shared strings', Boolean(cell(0, 0)) && cell(0, 0).v === '月份', JSON.stringify(cell(0, 0)))
+  check('sheet joins shared-string runs', Boolean(cell(2, 0)) && cell(2, 0).v === '合计', JSON.stringify(cell(2, 0)))
+  check('sheet formats a date serial', Boolean(cell(1, 0)) && /^\d{4}-\d{2}-\d{2}$/.test(cell(1, 0).v), JSON.stringify(cell(1, 0)))
+  check('sheet keeps plain numbers numeric', Boolean(cell(1, 1)) && cell(1, 1).v === '1234.5' && cell(1, 1).t === 'n', JSON.stringify(cell(1, 1)))
+  check('sheet formats percentages', Boolean(cell(2, 1)) && cell(2, 1).v === '42%', JSON.stringify(cell(2, 1)))
+  check('sheet applies bold and fill from styles', Boolean(cell(0, 0)) && cell(0, 0).b === 1 && cell(0, 0).bg === 'FFF2CC', JSON.stringify(cell(0, 0)))
+  check('sheet applies alignment from styles', Boolean(cell(2, 1)) && cell(2, 1).al === 'c', JSON.stringify(cell(2, 1)))
+  check('sheet reads inline strings', Boolean(cell(4, 0)) && cell(4, 0).v === '内联字符串', JSON.stringify(cell(4, 0)))
+  check('sheet falls back to the formula text', Boolean(cell(4, 2)) && cell(4, 2).v === '=SUM(B2:B3)', JSON.stringify(cell(4, 2)))
+  check('sheet keeps the merged anchor span', Boolean(cell(4, 0)) && cell(4, 0).cs === 2, JSON.stringify(cell(4, 0)))
+  check('sheet blanks the covered merge cell', Boolean(cell(4, 1)) && cell(4, 1).h === 1, JSON.stringify(cell(4, 1)))
+  check('sheet keeps interior empty rows', first.rows.length === 5, String(first.rows.length))
+  check('sheet reports an empty worksheet as 0 rows', Boolean(sheets[1]) && sheets[1].rows.length === 0, JSON.stringify(sheets[1] && sheets[1].rows.length))
+  check('sheet returns a version token', Boolean(book.body && /^\d+:\d+:\d+$/.test(String(book.body.version))), book.body && book.body.version)
+
+  const notBook = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'fake.xlsx') } })
+  check('a non-zip .xlsx is rejected instead of crashing', notBook.status === 400, notBook.raw)
+
+  const sheetEscape = await call('sheet', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
+  check('sheet outside the root is refused', sheetEscape.status === 403, sheetEscape.raw)
 
   const pdfRaw = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'manual.pdf') } })
   check(

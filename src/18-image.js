@@ -141,6 +141,7 @@
         markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
         pdf: 'M6 3h8l4 4v14H6zM14 3v5h4M8.5 17v-5h1.2a1.3 1.3 0 010 2.6H8.5M12.5 17v-5h1a1.7 1.7 0 010 5z',
         docx: 'M6 3h8l4 4v14H6zM14 3v5h4M8 12.5h8M8 15.5h8M8 18.5h5',
+        sheet: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
       }
       return h(
         'svg',

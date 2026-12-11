@@ -333,6 +333,31 @@
 .dide-docx-table td > .dide-docx-block:last-child{margin-bottom:0}
 .dide-docx-note{margin:22px 0 0;padding-top:10px;border-top:1px solid var(--dide-border);
   font-size:11.5px;color:var(--dide-label-3)}
+/* Spreadsheet: sticky row/column headers inside one scroll container, rows
+   virtualised in the renderer. */
+.dide-sheet{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,transparent)}
+.dide-sheet-tabs{flex:none;display:flex;align-items:center;gap:2px;padding:4px 8px;overflow-x:auto;
+  border-bottom:1px solid var(--dide-border);scrollbar-width:none}
+.dide-sheet-tabs::-webkit-scrollbar{height:0}
+.dide-sheet-tab{flex:none;padding:3px 10px;border:1px solid transparent;border-radius:6px;background:transparent;
+  color:var(--dide-label-2);font-family:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.dide-sheet-tab:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-sheet-tab.is-on{border-color:var(--dide-border);background:var(--dide-surface-2);color:var(--dide-label)}
+.dide-sheet-wrap{flex:1;min-height:0;overflow:auto}
+.dide-sheet-table{border-collapse:separate;border-spacing:0;table-layout:fixed;
+  font-size:12.5px;line-height:1;color:var(--dide-label)}
+.dide-sheet-table th,.dide-sheet-table td{height:24px;box-sizing:border-box;padding:0 8px;
+  border-right:1px solid var(--dide-border);border-bottom:1px solid var(--dide-border);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-sheet-table thead th{position:sticky;top:0;z-index:2;height:26px;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:500;text-align:center}
+.dide-sheet-table tbody th{position:sticky;left:0;z-index:1;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:400;text-align:right;font-variant-numeric:tabular-nums}
+.dide-sheet-table .dide-sheet-corner{position:sticky;left:0;top:0;z-index:3;background:var(--dide-surface-2)}
+.dide-sheet-num{font-variant-numeric:tabular-nums}
+.dide-sheet-err{color:#e5484d}
+.dide-sheet-note{flex:none;padding:6px 10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
 .dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
 .dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}
 .dide-md h1{font-size:1.55em;border-bottom:1px solid var(--dide-border);padding-bottom:6px}

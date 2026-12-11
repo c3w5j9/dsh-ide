@@ -211,7 +211,9 @@
                     ? 'PDF'
                     : tab.kind === 'docx'
                       ? 'DOCX'
-                      : t('status.binary'),
+                      : tab.kind === 'sheet'
+                        ? String(tab.ext || 'xlsx').toUpperCase()
+                        : t('status.binary'),
                 Math.round((tab.size || tab.bytes || 0) / 1024) + ' KB',
                 build.rev ? 'rev ' + build.rev : '',
               ].filter(Boolean),

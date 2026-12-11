@@ -25,14 +25,33 @@
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
     const PDF_EXTS = new Set(['pdf'])
     const DOCX_EXTS = new Set(['docx'])
+    const SHEET_EXTS = new Set(['xlsx', 'xlsm'])
+    // Delimited text stays a text tab: source in edit mode, grid in preview.
+    const TABLE_TEXT_EXTS = new Set(['csv', 'tsv', 'tab'])
     // Old containers (.doc is OLE, .odt is another XML package): they keep the
     // "binary" notice instead of pretending to be previewable.
-    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'xls', 'xlsx', 'ppt', 'pptx'])
+    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'ppt', 'pptx'])
+    const LEGACY_SHEET_EXTS = new Set(['xls'])
 
     // Only these two kinds have a text body: editing, saving, find and the
     // minimap all hang off this.
     function isTextTab(tab) {
       return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+    }
+
+    // A text tab whose preview is a grid instead of highlighted source.
+    function isTableText(tab) {
+      return isTextTab(tab) && TABLE_TEXT_EXTS.has(tab.ext)
+    }
+
+    function tabIcon(tab) {
+      if (!tab) return 'file'
+      if (tab.kind === 'image') return 'image'
+      if (tab.kind === 'markdown') return 'markdown'
+      if (tab.kind === 'pdf') return 'pdf'
+      if (tab.kind === 'docx') return 'docx'
+      if (tab.kind === 'sheet') return 'sheet'
+      return isTableText(tab) ? 'sheet' : 'file'
     }
 
     async function openFile(path) {
@@ -135,6 +154,37 @@
         }
         return
       }
+      if (SHEET_EXTS.has(ext)) {
+        try {
+          // Same split as .docx: the Host owns the package format, the renderer
+          // gets a grid model with values already formatted (dates, percents,
+          // thousands separators).
+          const data = await get('sheet', { path })
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'sheet',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: data.version,
+            size: data.size,
+            sheets: Array.isArray(data.sheets) ? data.sheets : [],
+            truncated: Boolean(data.truncated),
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(data.truncated ? t('msg.sheetTruncated') : '')
+        } catch (error) {
+          const detail = String((error && error.message) || '')
+          setMessage(
+            /unknown op|HTTP 404/i.test(detail)
+              ? t('msg.sheetNeedsRestart')
+              : t('msg.sheetFailed', { name: nameOf(path), error: detail }),
+          )
+        }
+        return
+      }
       try {
         const data = await get('file', { path })
         if (data.binary) {
@@ -151,9 +201,11 @@
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
           setMessage(
-            LEGACY_DOC_EXTS.has(ext)
-              ? t('msg.legacyDoc', { name: nameOf(path) })
-              : t('msg.binaryHidden', { name: nameOf(path) }),
+            LEGACY_SHEET_EXTS.has(ext)
+              ? t('msg.legacySheet', { name: nameOf(path) })
+              : LEGACY_DOC_EXTS.has(ext)
+                ? t('msg.legacyDoc', { name: nameOf(path) })
+                : t('msg.binaryHidden', { name: nameOf(path) }),
           )
           return
         }

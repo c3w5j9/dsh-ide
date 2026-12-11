@@ -26,6 +26,18 @@
           setMessage(t('msg.reloaded', { name: nameOf(path) }))
           return
         }
+        if (tab && tab.kind === 'sheet') {
+          const data = await get('sheet', { path })
+          patchTab(path, () => ({
+            version: data.version,
+            size: data.size,
+            sheets: Array.isArray(data.sheets) ? data.sheets : [],
+            truncated: Boolean(data.truncated),
+            stale: false,
+          }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
         const data = await get('file', { path })
         const text = data.binary ? '' : data.text
         patchTab(path, () => ({
@@ -55,7 +67,12 @@
           .get()
           .tabs.filter(
             (tab) =>
-              tab.version && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'pdf' || tab.kind === 'docx'),
+              tab.version &&
+              (tab.kind === 'text' ||
+                tab.kind === 'markdown' ||
+                tab.kind === 'pdf' ||
+                tab.kind === 'docx' ||
+                tab.kind === 'sheet'),
           )
         if (!tabs.length) return
         let versions
