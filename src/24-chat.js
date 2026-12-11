@@ -9,7 +9,7 @@
       )
     }
 
-    function Resizer({ side }) {
+    function Resizer({ side, onGrab }) {
       const readWidth = () => uiStore.get()[side]
       const write = (value) => {
         uiStore.set({ [side]: clampWidth(side, value) })
@@ -18,6 +18,7 @@
       const onPointerDown = (event) => {
         if (event.button !== undefined && event.button !== 0) return
         event.preventDefault()
+        if (onGrab) onGrab()
         const startX = event.clientX
         const start = readWidth()
         // A number following the cursor says what the grip only hints at.

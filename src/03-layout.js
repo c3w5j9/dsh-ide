@@ -28,6 +28,13 @@
       return Math.round(Math.max(min, Math.min(value, max)))
     }
 
+    // Equal thirds whenever the stored side widths would leave the middle column
+    // under a third of the available width - which is what a narrow window inherits
+    // from a layout that was dragged wide on a big screen.
+    function wantsThirds(width, left, right) {
+      return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
+    }
+
     function persistLayout() {
       try {
         const ui = uiStore.get()

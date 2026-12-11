@@ -525,6 +525,13 @@ window.__ModuleLoader__.load({
       return Math.round(Math.max(min, Math.min(value, max)))
     }
 
+    // Equal thirds whenever the stored side widths would leave the middle column
+    // under a third of the available width - which is what a narrow window inherits
+    // from a layout that was dragged wide on a big screen.
+    function wantsThirds(width, left, right) {
+      return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
+    }
+
     function persistLayout() {
       try {
         const ui = uiStore.get()
@@ -4529,7 +4536,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Resizer({ side }) {
+    function Resizer({ side, onGrab }) {
       const readWidth = () => uiStore.get()[side]
       const write = (value) => {
         uiStore.set({ [side]: clampWidth(side, value) })
@@ -4538,6 +4545,7 @@ window.__ModuleLoader__.load({
       const onPointerDown = (event) => {
         if (event.button !== undefined && event.button !== 0) return
         event.preventDefault()
+        if (onGrab) onGrab()
         const startX = event.clientX
         const start = readWidth()
         // A number following the cursor says what the grip only hints at.
@@ -5210,12 +5218,56 @@ window.__ModuleLoader__.load({
       const contentRef = React.useRef(null)
       const composerRef = React.useRef(null)
       const refsRef = React.useRef({})
+      const mainRef = React.useRef(null)
+      const [mainWidth, setMainWidth] = React.useState(0)
+      // Dragging a divider means the user picked widths on purpose; the automatic
+      // rule steps back until the window itself is resized again.
+      const [manual, setManual] = React.useState(false)
+      const measuredRef = React.useRef(0)
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
       useChatRelocation(ui.open, ui.sessionId, refsRef)
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
+
+      React.useEffect(() => {
+        if (!ui.open) return undefined
+        const node = mainRef.current
+        if (!node) return undefined
+        const apply = () => {
+          const next = Math.round(node.clientWidth || node.getBoundingClientRect().width || 0)
+          if (measuredRef.current && Math.abs(next - measuredRef.current) > 24) setManual(false)
+          measuredRef.current = next
+          setMainWidth((prev) => (prev === next ? prev : next))
+        }
+        apply()
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(apply)
+          observer.observe(node)
+        }
+        window.addEventListener('resize', apply)
+        return () => {
+          if (observer) observer.disconnect()
+          window.removeEventListener('resize', apply)
+        }
+      }, [ui.open])
+
+      const left = Number(ui.left) || DEFAULT_LEFT
+      const right = Number(ui.right) || DEFAULT_RIGHT
+      const thirds = !manual && wantsThirds(mainWidth, left, right)
+      // Taking hold of a divider while the panes are evenly split starts the drag
+      // from what is actually on screen, not from a pixel width the user cannot
+      // see any more.
+      const grab = () => {
+        if (thirds) {
+          const share = Math.max(MIN_LEFT, Math.round((mainWidth - 14) / 3))
+          uiStore.set({ left: share, right: Math.max(MIN_RIGHT, share) })
+          persistLayout()
+        }
+        setManual(true)
+      }
 
       React.useEffect(() => {
         const timer = window.setInterval(() => {
@@ -5324,14 +5376,18 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: 'dide-main' },
-          h('div', { className: 'dide-pane dide-pane-left', style: { width: ui.left + 'px' } }, h(FilePane)),
-          h(Resizer, { side: 'left' }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
-          h(Resizer, { side: 'right' }),
+          { className: 'dide-main' + (thirds ? ' dide-main-thirds' : ''), ref: mainRef },
           h(
             'div',
-            { className: 'dide-pane dide-pane-right', style: { width: (Number(ui.right) || DEFAULT_RIGHT) + 'px' } },
+            { className: 'dide-pane dide-pane-left', style: thirds ? undefined : { width: left + 'px' } },
+            h(FilePane),
+          ),
+          h(Resizer, { side: 'left', onGrab: grab }),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
+          h(Resizer, { side: 'right', onGrab: grab }),
+          h(
+            'div',
+            { className: 'dide-pane dide-pane-right', style: thirds ? undefined : { width: right + 'px' } },
             h(ChatPane, { contentRef, composerRef }),
           ),
         ),
@@ -5440,6 +5496,12 @@ window.__ModuleLoader__.load({
 .dide-ws-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dide-ws-session-time{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
+/* Narrow window: three equal columns. The middle column must never fall under a
+   third of the width, so when the stored side widths would do exactly that, the
+   panes drop their pixel widths and share the space evenly. */
+.dide-main-thirds .dide-pane-left,
+.dide-main-thirds .dide-pane-mid,
+.dide-main-thirds .dide-pane-right{flex:1 1 0;min-width:0;width:auto}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
 .dide-pane-mid{flex:1;background:var(--dsw-alias-bg-base,#101216)}
