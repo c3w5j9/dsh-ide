@@ -568,6 +568,10 @@
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
                     { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
+                    {
+                      label: item.plain ? t('tab.highlight') : t('tab.plainText'),
+                      run: () => patchTab(item.path, (tab) => ({ plain: !tab.plain })),
+                    },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
@@ -860,7 +864,7 @@
             )
           : null,
         tab && plainMode
-          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t(tab.plain ? 'banner.plainForced' : 'banner.plainMode'))
           : null,
         tab && tab.truncated
           ? h(

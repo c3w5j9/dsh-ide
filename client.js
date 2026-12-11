@@ -79,6 +79,8 @@ window.__ModuleLoader__.load({
         'search.metaHits': '{hits} 处匹配 · {groups} 个文件 · 扫描 {scanned} 个',
         'search.timedOut': '扫描到时间上限，结果可能不完整',
         'tab.reveal': '在文件树中定位',
+        'tab.plainText': '切换为纯文本（关闭高亮）',
+        'tab.highlight': '恢复语法高亮',
         'tab.closeOthers': '关闭其他（{count}）',
         'tab.closeAll': '全部关闭',
         'tab.toPreview': '切换到高亮预览',
@@ -109,6 +111,7 @@ window.__ModuleLoader__.load({
         'banner.reload': '重新载入',
         'banner.keep': '保留当前内容',
         'banner.plainMode': '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）',
+        'banner.plainForced': '纯文本模式：已关闭语法高亮（右键标签可恢复）',
         'banner.truncated': '文件共 {total}MB，仅加载前 {loaded}MB（只读预览）',
         'banner.encoding': '{encoding} 编码：已按该编码解码显示；写回会改变文件编码，因此本标签只读',
         'banner.renderError': 'IDE 渲染出错：{message}',
@@ -257,6 +260,8 @@ window.__ModuleLoader__.load({
         'search.metaHits': '{hits} matches · {groups} files · {scanned} scanned',
         'search.timedOut': 'Scan hit its time limit; results may be partial',
         'tab.reveal': 'Reveal in file tree',
+        'tab.plainText': 'Plain text mode (no highlighting)',
+        'tab.highlight': 'Restore syntax highlighting',
         'tab.closeOthers': 'Close others ({count})',
         'tab.closeAll': 'Close all',
         'tab.toPreview': 'Switch to highlighted preview',
@@ -287,6 +292,7 @@ window.__ModuleLoader__.load({
         'banner.reload': 'Reload',
         'banner.keep': 'Keep my version',
         'banner.plainMode': 'Large file: per-line highlighting is off to stay responsive (editing and saving still work)',
+        'banner.plainForced': 'Plain text mode: highlighting is off (right-click the tab to restore)',
         'banner.truncated': '{total}MB total, first {loaded}MB loaded (read-only preview)',
         'banner.encoding': 'Encoding: {encoding} — decoded for display. Saving would re-encode the file, so this tab is read-only.',
         'banner.renderError': 'IDE render failed: {message}',
@@ -809,8 +815,9 @@ window.__ModuleLoader__.load({
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
+      const forced = Boolean(tab && tab.plain)
       const cached = documentCache.get(path)
-      if (cached && cached.text === text) return cached.doc
+      if (cached && cached.text === text && cached.forced === forced) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide
@@ -831,9 +838,9 @@ window.__ModuleLoader__.load({
       // minified line must keep its colours. The line ceiling is separate: the
       // highlight layer stops at 20000 lines, so past that the transparent textarea
       // would draw over nothing.
-      const plainMode = Boolean(
-        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
-      )
+      const plainMode =
+        forced ||
+        Boolean(tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)))
 
       let rows = []
       let starts = []
@@ -848,7 +855,7 @@ window.__ModuleLoader__.load({
       }
       const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
-      documentCache.set(path, { text, doc })
+      documentCache.set(path, { text, doc, forced })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
         const oldest = documentCache.keys().next().value
         documentCache.delete(oldest)
@@ -4108,6 +4115,10 @@ window.__ModuleLoader__.load({
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
                     { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
+                    {
+                      label: item.plain ? t('tab.highlight') : t('tab.plainText'),
+                      run: () => patchTab(item.path, (tab) => ({ plain: !tab.plain })),
+                    },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
@@ -4400,7 +4411,7 @@ window.__ModuleLoader__.load({
             )
           : null,
         tab && plainMode
-          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t(tab.plain ? 'banner.plainForced' : 'banner.plainMode'))
           : null,
         tab && tab.truncated
           ? h(

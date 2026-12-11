@@ -71,8 +71,9 @@
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
+      const forced = Boolean(tab && tab.plain)
       const cached = documentCache.get(path)
-      if (cached && cached.text === text) return cached.doc
+      if (cached && cached.text === text && cached.forced === forced) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide
@@ -93,9 +94,9 @@
       // minified line must keep its colours. The line ceiling is separate: the
       // highlight layer stops at 20000 lines, so past that the transparent textarea
       // would draw over nothing.
-      const plainMode = Boolean(
-        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
-      )
+      const plainMode =
+        forced ||
+        Boolean(tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)))
 
       let rows = []
       let starts = []
@@ -110,7 +111,7 @@
       }
       const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
-      documentCache.set(path, { text, doc })
+      documentCache.set(path, { text, doc, forced })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
         const oldest = documentCache.keys().next().value
         documentCache.delete(oldest)

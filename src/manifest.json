@@ -6,8 +6,8 @@
   },
   {
     "name": "01-i18n",
-    "lines": 390,
-    "bytes": 22991
+    "lines": 396,
+    "bytes": 23424
   },
   {
     "name": "02-store",
@@ -31,8 +31,8 @@
   },
   {
     "name": "06-editor",
-    "lines": 384,
-    "bytes": 15066
+    "lines": 385,
+    "bytes": 15158
   },
   {
     "name": "07-search",
@@ -111,8 +111,8 @@
   },
   {
     "name": "21-editorpane",
-    "lines": 885,
-    "bytes": 39387
+    "lines": 889,
+    "bytes": 39638
   },
   {
     "name": "21b-codelayers",
