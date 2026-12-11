@@ -12,6 +12,9 @@
     }
 
     function highlightLine(line) {
+      // Defensive: a render that hands over an undefined line used to throw inside
+      // charAt and take the whole IDE overlay down with it.
+      if (typeof line !== 'string') return []
       const parts = []
       const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|#[^\n]*)|(\b\d[\d._]*\b)|([A-Za-z_$][\w$]*)/g
       let last = 0

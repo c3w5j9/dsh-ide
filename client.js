@@ -3555,6 +3555,9 @@ window.__ModuleLoader__.load({
     }
 
     function highlightLine(line) {
+      // Defensive: a render that hands over an undefined line used to throw inside
+      // charAt and take the whole IDE overlay down with it.
+      if (typeof line !== 'string') return []
       const parts = []
       const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|#[^\n]*)|(\b\d[\d._]*\b)|([A-Za-z_$][\w$]*)/g
       let last = 0
@@ -4735,10 +4738,14 @@ window.__ModuleLoader__.load({
       const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, false, Boolean(props.plain), null, canvasRef)
       const digits = Math.max(3, String(Math.max(lineCount, 1)).length)
       const rows = []
+      // Same clamp as the paint layer: a stale window from a longer file must not
+      // reach past this one's last line.
+      const start = Math.min(win.start, Math.max(0, lineCount))
+      const end = Math.min(win.end, lineCount)
       if (!props.plain && lineCount) {
-        for (let index = win.start; index < win.end; index += 1) {
+        for (let index = start; index < end; index += 1) {
           rows.push(
-            h('div', { key: index, className: 'dide-gutter-line', style: { top: (index - win.start) * LINE_PX + 'px' } }, String(index + 1)),
+            h('div', { key: index, className: 'dide-gutter-line', style: { top: (index - start) * LINE_PX + 'px' } }, String(index + 1)),
           )
         }
       }
@@ -4748,7 +4755,7 @@ window.__ModuleLoader__.load({
         rows.length
           ? h(
               'div',
-              { className: 'dide-gutter-canvas', ref: canvasRef, style: { height: (win.end - win.start) * LINE_PX + 'px' } },
+              { className: 'dide-gutter-canvas', ref: canvasRef, style: { height: (end - start) * LINE_PX + 'px' } },
               rows,
             )
           : null,
@@ -4776,14 +4783,19 @@ window.__ModuleLoader__.load({
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
       const rows = []
-      for (let index = win.start; index < win.end; index += 1) {
+      // The window is state, so for one render after switching to a shorter file it
+      // still holds the previous file's range - indexing doc.rows with it handed
+      // undefined to the highlighter and threw mid-render.
+      const start = Math.min(win.start, Math.max(0, lineCount))
+      const end = Math.min(win.end, lineCount)
+      for (let index = start; index < end; index += 1) {
         rows.push(
           h(
             'div',
             {
               key: index,
               className: 'dide-hl-line',
-              style: { top: (index - win.start) * LINE_PX + 'px' },
+              style: { top: (index - start) * LINE_PX + 'px' },
             },
             props.renderLine(doc.rows[index], index),
           ),
@@ -4798,7 +4810,7 @@ window.__ModuleLoader__.load({
             className: 'dide-hl-canvas',
             ref: canvasRef,
             style: {
-              height: (win.end - win.start) * LINE_PX + 'px',
+              height: (end - start) * LINE_PX + 'px',
               width: Math.max(1, doc.longest || 1) + 'ch',
             },
           },
