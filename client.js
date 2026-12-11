@@ -4458,7 +4458,7 @@ window.__ModuleLoader__.load({
       try {
         const watcher = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
-            longTaskLog.push(Math.round(entry.duration))
+            longTaskLog.push({ ms: Math.round(entry.duration), at: Math.round(nowMs()) })
             if (longTaskLog.length > 30) longTaskLog.shift()
           }
         })
@@ -4480,6 +4480,7 @@ window.__ModuleLoader__.load({
       const render = scrollBurst.render
       const lines = scrollBurst.lines
       const tasks = longTaskLog.splice(0, longTaskLog.length)
+      const burstStart = scrollBurst.started
       scrollBurst.frames = 0
       scrollBurst.worst = 0
       scrollBurst.work = 0
@@ -4498,7 +4499,9 @@ window.__ModuleLoader__.load({
               avgGapMs: Math.round(span / frames),
               windowWorstMs: Number(work.toFixed(2)),
               layerRenderWorstMs: Number(render.toFixed(2)),
-              longTasks: tasks.length ? tasks.join(',') : '',
+              profiler: Boolean(React.Profiler),
+              longTasks: tasks.map((task) => task.ms).join(',') || '',
+              longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.at - burstStart))).join(','),
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -4572,7 +4575,11 @@ window.__ModuleLoader__.load({
       if (!props.plain && lineCount) {
         for (let index = win.start; index < win.end; index += 1) {
           rows.push(
-            h('div', { key: index, className: 'dide-gutter-line', style: { top: index * LINE_PX + 'px' } }, String(index + 1)),
+            h(
+              'div',
+              { key: index, className: 'dide-gutter-line', style: { transform: 'translateY(' + index * LINE_PX + 'px)' } },
+              String(index + 1),
+            ),
           )
         }
       }
@@ -4595,7 +4602,7 @@ window.__ModuleLoader__.load({
         rows.push(
           h(
             'div',
-            { key: index, className: 'dide-hl-line', style: { top: index * LINE_PX + 'px' } },
+            { key: index, className: 'dide-hl-line', style: { transform: 'translateY(' + index * LINE_PX + 'px)' } },
             props.renderLine(doc.rows[index], index),
           ),
         )
@@ -6201,8 +6208,10 @@ window.__ModuleLoader__.load({
 .dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
-.dide-gutter-line{position:absolute;left:0;right:0;height:20px;line-height:20px}
-.dide-gutter-canvas{position:relative}
+.dide-gutter-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px}
+/* Layout containment keeps the row churn inside: window steps replace transforms
+   without dirtying the 130k-tall scroll box around them. */
+.dide-gutter-canvas{position:relative;contain:layout style}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
@@ -6210,10 +6219,11 @@ window.__ModuleLoader__.load({
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
-.dide-hl-line{position:absolute;left:0;right:0;height:20px;line-height:20px;white-space:pre}
+.dide-hl-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px;white-space:pre}
 /* Virtualised rows sit inside this canvas, whose height is the full document:
-   scrollHeight has to match the textarea's or scrollTop sync drifts. */
-.dide-hl-canvas{position:relative}
+   scrollHeight has to match the textarea's or scrollTop sync drifts. Rows are
+   positioned with transforms so a window step never invalidates layout. */
+.dide-hl-canvas{position:relative;contain:layout style}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}

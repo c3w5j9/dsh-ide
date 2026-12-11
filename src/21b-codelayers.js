@@ -46,7 +46,7 @@
       try {
         const watcher = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
-            longTaskLog.push(Math.round(entry.duration))
+            longTaskLog.push({ ms: Math.round(entry.duration), at: Math.round(nowMs()) })
             if (longTaskLog.length > 30) longTaskLog.shift()
           }
         })
@@ -68,6 +68,7 @@
       const render = scrollBurst.render
       const lines = scrollBurst.lines
       const tasks = longTaskLog.splice(0, longTaskLog.length)
+      const burstStart = scrollBurst.started
       scrollBurst.frames = 0
       scrollBurst.worst = 0
       scrollBurst.work = 0
@@ -86,7 +87,9 @@
               avgGapMs: Math.round(span / frames),
               windowWorstMs: Number(work.toFixed(2)),
               layerRenderWorstMs: Number(render.toFixed(2)),
-              longTasks: tasks.length ? tasks.join(',') : '',
+              profiler: Boolean(React.Profiler),
+              longTasks: tasks.map((task) => task.ms).join(',') || '',
+              longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.at - burstStart))).join(','),
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -160,7 +163,11 @@
       if (!props.plain && lineCount) {
         for (let index = win.start; index < win.end; index += 1) {
           rows.push(
-            h('div', { key: index, className: 'dide-gutter-line', style: { top: index * LINE_PX + 'px' } }, String(index + 1)),
+            h(
+              'div',
+              { key: index, className: 'dide-gutter-line', style: { transform: 'translateY(' + index * LINE_PX + 'px)' } },
+              String(index + 1),
+            ),
           )
         }
       }
@@ -183,7 +190,7 @@
         rows.push(
           h(
             'div',
-            { key: index, className: 'dide-hl-line', style: { top: index * LINE_PX + 'px' } },
+            { key: index, className: 'dide-hl-line', style: { transform: 'translateY(' + index * LINE_PX + 'px)' } },
             props.renderLine(doc.rows[index], index),
           ),
         )
