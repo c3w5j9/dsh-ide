@@ -528,8 +528,8 @@ window.__ModuleLoader__.load({
     // Compressed mode: the middle column must never fall under a third of the
     // width, which is what a narrow window inherits from a layout dragged wide on
     // a big screen. When it would, the three columns drop their pixel widths and
-    // share the space 2 : 4 : 4 (tree, editor, session).
-    const COMPACT_SHARES = [2, 4, 4]
+    // share the space 1 : 5 : 4 (tree, editor, session).
+    const COMPACT_SHARES = [1, 5, 4]
 
     function wantsCompact(width, left, right) {
       return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
@@ -5504,9 +5504,9 @@ window.__ModuleLoader__.load({
 .dide-main{flex:1;display:flex;min-height:0}
 /* Narrow window: the middle column must never fall under a third of the width, so
    when the stored side widths would do exactly that, the panes drop their pixel
-   widths and share the space 2 : 4 : 4 - tree, editor, session. */
-.dide-main-compact .dide-pane-left{flex:2 1 0;min-width:0;width:auto}
-.dide-main-compact .dide-pane-mid{flex:4 1 0;min-width:0;width:auto}
+   widths and share the space 1 : 5 : 4 - tree, editor, session. */
+.dide-main-compact .dide-pane-left{flex:1 1 0;min-width:0;width:auto}
+.dide-main-compact .dide-pane-mid{flex:5 1 0;min-width:0;width:auto}
 .dide-main-compact .dide-pane-right{flex:4 1 0;min-width:0;width:auto}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
