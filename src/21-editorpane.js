@@ -621,6 +621,18 @@
                   'button',
                   {
                     type: 'button',
+                    className: 'dide-icon-btn' + (tab.plain ? ' dide-icon-btn-strong' : ''),
+                    title: tab.plain ? t('tab.highlight') : t('tab.plainText'),
+                    onClick: () => patchTab(tab.path, (item) => ({ plain: !item.plain })),
+                  },
+                  h('span', { className: 'dide-aa' }, 'Aa'),
+                )
+              : null,
+            tab && isTextTab(tab)
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
                     className: 'dide-icon-btn',
                     title: tab.mode === 'edit' ? t('tab.toPreview') : t('tab.toEdit'),
                     onClick: () => patchTab(tab.path, (item) => ({ mode: item.mode === 'edit' ? 'preview' : 'edit' })),

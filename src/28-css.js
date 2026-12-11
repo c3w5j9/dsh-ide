@@ -328,6 +328,8 @@
   background:var(--dide-surface-2);color-scheme:light}
 .dide-pdf-bar{z-index:3}
 .dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
+/* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
+.dide-aa{font-size:11px;font-weight:600;letter-spacing:.2px;line-height:1;font-family:var(--dide-mono)}
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
 .dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}

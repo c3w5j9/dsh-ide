@@ -4168,6 +4168,18 @@ window.__ModuleLoader__.load({
                   'button',
                   {
                     type: 'button',
+                    className: 'dide-icon-btn' + (tab.plain ? ' dide-icon-btn-strong' : ''),
+                    title: tab.plain ? t('tab.highlight') : t('tab.plainText'),
+                    onClick: () => patchTab(tab.path, (item) => ({ plain: !item.plain })),
+                  },
+                  h('span', { className: 'dide-aa' }, 'Aa'),
+                )
+              : null,
+            tab && isTextTab(tab)
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
                     className: 'dide-icon-btn',
                     title: tab.mode === 'edit' ? t('tab.toPreview') : t('tab.toEdit'),
                     onClick: () => patchTab(tab.path, (item) => ({ mode: item.mode === 'edit' ? 'preview' : 'edit' })),
@@ -6402,6 +6414,8 @@ window.__ModuleLoader__.load({
   background:var(--dide-surface-2);color-scheme:light}
 .dide-pdf-bar{z-index:3}
 .dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
+/* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
+.dide-aa{font-size:11px;font-weight:600;letter-spacing:.2px;line-height:1;font-family:var(--dide-mono)}
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
 .dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}
