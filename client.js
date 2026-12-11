@@ -4550,6 +4550,10 @@ window.__ModuleLoader__.load({
     // preview from that click; in IDE mode the middle pane is the file viewer, so
     // the click is intercepted in the capture phase before the card's handler runs.
     const CHAT_CARD_SELECTOR = '[data-presented-file]'
+    // The "N files changed" card is a different component: each row (and the header
+    // of a single-file card) points at a hidden span through `aria-describedby`;
+    // that span holds the resolved absolute path.
+    const CHANGES_SELECTOR = '[data-changed-files]'
     const ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/
 
     function chatCardPath(node) {
@@ -4566,6 +4570,25 @@ window.__ModuleLoader__.load({
       return root.replace(/[\\/]+$/, '') + separator + rest
     }
 
+    function changedFilePath(node) {
+      if (!node || typeof document === 'undefined') return ''
+      let element = node.nodeType === 1 ? node : null
+      while (element && element !== document.body) {
+        const id = element.getAttribute ? element.getAttribute('aria-describedby') : null
+        if (id) {
+          const holder = document.getElementById(id)
+          const text = holder && holder.textContent ? holder.textContent.trim() : ''
+          if (text) return text
+        }
+        if (element.hasAttribute && element.hasAttribute('data-changed-files')) break
+        element = element.parentElement
+      }
+      // Fallback: the hidden path span lives next to the row inside its list item.
+      const row = node.closest ? node.closest('li') : null
+      const hidden = row ? row.querySelector('span[hidden]') : null
+      return hidden && hidden.textContent ? hidden.textContent.trim() : ''
+    }
+
     function ChatPane({ contentRef, composerRef }) {
       const paneRef = React.useRef(null)
       React.useEffect(() => {
@@ -4573,9 +4596,12 @@ window.__ModuleLoader__.load({
         if (!node) return undefined
         const onClick = (event) => {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-          const card = event.target && event.target.closest ? event.target.closest(CHAT_CARD_SELECTOR) : null
-          if (!card) return
-          const path = chatCardPath(card)
+          const target = event.target
+          if (!target || typeof target.closest !== 'function') return
+          let path = ''
+          const card = target.closest(CHAT_CARD_SELECTOR)
+          if (card) path = chatCardPath(card)
+          else if (target.closest(CHANGES_SELECTOR)) path = changedFilePath(target)
           if (!path) return
           event.preventDefault()
           event.stopPropagation()
