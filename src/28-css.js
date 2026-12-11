@@ -187,25 +187,26 @@
 .dide-tabs-actions{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding:0 6px 0 8px;
   border-left:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
 .dide-edit-wrap{flex:1;display:flex;min-height:0;overflow:hidden}
-.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
+.dide-gutter{flex:none;position:relative;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px}
-/* Layout containment keeps the row churn inside: window steps replace transforms
-   without dirtying the 130k-tall scroll box around them. */
-.dide-gutter-canvas{position:relative;contain:layout style}
+/* Same trick as the paint layer: a small box, moved by a transform, anchored to the
+   gutter's content box (padding 8px 8px 8px 12px). */
+.dide-gutter-canvas{position:absolute;top:8px;left:12px;right:8px;will-change:transform;contain:layout style}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
   font-family:var(--dide-mono);
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
-.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;contain:layout paint style}
+.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
 .dide-hl-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px;white-space:pre}
-/* Virtualised rows sit inside this canvas, whose height is the full document:
-   scrollHeight has to match the textarea's or scrollTop sync drifts. Rows are
-   positioned with transforms so a window step never invalidates layout. */
-.dide-hl-canvas{position:relative;contain:layout style}
+/* The window of mounted lines is a small absolutely positioned box, moved by a
+   transform instead of scrolling a document-tall element: a transform is handled by
+   the compositor, a scrollTop write repaints. It is anchored to the pre's content
+   box (padding 8px 12px), which is where the textarea's text starts. */
+.dide-hl-canvas{position:absolute;top:8px;left:12px;will-change:transform;contain:layout style paint}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}

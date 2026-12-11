@@ -303,8 +303,7 @@
         const ratio = Math.min(1, Math.max(0, (event.clientY - box.top - boxHeight / 2) / track))
         const scrollable = Math.max(0, node.scrollHeight - node.clientHeight)
         node.scrollTop = Math.max(0, Math.min(scrollable, ratio * scrollable))
-        if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
-        if (highlightRef.current) highlightRef.current.scrollTop = node.scrollTop
+        // The layers follow the textarea's own scroll event; nothing to sync here.
         syncMinimap(node)
       }
 
@@ -386,13 +385,9 @@
           // Each tab remembers where it was left; only a first visit starts at
           // the top.
           const remembered = editorScroll.get(tab && tab.path) || { top: 0, left: 0 }
+          // The paint layer follows through the scroll event this fires.
           node.scrollTop = remembered.top
           node.scrollLeft = remembered.left
-          if (highlightRef.current) {
-            highlightRef.current.scrollTop = remembered.top
-            highlightRef.current.scrollLeft = remembered.left
-          }
-          if (gutterRef.current) gutterRef.current.scrollTop = remembered.top
         }
         if (tab && tab.mode === 'edit' && node) node.focus()
       }, [tab && tab.path])
@@ -785,11 +780,9 @@
                     onScroll: (event) => {
                       const node = event.target
                       if (tab) editorScroll.set(tab.path, { top: node.scrollTop, left: node.scrollLeft })
-                      if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
-                      if (highlightRef.current) {
-                        highlightRef.current.scrollTop = node.scrollTop
-                        highlightRef.current.scrollLeft = node.scrollLeft
-                      }
+                      // The paint layers track this scroll with their own passive
+                      // listener and a transform; writing their scrollTop here would
+                      // repaint two more scroll boxes every frame.
                       syncMinimap(node)
                     },
                     onSelect: (event) => updateCaret(event.target, tab.text),
