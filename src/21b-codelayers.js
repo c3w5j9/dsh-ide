@@ -229,7 +229,7 @@
     // The translate is written straight from the scroll event (one style write on a
     // composited layer): waiting for the animation frame would let the painted text
     // lag a frame behind the caret. Plain mode has no window - the pre itself scrolls.
-    function useCodeWindow(targetRef, lineCount, resetKey, probe, plain, layerRef, gutterRef, degrade) {
+    function useCodeWindow(targetRef, lineCount, resetKey, probe, plain, layerRef, gutterRef) {
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
       const winRef = React.useRef(win)
       winRef.current = win
@@ -238,16 +238,6 @@
       React.useLayoutEffect(() => {
         const node = targetRef.current
         if (!node) return undefined
-        // While the wheel moves on a big file the coloured layer steps aside and the
-        // textarea's own text is shown: same font, same offsets, nothing to lay out.
-        const code = node.parentElement
-        let idle = 0
-        const markScrolling = () => {
-          if (!degrade || !code) return
-          if (!code.classList.contains('is-scrolling')) code.classList.add('is-scrolling')
-          window.clearTimeout(idle)
-          idle = window.setTimeout(() => code.classList.remove('is-scrolling'), 220)
-        }
         let frame = 0
         const place = () => {
           const top = winRef.current.start * LINE_PX - node.scrollTop
@@ -286,7 +276,6 @@
           frame = window.requestAnimationFrame(apply)
         }
         const onScroll = () => {
-          markScrolling()
           place()
           schedule()
         }
@@ -301,10 +290,8 @@
           node.removeEventListener('scroll', onScroll)
           if (observer) observer.disconnect()
           if (frame) window.cancelAnimationFrame(frame)
-          window.clearTimeout(idle)
-          if (code) code.classList.remove('is-scrolling')
         }
-      }, [targetRef, lineCount, resetKey, layerRef, gutterRef, plain, degrade])
+      }, [targetRef, lineCount, resetKey, layerRef, gutterRef, plain])
       return win
     }
 
@@ -334,10 +321,6 @@
       )
     }
 
-    // Below this many lines the coloured view scrolls fine, and hiding it would only
-    // make the colours flicker.
-    const DEGRADE_ABOVE_LINES = 600
-
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
@@ -351,16 +334,10 @@
         plain,
         plain ? props.layerRef : canvasRef,
         null,
-        !plain && lineCount >= DEGRADE_ABOVE_LINES,
       )
       React.useEffect(() => {
         scheduleIdleProbe()
       }, [])
-      // A coloured 7000-line file scrolls slower than a plain one. Rather than
-      // swapping the DOM (which flashed), the paint layer is simply hidden while the
-      // wheel is moving and the textarea's own text - already sitting under it, in
-      // the same font at the same offsets - is revealed. Nothing moves, nothing
-      // re-renders: one class on, one class off.
       if (plain) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }

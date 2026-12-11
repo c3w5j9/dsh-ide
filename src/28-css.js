@@ -210,11 +210,6 @@
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}
-/* While the wheel moves on a big file the coloured layer steps aside and the
-   textarea's own text - same font, same padding, same scroll offset - is revealed.
-   No DOM change, no relayout: one class on, one class off. */
-.dide-code.is-scrolling .dide-hl{visibility:hidden}
-.dide-code.is-scrolling .dide-textarea{color:var(--dide-label);-webkit-text-fill-color:var(--dide-label)}
 .dide-textarea::selection{background:color-mix(in srgb,var(--dide-accent) 34%,transparent)}
 .dide-preview-wrap{flex:1;min-height:0;overflow:auto}
 .dide-preview{margin:0;padding:8px 12px;font-family:var(--dide-mono);font-size:12.5px;line-height:20px}

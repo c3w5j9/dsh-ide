@@ -31,8 +31,8 @@
   },
   {
     "name": "06-editor",
-    "lines": 385,
-    "bytes": 15158
+    "lines": 388,
+    "bytes": 15401
   },
   {
     "name": "07-search",
@@ -116,8 +116,8 @@
   },
   {
     "name": "21b-codelayers",
-    "lines": 400,
-    "bytes": 16090
+    "lines": 377,
+    "bytes": 14830
   },
   {
     "name": "22-welcome",
@@ -151,8 +151,8 @@
   },
   {
     "name": "28-css",
-    "lines": 554,
-    "bytes": 41406
+    "lines": 549,
+    "bytes": 41023
   },
   {
     "name": "29-apply",

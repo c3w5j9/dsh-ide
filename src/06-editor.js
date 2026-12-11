@@ -94,9 +94,12 @@
       // minified line must keep its colours. The line ceiling is separate: the
       // highlight layer stops at 20000 lines, so past that the transparent textarea
       // would draw over nothing.
+      // Measured: past a few thousand lines the coloured view scrolls visibly worse
+      // than the plain one, while the plain one is smooth. Big files therefore open
+      // plain by default; the Aa button brings the colours back per tab.
       const plainMode =
         forced ||
-        Boolean(tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)))
+        Boolean(tab && (text.length > 2000000 || lineCount > 4000 || (longest > 8000 && text.length > 400000)))
 
       let rows = []
       let starts = []
