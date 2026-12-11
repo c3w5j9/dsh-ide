@@ -2080,18 +2080,32 @@ window.__ModuleLoader__.load({
           report('chat-forgot', target.key)
         }
 
-        const sweep = () => {
+        // layoutBlank reads rects, and a read right after the editor wrote scrollTop
+        // forces a full layout. The timer path therefore only re-measures every few
+        // seconds; anything that actually re-attached the conversation measures now.
+        let lastBlank = 0
+        const sweep = (force) => {
+          let changed = false
           for (const target of RELOCATIONS) {
             const entry = moved.get(target.key)
             const slot = slotOf(target)
             if (entry) {
               const current = document.querySelector(target.selector)
-              if (current && current !== entry.node) forget(target)
-              else if (!slot || !slot.contains(entry.node)) detach(target)
+              if (current && current !== entry.node) {
+                forget(target)
+                changed = true
+              } else if (!slot || !slot.contains(entry.node)) {
+                detach(target)
+                changed = true
+              }
             }
-            if (!moved.has(target.key)) attach(target)
+            if (!moved.has(target.key) && attach(target)) changed = true
           }
-          layoutBlank()
+          const now = Date.now()
+          if (force || changed || now - lastBlank > 4000) {
+            lastBlank = now
+            layoutBlank()
+          }
         }
 
         // A session with no transcript still renders its hero inside the composer
@@ -2150,7 +2164,7 @@ window.__ModuleLoader__.load({
           }
         }
 
-        sweep()
+        sweep(true)
 
         // A transcript streams while it is open and the app remounts it on its
         // own schedule, so polling every 400 ms left a visible gap. Child-list
@@ -2159,30 +2173,52 @@ window.__ModuleLoader__.load({
         // anything the observer cannot see.
         let pending = 0
         let lastSweep = Date.now()
-        const runSweep = () => {
+        const runSweep = (force) => {
           if (stopped) return
           lastSweep = Date.now()
-          sweep()
+          sweep(force)
         }
         const schedule = () => {
           if (stopped || pending) return
           const wait = Math.max(0, 120 - (Date.now() - lastSweep))
           pending = window.setTimeout(() => {
             pending = 0
-            runSweep()
+            runSweep(true)
           }, wait)
         }
 
         let observer = null
         if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
-          observer = new MutationObserver(schedule)
+          // Our own panes churn constantly while the editor scrolls, the tree loads
+          // or the status bar updates. None of that can move the conversation, and
+          // every scheduled sweep costs a forced layout - so those records are
+          // dropped before they schedule anything.
+          const ours = ['.dide-pane-mid', '.dide-pane-left', '.dide-topbar', '.dide-status', '.dide-palette', '.dide-menu']
+          const relevant = (records) => {
+            for (const record of records) {
+              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
+              if (!node || typeof node.closest !== 'function') return true
+              let inside = false
+              for (const selector of ours) {
+                if (node.closest(selector)) {
+                  inside = true
+                  break
+                }
+              }
+              if (!inside) return true
+            }
+            return false
+          }
+          observer = new MutationObserver((records) => {
+            if (relevant(records)) schedule()
+          })
           // Child lists only: attribute and text churn inside a streaming reply
           // happens constantly and never changes what we need to move.
           observer.observe(document.body, { childList: true, subtree: true })
         }
         const timer = window.setInterval(() => {
           if (stopped) return
-          runSweep()
+          runSweep(false)
         }, 1000)
 
         return () => {
@@ -5788,10 +5824,13 @@ window.__ModuleLoader__.load({
       }
 
       React.useEffect(() => {
+        // getComputedStyle forces a style recalc; the theme changes far less often
+        // than every 1.5s, and this timer used to tick right through scrolling.
         const timer = window.setInterval(() => {
+          if (document.hidden) return
           const next = readTheme()
           setTheme((prev) => (prev === next ? prev : next))
-        }, 1500)
+        }, 3000)
         return () => window.clearInterval(timer)
       }, [])
 

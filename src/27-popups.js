@@ -222,10 +222,13 @@
       }
 
       React.useEffect(() => {
+        // getComputedStyle forces a style recalc; the theme changes far less often
+        // than every 1.5s, and this timer used to tick right through scrolling.
         const timer = window.setInterval(() => {
+          if (document.hidden) return
           const next = readTheme()
           setTheme((prev) => (prev === next ? prev : next))
-        }, 1500)
+        }, 3000)
         return () => window.clearInterval(timer)
       }, [])
 
