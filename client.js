@@ -527,12 +527,25 @@ window.__ModuleLoader__.load({
 
     // Compressed mode: the middle column must never fall under a third of the
     // width, which is what a narrow window inherits from a layout dragged wide on
-    // a big screen. When it would, the three columns drop their pixel widths and
-    // share the space 1 : 5 : 4 (tree, editor, session).
-    const COMPACT_SHARES = [1, 5, 4]
+    // a big screen. When it would, the split is computed from the available width
+    // instead of a constant ratio: the tree needs enough room for a file name, the
+    // session column must not swallow the editor.
+    const COMPACT_TREE_MIN = 200
+    const COMPACT_TREE_MAX = 260
+    const COMPACT_CHAT_MIN = 300
+    const COMPACT_CHAT_RATIO = 0.42
+    const GUTTERS = 14
 
     function wantsCompact(width, left, right) {
       return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
+    }
+
+    function compactWidths(width) {
+      const room = Math.max(0, width - GUTTERS)
+      const left = Math.min(COMPACT_TREE_MAX, Math.max(COMPACT_TREE_MIN, Math.round(room * 0.16)))
+      const chat = Math.round((room - left) * COMPACT_CHAT_RATIO)
+      const right = Math.min(Math.round(room * 0.45), Math.max(COMPACT_CHAT_MIN, chat))
+      return { left: left, right: right }
     }
 
     function persistLayout() {
@@ -5260,16 +5273,14 @@ window.__ModuleLoader__.load({
       const left = Number(ui.left) || DEFAULT_LEFT
       const right = Number(ui.right) || DEFAULT_RIGHT
       const compact = !manual && wantsCompact(mainWidth, left, right)
-      // Taking hold of a divider while the panes are proportionally split starts
-      // the drag from what is actually on screen, not from a pixel width the user
-      // cannot see any more.
+      const sizes = compact ? compactWidths(mainWidth) : null
+      const paneLeft = sizes ? sizes.left : left
+      const paneRight = sizes ? sizes.right : right
+      // Taking hold of a divider in compact mode starts the drag from what is on
+      // screen, not from a pixel width the user cannot see any more.
       const grab = () => {
-        if (compact) {
-          const unit = Math.round((mainWidth - 14) / 10)
-          uiStore.set({
-            left: Math.max(MIN_LEFT, unit * COMPACT_SHARES[0]),
-            right: Math.max(MIN_RIGHT, unit * COMPACT_SHARES[2]),
-          })
+        if (sizes) {
+          uiStore.set({ left: sizes.left, right: sizes.right })
           persistLayout()
         }
         setManual(true)
@@ -5383,19 +5394,11 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h(
-            'div',
-            { className: 'dide-pane dide-pane-left', style: compact ? undefined : { width: left + 'px' } },
-            h(FilePane),
-          ),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(FilePane)),
           h(Resizer, { side: 'left', onGrab: grab }),
           h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h(
-            'div',
-            { className: 'dide-pane dide-pane-right', style: compact ? undefined : { width: right + 'px' } },
-            h(ChatPane, { contentRef, composerRef }),
-          ),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(ChatPane, { contentRef, composerRef })),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),
@@ -5502,12 +5505,10 @@ window.__ModuleLoader__.load({
 .dide-ws-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dide-ws-session-time{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
-/* Narrow window: the middle column must never fall under a third of the width, so
-   when the stored side widths would do exactly that, the panes drop their pixel
-   widths and share the space 1 : 5 : 4 - tree, editor, session. */
-.dide-main-compact .dide-pane-left{flex:1 1 0;min-width:0;width:auto}
-.dide-main-compact .dide-pane-mid{flex:5 1 0;min-width:0;width:auto}
-.dide-main-compact .dide-pane-right{flex:4 1 0;min-width:0;width:auto}
+/* Narrow window: the middle column must never fall under a third of the width.
+   The widths themselves are computed in compactWidths(); the class only relaxes
+   the panes so those numbers are what the browser lays out. */
+.dide-main-compact .dide-pane{min-width:0}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
 .dide-pane-mid{flex:1;background:var(--dsw-alias-bg-base,#101216)}

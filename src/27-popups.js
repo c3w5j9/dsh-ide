@@ -1,5 +1,5 @@
 // @section 27-popups
-// @needs COMPACT_SHARES, DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, MIN_LEFT, MIN_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
+// @needs DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
     /* ------------------------------------------------------ popups & palette */
 
     function ContextMenu() {
@@ -183,16 +183,14 @@
       const left = Number(ui.left) || DEFAULT_LEFT
       const right = Number(ui.right) || DEFAULT_RIGHT
       const compact = !manual && wantsCompact(mainWidth, left, right)
-      // Taking hold of a divider while the panes are proportionally split starts
-      // the drag from what is actually on screen, not from a pixel width the user
-      // cannot see any more.
+      const sizes = compact ? compactWidths(mainWidth) : null
+      const paneLeft = sizes ? sizes.left : left
+      const paneRight = sizes ? sizes.right : right
+      // Taking hold of a divider in compact mode starts the drag from what is on
+      // screen, not from a pixel width the user cannot see any more.
       const grab = () => {
-        if (compact) {
-          const unit = Math.round((mainWidth - 14) / 10)
-          uiStore.set({
-            left: Math.max(MIN_LEFT, unit * COMPACT_SHARES[0]),
-            right: Math.max(MIN_RIGHT, unit * COMPACT_SHARES[2]),
-          })
+        if (sizes) {
+          uiStore.set({ left: sizes.left, right: sizes.right })
           persistLayout()
         }
         setManual(true)
@@ -306,19 +304,11 @@
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h(
-            'div',
-            { className: 'dide-pane dide-pane-left', style: compact ? undefined : { width: left + 'px' } },
-            h(FilePane),
-          ),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(FilePane)),
           h(Resizer, { side: 'left', onGrab: grab }),
           h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h(
-            'div',
-            { className: 'dide-pane dide-pane-right', style: compact ? undefined : { width: right + 'px' } },
-            h(ChatPane, { contentRef, composerRef }),
-          ),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(ChatPane, { contentRef, composerRef })),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),

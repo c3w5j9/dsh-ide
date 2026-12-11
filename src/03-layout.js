@@ -30,12 +30,25 @@
 
     // Compressed mode: the middle column must never fall under a third of the
     // width, which is what a narrow window inherits from a layout dragged wide on
-    // a big screen. When it would, the three columns drop their pixel widths and
-    // share the space 1 : 5 : 4 (tree, editor, session).
-    const COMPACT_SHARES = [1, 5, 4]
+    // a big screen. When it would, the split is computed from the available width
+    // instead of a constant ratio: the tree needs enough room for a file name, the
+    // session column must not swallow the editor.
+    const COMPACT_TREE_MIN = 200
+    const COMPACT_TREE_MAX = 260
+    const COMPACT_CHAT_MIN = 300
+    const COMPACT_CHAT_RATIO = 0.42
+    const GUTTERS = 14
 
     function wantsCompact(width, left, right) {
       return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
+    }
+
+    function compactWidths(width) {
+      const room = Math.max(0, width - GUTTERS)
+      const left = Math.min(COMPACT_TREE_MAX, Math.max(COMPACT_TREE_MIN, Math.round(room * 0.16)))
+      const chat = Math.round((room - left) * COMPACT_CHAT_RATIO)
+      const right = Math.min(Math.round(room * 0.45), Math.max(COMPACT_CHAT_MIN, chat))
+      return { left: left, right: right }
     }
 
     function persistLayout() {
