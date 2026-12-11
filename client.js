@@ -4449,17 +4449,41 @@ window.__ModuleLoader__.load({
 
     // Jank meter: one summary per scroll burst, posted only when the burst really
     // stuttered. Smooth scrolling stays silent, so the log stays readable.
-    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, lines: 0, timer: 0 }
+    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, render: 0, lines: 0, timer: 0 }
+
+    // Long tasks are main-thread JS blocks (ours, the app's, or GC). If a stall in
+    // the frame gaps has no long task behind it, it is rendering/paint, not script.
+    const longTaskLog = []
+    if (typeof PerformanceObserver === 'function') {
+      try {
+        const watcher = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            longTaskLog.push(Math.round(entry.duration))
+            if (longTaskLog.length > 30) longTaskLog.shift()
+          }
+        })
+        watcher.observe({ entryTypes: ['longtask'] })
+      } catch {
+        /* entry type unsupported: the field stays empty */
+      }
+    }
+
+    function noteScrollRender(ms) {
+      if (ms > scrollBurst.render) scrollBurst.render = ms
+    }
 
     function flushScrollBurst() {
       const frames = scrollBurst.frames
       const span = scrollBurst.last - scrollBurst.started
       const worst = scrollBurst.worst
       const work = scrollBurst.work
+      const render = scrollBurst.render
       const lines = scrollBurst.lines
+      const tasks = longTaskLog.splice(0, longTaskLog.length)
       scrollBurst.frames = 0
       scrollBurst.worst = 0
       scrollBurst.work = 0
+      scrollBurst.render = 0
       if (frames < 12 || span < 250 || worst < 24) return
       try {
         void fetch(API + '/log', {
@@ -4473,6 +4497,8 @@ window.__ModuleLoader__.load({
               worstGapMs: Math.round(worst),
               avgGapMs: Math.round(span / frames),
               windowWorstMs: Number(work.toFixed(2)),
+              layerRenderWorstMs: Number(render.toFixed(2)),
+              longTasks: tasks.length ? tasks.join(',') : '',
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -4583,7 +4609,15 @@ window.__ModuleLoader__.load({
             className: 'dide-hl-canvas',
             style: { height: lineCount * LINE_PX + 'px', minWidth: Math.max(1, doc.longest || 1) + 'ch' },
           },
-          rows,
+          // A Profiler adds no DOM; it is how the layer's real render cost gets into
+          // the jank summary (windowWorstMs only covers the window calculation).
+          React.Profiler
+            ? h(
+                React.Profiler,
+                { id: 'dide-code-layer', onRender: (id, phase, actual) => noteScrollRender(actual) },
+                rows,
+              )
+            : rows,
         ),
       )
     }
