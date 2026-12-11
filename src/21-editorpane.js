@@ -357,7 +357,6 @@
       // cached per file: switching back to an unedited tab reuses its split.
       const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
-      const lineStarts = doc.starts
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
       // A closed find bar leaves its query behind; without the `find.open` guard
@@ -647,15 +646,13 @@
             : h(
                 'div',
                 { className: 'dide-edit-wrap' },
-                h(
-                  'div',
-                  { className: 'dide-gutter', ref: gutterRef },
-                  plainMode
-                    ? null
-                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
-                    h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
-                  ),
-                ),
+                h(LineGutter, {
+                  targetRef: textareaRef,
+                  gutterRef: gutterRef,
+                  lineCount: lineCount,
+                  plain: plainMode,
+                  resetKey: tab ? tab.path : '',
+                }),
                 plainMode
                   ? null
                   : h(
@@ -710,19 +707,13 @@
                 h(
                   'div',
                   { className: 'dide-code' },
-                  h(
-                    'pre',
-                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
-                    plainMode
-                      ? tab.text
-                      : lines.slice(0, 20000).map((line, index) =>
-                          h(
-                            'div',
-                            { key: index, className: 'dide-hl-line' },
-                            renderLine(line, index),
-                          ),
-                        ),
-                  ),
+                  h(CodeHighlight, {
+                    targetRef: textareaRef,
+                    layerRef: highlightRef,
+                    doc: doc,
+                    renderLine: renderLine,
+                    resetKey: tab ? tab.path : '',
+                  }),
                   h('textarea', {
                     ref: textareaRef,
                     className: 'dide-textarea',

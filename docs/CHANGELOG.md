@@ -1,5 +1,36 @@
 # 版本变更
 
+## 0.11.0 · 2026-12-12
+
+编辑区虚拟滚动。两万行文件不再一次性建 4 万个行容器。
+
+### 结构
+
+- 新增 `src/21b-codelayers.js`：`lineWindowFor()` 从一个 `scrollTop` 与视口高度算出要挂载的行区间（上下各留 14 行余量），`useLineWindow()` 跟随 textarea 的滚动盒、用 `requestAnimationFrame` 合并成每帧一次更新。
+- 高亮层与行号槽都改成「一个高度等于全文的容器 + 绝对定位的可见行」：**textarea 仍然是唯一的滚动者**，`scrollTop`/`scrollLeft` 照旧同步给两层，`scrollHeight` 与 textarea 一致（3000 行实测两边都是 60016px）。
+- `buildDocument()` 现在测得**准确的最长行**（原来只量前 4000 行），用它给高亮层的画布 `min-width`，横向滚动时高亮不会提前截断。
+
+### 对位验证
+
+不是「看起来对」，是量出来的：临时页面里并排放两个同样的编辑框，一个逐行完整渲染（对照组），一个用真实 `lineWindowFor()` 虚拟化，滚动到同一位置后逐行比较相对各自层顶的坐标。
+
+```
+window 47…98 / 3000 — 51 rows mounted
+scrollTop ref=1234 virt=1234 · scrollHeight ref=60016 virt=60016
+canvas height=60000px expected=60000px
+max |Δtop| text  = 0.000px · |Δleft| = 0.000px · |Δheight| = 0.000px
+max |Δtop| gutter= 0.000px
+sweep 0:0.000  1234:0.000  7777:0.000  59990:0.000
+RESULT: ALIGNED
+```
+
+四个滚动位置（含落在行中间的 1234、接近末尾的 59990）偏差全部 0.000px，行号槽同样 0.000px。
+
+### 边界
+
+- `plainMode`（>2MB / >2 万行）仍然直出全文、不虚拟化，也不再切分文本。
+- 预览模式（眼睛按钮）仍是静态渲染最多 4000 行，没跟着改。
+
 ## 0.10.1 · 2026-12-12
 
 继续处理热路径。

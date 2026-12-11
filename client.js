@@ -813,22 +813,19 @@ window.__ModuleLoader__.load({
       if (cached && cached.text === text) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
-      // line count, and the longest line among the first 4000.
+      // line count and the longest line. `longest` then sizes the paint layer wide
+      // enough for horizontal scrolling, so it is measured over every line.
       let lineCount = text ? 1 : 0
       let longest = 0
       let lineStart = 0
-      let scanned = 0
       for (let index = 0; index < text.length; index += 1) {
         if (text.charCodeAt(index) !== 10) continue
-        if (scanned < 4000) {
-          const length = index - lineStart
-          if (length > longest) longest = length
-          scanned += 1
-        }
+        const length = index - lineStart
+        if (length > longest) longest = length
         lineCount += 1
         lineStart = index + 1
       }
-      if (text && scanned < 4000 && text.length - lineStart > longest) longest = text.length - lineStart
+      if (text && text.length - lineStart > longest) longest = text.length - lineStart
 
       // Only genuinely huge dumps lose highlighting; a 24KB HTML file with one long
       // minified line must keep its colours. The line ceiling is separate: the
@@ -849,7 +846,7 @@ window.__ModuleLoader__.load({
           at += rows[index].length + 1
         }
       }
-      const doc = { text, rows, starts, plainMode, lineCount: Math.max(rows.length || lineCount, 1) }
+      const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
       documentCache.set(path, { text, doc })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
@@ -3853,7 +3850,6 @@ window.__ModuleLoader__.load({
       // cached per file: switching back to an unedited tab reuses its split.
       const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
-      const lineStarts = doc.starts
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
       // A closed find bar leaves its query behind; without the `find.open` guard
@@ -4143,15 +4139,13 @@ window.__ModuleLoader__.load({
             : h(
                 'div',
                 { className: 'dide-edit-wrap' },
-                h(
-                  'div',
-                  { className: 'dide-gutter', ref: gutterRef },
-                  plainMode
-                    ? null
-                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
-                    h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
-                  ),
-                ),
+                h(LineGutter, {
+                  targetRef: textareaRef,
+                  gutterRef: gutterRef,
+                  lineCount: lineCount,
+                  plain: plainMode,
+                  resetKey: tab ? tab.path : '',
+                }),
                 plainMode
                   ? null
                   : h(
@@ -4206,19 +4200,13 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dide-code' },
-                  h(
-                    'pre',
-                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
-                    plainMode
-                      ? tab.text
-                      : lines.slice(0, 20000).map((line, index) =>
-                          h(
-                            'div',
-                            { key: index, className: 'dide-hl-line' },
-                            renderLine(line, index),
-                          ),
-                        ),
-                  ),
+                  h(CodeHighlight, {
+                    targetRef: textareaRef,
+                    layerRef: highlightRef,
+                    doc: doc,
+                    renderLine: renderLine,
+                    resetKey: tab ? tab.path : '',
+                  }),
                   h('textarea', {
                     ref: textareaRef,
                     className: 'dide-textarea',
@@ -4344,6 +4332,108 @@ window.__ModuleLoader__.load({
     // First screen of a workspace: where you are, what to do next, and the few
     // files worth opening. Shown whenever no tab is open, so a fresh folder is
     // never a blank pane.
+    /* --------------------------------------------------------- code layers */
+
+    // The editor paints text in a layer under a transparent textarea, one element per
+    // line. A 20k-line file therefore mounted ~20k nodes (twice, with the gutter)
+    // before anything was visible. Only the lines inside the viewport are mounted
+    // now, each positioned at its own offset, so the painted text still sits exactly
+    // under the caret - the textarea keeps its full height and stays the scroller.
+    const LINE_PX = 20
+    const OVERSCAN = 14
+
+    function lineWindowFor(scrollTop, viewport, lineCount) {
+      if (!lineCount) return { start: 0, end: 0 }
+      const start = Math.max(0, Math.floor((scrollTop || 0) / LINE_PX) - OVERSCAN)
+      const span = Math.ceil((viewport || 0) / LINE_PX) + OVERSCAN * 2 + 2
+      return { start: start, end: Math.min(lineCount, start + Math.max(span, 1)) }
+    }
+
+    // Follows the textarea's scroll box. Coalesced into one update per animation
+    // frame, so a fast wheel costs one window change per frame, not one per event.
+    function useLineWindow(targetRef, lineCount, resetKey) {
+      // A default window for the first paint: the effect below refines it against
+      // the real viewport, but starting empty would flash an unlit editor.
+      const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
+      React.useEffect(() => {
+        const node = targetRef.current
+        if (!node) return undefined
+        let frame = 0
+        const apply = () => {
+          frame = 0
+          const next = lineWindowFor(node.scrollTop, node.clientHeight, lineCount)
+          setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
+        }
+        const schedule = () => {
+          if (frame) return
+          frame = window.requestAnimationFrame(apply)
+        }
+        apply()
+        node.addEventListener('scroll', schedule, { passive: true })
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(schedule)
+          observer.observe(node)
+        }
+        return () => {
+          node.removeEventListener('scroll', schedule)
+          if (observer) observer.disconnect()
+          if (frame) window.cancelAnimationFrame(frame)
+        }
+      }, [targetRef, lineCount, resetKey])
+      return win
+    }
+
+    function LineGutter(props) {
+      const lineCount = props.lineCount || 0
+      const win = useLineWindow(props.targetRef, lineCount, props.resetKey)
+      const digits = Math.max(3, String(Math.max(lineCount, 1)).length)
+      const rows = []
+      if (!props.plain && lineCount) {
+        for (let index = win.start; index < win.end; index += 1) {
+          rows.push(
+            h('div', { key: index, className: 'dide-gutter-line', style: { top: index * LINE_PX + 'px' } }, String(index + 1)),
+          )
+        }
+      }
+      return h(
+        'div',
+        { className: 'dide-gutter', ref: props.gutterRef, style: { width: digits + 1 + 'ch' } },
+        rows.length ? h('div', { className: 'dide-gutter-canvas', style: { height: lineCount * LINE_PX + 'px' } }, rows) : null,
+      )
+    }
+
+    function CodeHighlight(props) {
+      const doc = props.doc
+      const lineCount = doc.rows.length
+      const win = useLineWindow(props.targetRef, lineCount, props.resetKey)
+      if (doc.plainMode) {
+        return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
+      }
+      const rows = []
+      for (let index = win.start; index < win.end; index += 1) {
+        rows.push(
+          h(
+            'div',
+            { key: index, className: 'dide-hl-line', style: { top: index * LINE_PX + 'px' } },
+            props.renderLine(doc.rows[index], index),
+          ),
+        )
+      }
+      return h(
+        'pre',
+        { className: 'dide-hl', ref: props.layerRef, 'aria-hidden': 'true' },
+        h(
+          'div',
+          {
+            className: 'dide-hl-canvas',
+            style: { height: lineCount * LINE_PX + 'px', minWidth: Math.max(1, doc.longest || 1) + 'ch' },
+          },
+          rows,
+        ),
+      )
+    }
+
     function WelcomePane() {
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
@@ -5920,7 +6010,8 @@ window.__ModuleLoader__.load({
 .dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
-.dide-gutter-line{height:20px}
+.dide-gutter-line{position:absolute;left:0;right:0;height:20px;line-height:20px}
+.dide-gutter-canvas{position:relative}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
@@ -5928,7 +6019,10 @@ window.__ModuleLoader__.load({
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
-.dide-hl-line{height:20px;white-space:pre}
+.dide-hl-line{position:absolute;left:0;right:0;height:20px;line-height:20px;white-space:pre}
+/* Virtualised rows sit inside this canvas, whose height is the full document:
+   scrollHeight has to match the textarea's or scrollTop sync drifts. */
+.dide-hl-canvas{position:relative}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}

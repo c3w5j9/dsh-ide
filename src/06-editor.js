@@ -75,22 +75,19 @@
       if (cached && cached.text === text) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
-      // line count, and the longest line among the first 4000.
+      // line count and the longest line. `longest` then sizes the paint layer wide
+      // enough for horizontal scrolling, so it is measured over every line.
       let lineCount = text ? 1 : 0
       let longest = 0
       let lineStart = 0
-      let scanned = 0
       for (let index = 0; index < text.length; index += 1) {
         if (text.charCodeAt(index) !== 10) continue
-        if (scanned < 4000) {
-          const length = index - lineStart
-          if (length > longest) longest = length
-          scanned += 1
-        }
+        const length = index - lineStart
+        if (length > longest) longest = length
         lineCount += 1
         lineStart = index + 1
       }
-      if (text && scanned < 4000 && text.length - lineStart > longest) longest = text.length - lineStart
+      if (text && text.length - lineStart > longest) longest = text.length - lineStart
 
       // Only genuinely huge dumps lose highlighting; a 24KB HTML file with one long
       // minified line must keep its colours. The line ceiling is separate: the
@@ -111,7 +108,7 @@
           at += rows[index].length + 1
         }
       }
-      const doc = { text, rows, starts, plainMode, lineCount: Math.max(rows.length || lineCount, 1) }
+      const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
       documentCache.set(path, { text, doc })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
