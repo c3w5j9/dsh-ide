@@ -110,6 +110,7 @@ window.__ModuleLoader__.load({
         'banner.keep': '保留当前内容',
         'banner.plainMode': '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）',
         'banner.truncated': '文件共 {total}MB，仅加载前 {loaded}MB（只读预览）',
+        'banner.previewClipped': '预览只渲染前 {lines} 行（点眼睛切回编辑看全文）',
         'banner.encoding': '{encoding} 编码：已按该编码解码显示；写回会改变文件编码，因此本标签只读',
         'banner.renderError': 'IDE 渲染出错：{message}',
         'status.caret': '行 {line}，列 {col}',
@@ -208,6 +209,9 @@ window.__ModuleLoader__.load({
         'msg.encodingReadOnly': '该文件是 {encoding} 编码，保存会改变编码，已禁止写入',
         'msg.staleWarn': '{name} 在磁盘上已被改动，再次保存将覆盖',
         'msg.saveFailed': '保存失败：{error}',
+        'msg.saveNotText': '{name} 不是文本文件，没有可保存的内容',
+        'msg.saveTooLarge': '{name} 加上 JSON 转义超过 9MB 写入上限，无法保存',
+        'msg.noSessionRoot': '这个会话没有可用的工作目录；用顶栏「打开文件夹」选一个目录再继续',
         'msg.searchFailed': '搜索失败：{error}',
         'msg.followFailed': '切换失败：{error}',
         'msg.renamed': '已重命名为 {name}',
@@ -288,6 +292,7 @@ window.__ModuleLoader__.load({
         'banner.keep': 'Keep my version',
         'banner.plainMode': 'Large file: per-line highlighting is off to stay responsive (editing and saving still work)',
         'banner.truncated': '{total}MB total, first {loaded}MB loaded (read-only preview)',
+        'banner.previewClipped': 'Preview draws the first {lines} lines only (switch to edit with the eye button for the rest)',
         'banner.encoding': 'Encoding: {encoding} — decoded for display. Saving would re-encode the file, so this tab is read-only.',
         'banner.renderError': 'IDE render failed: {message}',
         'status.caret': 'Ln {line}, Col {col}',
@@ -386,6 +391,9 @@ window.__ModuleLoader__.load({
         'msg.encodingReadOnly': 'This file is {encoding}; saving would change its encoding, so writing is disabled',
         'msg.staleWarn': '{name} changed on disk; saving again overwrites it',
         'msg.saveFailed': 'Save failed: {error}',
+        'msg.saveNotText': '{name} is not a text file — there is nothing to save',
+        'msg.saveTooLarge': '{name} grows past the 9MB write limit once JSON-escaped, so it cannot be saved',
+        'msg.noSessionRoot': 'This session has no working directory; use "Open folder" in the top bar to pick one',
         'msg.searchFailed': 'Search failed: {error}',
         'msg.followFailed': 'Switch failed: {error}',
         'msg.renamed': 'Renamed to {name}',
@@ -806,6 +814,20 @@ window.__ModuleLoader__.load({
     const documentCache = new Map()
     const DOCUMENT_CACHE_SIZE = 12
 
+    // A stable small number per built document. The minimap keys its cached
+    // glyph layer on this instead of on `text.length`: an edit that keeps the
+    // length (a → b) left the old lines painted until the size changed.
+    let documentSerial = 0
+    const documentIds = new WeakMap()
+    function docId(doc) {
+      if (!doc) return 0
+      if (!documentIds.has(doc)) {
+        documentSerial += 1
+        documentIds.set(doc, documentSerial)
+      }
+      return documentIds.get(doc)
+    }
+
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
@@ -1092,8 +1114,11 @@ window.__ModuleLoader__.load({
       const tab = editorStore.get().tabs.find((item) => item.path === path)
       if (!tab) return
       // An image or binary tab has no editable body; writing it back would
-      // truncate the file to zero bytes.
-      if (tab.kind !== 'text' && tab.kind !== 'markdown') return
+      // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
+      if (tab.kind !== 'text' && tab.kind !== 'markdown') {
+        setMessage(t('msg.saveNotText', { name: tab.name }))
+        return
+      }
       // A truncated tab only holds the head of the file; saving it would delete
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
@@ -1104,6 +1129,13 @@ window.__ModuleLoader__.load({
       // change the file's encoding behind the user's back.
       if (tab.encoding && tab.encoding !== 'utf-8') {
         setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
+        return
+      }
+      // The Host caps the request body at 9MB. JSON escaping can push an 8MB
+      // file past that, and the user would only see an opaque "body too large"
+      // after the save silently did nothing.
+      if (JSON.stringify(tab.text).length > 9 * 1024 * 1024 - 4096) {
+        setMessage(t('msg.saveTooLarge', { name: tab.name }))
         return
       }
       uiStore.set({ busy: true })
@@ -1258,11 +1290,21 @@ window.__ModuleLoader__.load({
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       try {
         const info = await get('session', { sessionId: sid || '' })
+        // `resolved: false` means the Host fell back to its own process.cwd():
+        // that directory is not a workspace, so every later request would answer
+        // 403 outside workspace and the IDE would open empty. Prefer what we had,
+        // and stay unbound (with a hint) when there is nothing to fall back to.
+        const cwd = info && info.resolved && typeof info.cwd === 'string' && info.cwd ? info.cwd : null
         // Same session and the user picked a folder themselves: keep their
         // choice instead of snapping back to the session cwd. After a reload the
         // remembered workspace wins over the session cwd.
         const remembered = saved && saved.sessionId === sid && saved.root ? saved.root : null
-        const root = previous.root && previous.sessionId === sid ? previous.root : remembered || info.cwd
+        const root = previous.root && previous.sessionId === sid ? previous.root : remembered || cwd || null
+        if (!root) {
+          uiStore.set({ root: null })
+          setMessage(t('msg.noSessionRoot'))
+          return
+        }
         // Only a different workspace invalidates the tabs: reopening the same
         // one used to clear every unsaved edit on the floor for no reason.
         if (root !== previous.root) editorStore.set({ tabs: [], active: null })
@@ -1289,9 +1331,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function closeIde() {
+    // `skipConfirm` is only for callers that already asked the same question
+    // (switching workspace, session or folder): asking twice made the switch feel
+    // broken, and answering the second prompt with "cancel" used to be ignored
+    // while the app navigated away and dropped the tabs anyway.
+    function closeIde(skipConfirm) {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
-      if (dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return
+      if (!skipConfirm && dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return false
       saveIdeState()
       uiStore.set({ open: false })
       try {
@@ -1299,6 +1345,7 @@ window.__ModuleLoader__.load({
       } catch {
         /* private mode */
       }
+      return true
     }
 
     /* ------------------------------------------------------------- workspace */
@@ -1528,8 +1575,11 @@ window.__ModuleLoader__.load({
       const previous = uiStore.get().sessionId
       try {
         // Hand the conversation DOM back first: a node moved out of the old
-        // workspace would otherwise survive the switch inside our pane.
-        if (wasOpen) closeIde()
+        // workspace would otherwise survive the switch inside our pane. The
+        // caller already asked about unsaved tabs, so there is no second prompt
+        // here - a "cancel" at this point used to be ignored while the app
+        // navigated away and openIde dropped the tabs anyway.
+        if (wasOpen && !closeIde(true)) return
         await action(uiWorkspace)
         const next = await waitForNewSession(previous)
         if (wasOpen) {
@@ -1688,6 +1738,17 @@ window.__ModuleLoader__.load({
           for (const [dir, value] of Object.entries(state.expanded)) expanded[remap(dir)] = value
           return { entries, expanded }
         })
+        // Remembered scroll positions and the search results are keyed by path
+        // too; without this they keep pointing at the pre-rename names.
+        for (const key of [...editorScroll.keys()]) {
+          const moved = remap(key)
+          if (moved === key) continue
+          editorScroll.set(moved, editorScroll.get(key))
+          editorScroll.delete(key)
+        }
+        searchStore.set((state) => ({
+          results: state.results.map((hit) => ({ ...hit, path: remap(hit.path) })),
+        }))
         refreshAfterWrite(parentPath(entry.path))
         setMessage(t('msg.renamed', { name: name.trim() }))
       } catch (error) {
@@ -1814,8 +1875,11 @@ window.__ModuleLoader__.load({
       paletteStore.set({ open: false })
     }
 
-    // Subsequence score: every query character must appear in order; earlier
-    // matches and exact substrings win.
+    // Subsequence score: every query character must appear in order; an exact
+    // substring always outranks a scattered match, and among exact matches the
+    // earliest offset wins. Scattered matches are pushed past every exact one so
+    // they can never jump ahead of a real hit.
+    const SCATTER_BASE = 100000
     function fuzzyRank(path, query) {
       const lower = path.toLowerCase()
       const needle = query.toLowerCase()
@@ -1826,7 +1890,7 @@ window.__ModuleLoader__.load({
         at += 1
       }
       const exact = lower.lastIndexOf(needle)
-      return exact >= 0 ? exact : lower.length
+      return exact >= 0 ? exact : SCATTER_BASE + lower.length
     }
 
     function chooseQuickFile(relative) {
@@ -1916,14 +1980,28 @@ window.__ModuleLoader__.load({
         if (!tabs.length) return
         let versions
         try {
-          versions = (await postTo('stats', { paths: tabs.map((tab) => tab.path) })).versions
+          // The Host caps one stats call at 64 paths; a page with more tabs used
+          // to leave everything past the cap unwatched for good. Batches of 60
+          // keep a little room around that ceiling.
+          versions = {}
+          for (let index = 0; index < tabs.length; index += 60) {
+            const batch = tabs.slice(index, index + 60)
+            const data = await postTo('stats', { paths: batch.map((tab) => tab.path) })
+            Object.assign(versions, data.versions || {})
+          }
         } catch {
           /* scope moved or the host restarted: the next tick retries */
           return
         }
         for (const tab of tabs) {
           const next = versions ? versions[tab.path] : null
-          if (!next || next === tab.version) continue
+          // null means the file is gone (or no longer reachable): that is an
+          // external change too, so the tab must stop pretending it is fine.
+          if (!next) {
+            if (!tab.stale) patchTab(tab.path, () => ({ stale: true }))
+            continue
+          }
+          if (next === tab.version) continue
           if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
           else await reloadTab(tab.path)
         }
@@ -1933,6 +2011,16 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------ editor keys */
 
     const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'", '`': '`' }
+
+    // A keydown that belongs to an IME composition must never be treated as a
+    // command: Enter there means "commit this candidate", and intercepting it
+    // inserted a newline in the middle of a Chinese word.
+    function isComposingEvent(event) {
+      if (!event) return false
+      if (event.isComposing) return true
+      const native = event.nativeEvent
+      return Boolean((native && native.isComposing) || event.keyCode === 229)
+    }
 
     function commentToken(ext) {
       if (['py', 'sh', 'bash', 'zsh', 'yml', 'yaml', 'toml', 'ps1', 'rb', 'conf', 'ini'].includes(ext)) return '#'
@@ -1968,7 +2056,7 @@ window.__ModuleLoader__.load({
       window.requestAnimationFrame(() => {
         node.selectionStart = from
         node.selectionEnd = from + next.length
-        updateCaret(node, updated)
+        updateCaret(node, { ...tab, text: updated })
       })
     }
 
@@ -2142,7 +2230,7 @@ window.__ModuleLoader__.load({
             blank = row ? Boolean(row.blank) : contentHeight < chatHeight * 0.55
           }
           chat.classList.toggle('dide-chat-blank', blank)
-          if (!diagSent && typeof performance !== 'undefined') {
+          if (DEBUG && !diagSent && typeof performance !== 'undefined') {
             diagSent = true
             const box = (selector) => {
               const el = document.querySelector(selector)
@@ -3781,7 +3869,7 @@ window.__ModuleLoader__.load({
         const limit = Math.min(all.length, 8000)
         // Walking 8000 lines per scroll frame just to find the longest one showed up
         // in profiles; the answer only changes when the text does.
-        const textKey = String(tab.path || '') + '|' + tab.text.length
+        const textKey = String(tab.path || '') + '|' + docId(doc)
         if (!minimapMetricsRef.current || minimapMetricsRef.current.key !== textKey) {
           let longest = 1
           for (let index = 0; index < limit; index += 1) {
@@ -3798,7 +3886,7 @@ window.__ModuleLoader__.load({
         // Re-typesetting thousands of 2px runs on every scroll frame is what made
         // dragging stutter. The glyph layer is built once per (size, file, theme)
         // and only blitted afterwards.
-        const key = width + 'x' + height + '|' + String(tab.path || '') + '|' + tab.text.length + '|' + dark + '|' + sx.toFixed(2)
+        const key = width + 'x' + height + '|' + String(tab.path || '') + '|' + docId(doc) + '|' + dark + '|' + sx.toFixed(2)
         let layer = minimapLayerRef.current
         if (!layer || layer.key !== key) {
           const off = document.createElement('canvas')
@@ -4047,6 +4135,21 @@ window.__ModuleLoader__.load({
         return byLine
       }, [matches, doc, find.open])
 
+      // Preview needs its own rows. In plainMode buildDocument never splits the
+      // text (that is exactly the point of plainMode), so reusing doc.rows left a
+      // big file as a blank preview pane. Only the first screenful is ever
+      // materialised, and the split is memoised so scrolling never repeats it.
+      const PREVIEW_LINES = 4000
+      const previewRows = React.useMemo(() => {
+        const source = plainMode ? (doc.text ? doc.text.split('\n') : []) : lines
+        return source.length > PREVIEW_LINES ? source.slice(0, PREVIEW_LINES) : source
+      }, [plainMode, doc, lines])
+      const previewClipped = (plainMode ? doc.lineCount : lines.length) > PREVIEW_LINES
+      // Only the plain-code preview stops at PREVIEW_LINES: markdown renders the
+      // whole text and the CSV grid virtualises itself, so the note would lie.
+      const plainPreview =
+        Boolean(tab) && isTextTab(tab) && tab.kind !== 'markdown' && !isTableText(tab) && tab.mode === 'preview'
+
       // Rendered lines are cached by their own text. Typing edits one line, so
       // every other line hands back the same element array as last render and
       // React can skip reconciling those subtrees.
@@ -4093,6 +4196,7 @@ window.__ModuleLoader__.load({
                 value: find.query,
                 onChange: (event) => findStore.set({ query: event.target.value, index: 0 }),
                 onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
                   if (event.key === 'Enter') {
                     event.preventDefault()
                     step(event.shiftKey ? -1 : 1)
@@ -4275,7 +4379,7 @@ window.__ModuleLoader__.load({
                 h(
                   'pre',
                   { className: 'dide-preview' },
-                  lines.slice(0, 4000).map((line, index) =>
+                  previewRows.map((line, index) =>
                     h(
                       'div',
                       { key: index, className: 'dide-line' },
@@ -4380,14 +4484,21 @@ window.__ModuleLoader__.load({
                       }
                       syncMinimap(node)
                     },
-                    onSelect: (event) => updateCaret(event.target, tab.text),
-                    onClick: (event) => updateCaret(event.target, tab.text),
-                    onKeyUp: (event) => updateCaret(event.target, tab.text),
+                    onSelect: (event) => updateCaret(event.target, tab),
+                    onClick: (event) => updateCaret(event.target, tab),
+                    onKeyUp: (event) => updateCaret(event.target, tab),
                     onMouseUp: (event) => {
-                      updateCaret(event.target, tab.text)
+                      updateCaret(event.target, tab)
                       syncMinimap(event.target)
                     },
                     onKeyDown: (event) => {
+                      // A read-only tab (truncated, or decoded from GBK/UTF-16) must
+                      // not be edited through these handlers: the textarea is
+                      // readOnly, but Enter/Tab/pairs still rewrote the model and
+                      // lit the "unsaved" dot on a tab that can never be saved.
+                      if (!isWritable(tab)) return
+                      // An IME owns this keydown: Enter commits a candidate word.
+                      if (isComposingEvent(event)) return
                       const node = event.target
                       if (event.key === 'Tab') {
                         event.preventDefault()
@@ -4398,7 +4509,7 @@ window.__ModuleLoader__.load({
                         window.requestAnimationFrame(() => {
                           node.selectionStart = start + 2
                           node.selectionEnd = start + 2
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                         return
                       }
@@ -4420,7 +4531,7 @@ window.__ModuleLoader__.load({
                         patchTab(tab.path, () => ({ text: next }))
                         window.requestAnimationFrame(() => {
                           node.selectionStart = node.selectionEnd = start + insert.length
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                         return
                       }
@@ -4436,7 +4547,7 @@ window.__ModuleLoader__.load({
                         const caret = start + 1 + selected.length
                         window.requestAnimationFrame(() => {
                           node.selectionStart = node.selectionEnd = caret
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                       }
                     },
@@ -4465,6 +4576,9 @@ window.__ModuleLoader__.load({
           : null,
         tab && plainMode
           ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
+          : null,
+        tab && plainPreview && previewClipped
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.previewClipped', { lines: 4000 }))
           : null,
         tab && tab.truncated
           ? h(
@@ -5026,40 +5140,46 @@ window.__ModuleLoader__.load({
       return LANG_NAMES[ext] || (ext ? ext.toUpperCase() : t('status.plain'))
     }
 
-    // Caret position drives the status bar, so it is tracked outside the editor
-    // component to keep re-renders cheap.
     // Caret position feeds the status bar and is refreshed on keyup/click/select.
-    // Slicing and splitting the whole document on each of those three events was
-    // the cost: the scan now walks character codes without allocating, and
-    // resumes from the previous offset when the text did not change (the usual
-    // case, since all three events fire for one edit).
+    // Slicing and splitting the whole document for each of those three events was
+    // the cost; the line index now comes out of the document's own line starts
+    // (binary search, O(log n)). Only plainMode - where no offsets are built -
+    // falls back to a character scan that resumes from the previous offset.
     let caretScan = { text: '', at: 0, line: 1, lastBreak: -1 }
-    function updateCaret(node, text) {
+    function updateCaret(node, tab) {
       if (!node) return
+      const text = tab && typeof tab.text === 'string' ? tab.text : ''
       const at = typeof node.selectionStart === 'number' ? node.selectionStart : 0
-      const cached = caretScan
+      const doc = tab ? buildDocument(tab) : null
       let line
       let lastBreak
-      if (cached.text === text && cached.at <= at) {
-        line = cached.line
-        lastBreak = cached.lastBreak
-        for (let index = cached.at; index < at; index += 1) {
-          if (text.charCodeAt(index) === 10) {
-            line += 1
-            lastBreak = index
-          }
-        }
+      if (doc && doc.starts && doc.starts.length) {
+        const index = Math.max(0, Math.min(doc.starts.length - 1, lineIndexAt(doc.starts, at)))
+        line = index + 1
+        lastBreak = doc.starts[index] - 1
       } else {
-        line = 1
-        lastBreak = -1
-        for (let index = 0; index < at; index += 1) {
-          if (text.charCodeAt(index) === 10) {
-            line += 1
-            lastBreak = index
+        const cached = caretScan
+        if (cached.text === text && cached.at <= at) {
+          line = cached.line
+          lastBreak = cached.lastBreak
+          for (let index = cached.at; index < at; index += 1) {
+            if (text.charCodeAt(index) === 10) {
+              line += 1
+              lastBreak = index
+            }
+          }
+        } else {
+          line = 1
+          lastBreak = -1
+          for (let index = 0; index < at; index += 1) {
+            if (text.charCodeAt(index) === 10) {
+              line += 1
+              lastBreak = index
+            }
           }
         }
+        caretScan = { text, at, line, lastBreak }
       }
-      caretScan = { text, at, line, lastBreak }
       const col = at - lastBreak
       const end = typeof node.selectionEnd === 'number' ? node.selectionEnd : at
       const sel = Math.abs(end - at)
@@ -5186,9 +5306,12 @@ window.__ModuleLoader__.load({
       return blocks
     }
 
-    function countLines(text) {
-      if (!text) return 0
-      return text.split('\n').length
+    // Line count without a second split per render: the active tab's document is
+    // already built (and cached) by the editor, and its count is exact - including
+    // plainMode, where the scan still counts the newlines.
+    function lineTotalOf(tab) {
+      if (!tab || !isTextTab(tab) || !tab.text) return 0
+      return buildDocument(tab).lineCount
     }
 
     function StatusBar() {
@@ -5207,7 +5330,7 @@ window.__ModuleLoader__.load({
           ? {
               left: [
                 t('status.caret', { line: caret.line, col: caret.col }),
-                t('status.lines', { count: countLines(text) }),
+                t('status.lines', { count: lineTotalOf(tab) }),
                 t('status.chars', { count: text.length }),
                 caret.sel ? t('status.selected', { value: caret.sel }) : '',
               ].filter(Boolean),
@@ -6390,6 +6513,9 @@ window.__ModuleLoader__.load({
 .dide-banner-btn:hover{background:var(--dide-hover)}
 `
 
+    // Returns a disposer for whatever it installed. A plain <style> tag has to be
+    // removable: HMR re-applies the module, and a tag nobody owns survives the
+    // unload. The styles service, when present, owns its own lifetime.
     function injectCss(ctx) {
       // `ctx.styles` throws unless the service is declared in `inject`; `get()`
       // is safe either way, so the styles service is only used when present.
@@ -6401,17 +6527,30 @@ window.__ModuleLoader__.load({
       }
       if (styles && typeof styles.insert === 'function') {
         try {
-          styles.insert(CSS)
-          return
+          const handle = styles.insert(CSS)
+          if (handle && typeof handle.remove === 'function') {
+            return () => {
+              try {
+                handle.remove()
+              } catch {
+                /* already gone */
+              }
+            }
+          }
+          if (typeof handle === 'function') return handle
+          return null
         } catch {
           /* fall through to a plain style tag */
         }
       }
-      if (document.getElementById('dsh-ide-styles')) return
+      if (document.getElementById('dsh-ide-styles')) return null
       const style = document.createElement('style')
       style.id = 'dsh-ide-styles'
       style.textContent = CSS
       document.head.appendChild(style)
+      return () => {
+        if (style.parentNode) style.parentNode.removeChild(style)
+      }
     }
 
     /* ------------------------------------------------------------------ apply */
@@ -6426,7 +6565,8 @@ window.__ModuleLoader__.load({
         try {
           clientCtx = ctx
           report('apply-enter')
-          injectCss(ctx)
+          const disposeCss = injectCss(ctx)
+          if (typeof disposeCss === 'function') ctx.effect(() => disposeCss)
           report('css-ok')
 
           ctx.slots.inject('shell.overlay', () =>
@@ -6465,12 +6605,17 @@ window.__ModuleLoader__.load({
           // Console escape hatch, so the IDE is reachable even if a host build
           // renames the header seat.
           if (typeof window !== 'undefined') {
-            window.__dshIde = {
+            const handle = {
               open: (sessionId) => openIde(sessionId),
               close: () => closeIde(),
               state: () => uiStore.get(),
               measure: () => measureLayout(),
             }
+            window.__dshIde = handle
+            // Leave the console clean once the plugin is unloaded again.
+            ctx.effect(() => () => {
+              if (window.__dshIde === handle) delete window.__dshIde
+            })
           }
 
           const onKey = (event) => {

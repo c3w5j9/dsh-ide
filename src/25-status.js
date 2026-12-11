@@ -15,40 +15,46 @@
       return LANG_NAMES[ext] || (ext ? ext.toUpperCase() : t('status.plain'))
     }
 
-    // Caret position drives the status bar, so it is tracked outside the editor
-    // component to keep re-renders cheap.
     // Caret position feeds the status bar and is refreshed on keyup/click/select.
-    // Slicing and splitting the whole document on each of those three events was
-    // the cost: the scan now walks character codes without allocating, and
-    // resumes from the previous offset when the text did not change (the usual
-    // case, since all three events fire for one edit).
+    // Slicing and splitting the whole document for each of those three events was
+    // the cost; the line index now comes out of the document's own line starts
+    // (binary search, O(log n)). Only plainMode - where no offsets are built -
+    // falls back to a character scan that resumes from the previous offset.
     let caretScan = { text: '', at: 0, line: 1, lastBreak: -1 }
-    function updateCaret(node, text) {
+    function updateCaret(node, tab) {
       if (!node) return
+      const text = tab && typeof tab.text === 'string' ? tab.text : ''
       const at = typeof node.selectionStart === 'number' ? node.selectionStart : 0
-      const cached = caretScan
+      const doc = tab ? buildDocument(tab) : null
       let line
       let lastBreak
-      if (cached.text === text && cached.at <= at) {
-        line = cached.line
-        lastBreak = cached.lastBreak
-        for (let index = cached.at; index < at; index += 1) {
-          if (text.charCodeAt(index) === 10) {
-            line += 1
-            lastBreak = index
-          }
-        }
+      if (doc && doc.starts && doc.starts.length) {
+        const index = Math.max(0, Math.min(doc.starts.length - 1, lineIndexAt(doc.starts, at)))
+        line = index + 1
+        lastBreak = doc.starts[index] - 1
       } else {
-        line = 1
-        lastBreak = -1
-        for (let index = 0; index < at; index += 1) {
-          if (text.charCodeAt(index) === 10) {
-            line += 1
-            lastBreak = index
+        const cached = caretScan
+        if (cached.text === text && cached.at <= at) {
+          line = cached.line
+          lastBreak = cached.lastBreak
+          for (let index = cached.at; index < at; index += 1) {
+            if (text.charCodeAt(index) === 10) {
+              line += 1
+              lastBreak = index
+            }
+          }
+        } else {
+          line = 1
+          lastBreak = -1
+          for (let index = 0; index < at; index += 1) {
+            if (text.charCodeAt(index) === 10) {
+              line += 1
+              lastBreak = index
+            }
           }
         }
+        caretScan = { text, at, line, lastBreak }
       }
-      caretScan = { text, at, line, lastBreak }
       const col = at - lastBreak
       const end = typeof node.selectionEnd === 'number' ? node.selectionEnd : at
       const sel = Math.abs(end - at)
@@ -175,9 +181,12 @@
       return blocks
     }
 
-    function countLines(text) {
-      if (!text) return 0
-      return text.split('\n').length
+    // Line count without a second split per render: the active tab's document is
+    // already built (and cached) by the editor, and its count is exact - including
+    // plainMode, where the scan still counts the newlines.
+    function lineTotalOf(tab) {
+      if (!tab || !isTextTab(tab) || !tab.text) return 0
+      return buildDocument(tab).lineCount
     }
 
     function StatusBar() {
@@ -196,7 +205,7 @@
           ? {
               left: [
                 t('status.caret', { line: caret.line, col: caret.col }),
-                t('status.lines', { count: countLines(text) }),
+                t('status.lines', { count: lineTotalOf(tab) }),
                 t('status.chars', { count: text.length }),
                 caret.sel ? t('status.selected', { value: caret.sel }) : '',
               ].filter(Boolean),

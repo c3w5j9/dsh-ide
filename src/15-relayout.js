@@ -1,5 +1,5 @@
 // @section 15-relayout
-// @needs API, React, clientCtx
+// @needs API, DEBUG, React, clientCtx
     /* --------------------------------------------------------------- relayout */
 
     // IDE mode hosts the shipped conversation inside the right pane. One region
@@ -168,7 +168,7 @@
             blank = row ? Boolean(row.blank) : contentHeight < chatHeight * 0.55
           }
           chat.classList.toggle('dide-chat-blank', blank)
-          if (!diagSent && typeof performance !== 'undefined') {
+          if (DEBUG && !diagSent && typeof performance !== 'undefined') {
             diagSent = true
             const box = (selector) => {
               const el = document.querySelector(selector)

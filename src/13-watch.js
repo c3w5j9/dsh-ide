@@ -78,14 +78,28 @@
         if (!tabs.length) return
         let versions
         try {
-          versions = (await postTo('stats', { paths: tabs.map((tab) => tab.path) })).versions
+          // The Host caps one stats call at 64 paths; a page with more tabs used
+          // to leave everything past the cap unwatched for good. Batches of 60
+          // keep a little room around that ceiling.
+          versions = {}
+          for (let index = 0; index < tabs.length; index += 60) {
+            const batch = tabs.slice(index, index + 60)
+            const data = await postTo('stats', { paths: batch.map((tab) => tab.path) })
+            Object.assign(versions, data.versions || {})
+          }
         } catch {
           /* scope moved or the host restarted: the next tick retries */
           return
         }
         for (const tab of tabs) {
           const next = versions ? versions[tab.path] : null
-          if (!next || next === tab.version) continue
+          // null means the file is gone (or no longer reachable): that is an
+          // external change too, so the tab must stop pretending it is fine.
+          if (!next) {
+            if (!tab.stale) patchTab(tab.path, () => ({ stale: true }))
+            continue
+          }
+          if (next === tab.version) continue
           if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
           else await reloadTab(tab.path)
         }

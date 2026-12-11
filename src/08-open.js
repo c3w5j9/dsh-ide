@@ -70,11 +70,21 @@
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       try {
         const info = await get('session', { sessionId: sid || '' })
+        // `resolved: false` means the Host fell back to its own process.cwd():
+        // that directory is not a workspace, so every later request would answer
+        // 403 outside workspace and the IDE would open empty. Prefer what we had,
+        // and stay unbound (with a hint) when there is nothing to fall back to.
+        const cwd = info && info.resolved && typeof info.cwd === 'string' && info.cwd ? info.cwd : null
         // Same session and the user picked a folder themselves: keep their
         // choice instead of snapping back to the session cwd. After a reload the
         // remembered workspace wins over the session cwd.
         const remembered = saved && saved.sessionId === sid && saved.root ? saved.root : null
-        const root = previous.root && previous.sessionId === sid ? previous.root : remembered || info.cwd
+        const root = previous.root && previous.sessionId === sid ? previous.root : remembered || cwd || null
+        if (!root) {
+          uiStore.set({ root: null })
+          setMessage(t('msg.noSessionRoot'))
+          return
+        }
         // Only a different workspace invalidates the tabs: reopening the same
         // one used to clear every unsaved edit on the floor for no reason.
         if (root !== previous.root) editorStore.set({ tabs: [], active: null })
@@ -101,9 +111,13 @@
       }
     }
 
-    function closeIde() {
+    // `skipConfirm` is only for callers that already asked the same question
+    // (switching workspace, session or folder): asking twice made the switch feel
+    // broken, and answering the second prompt with "cancel" used to be ignored
+    // while the app navigated away and dropped the tabs anyway.
+    function closeIde(skipConfirm) {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
-      if (dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return
+      if (!skipConfirm && dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return false
       saveIdeState()
       uiStore.set({ open: false })
       try {
@@ -111,4 +125,5 @@
       } catch {
         /* private mode */
       }
+      return true
     }

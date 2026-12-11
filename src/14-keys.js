@@ -4,6 +4,16 @@
 
     const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'", '`': '`' }
 
+    // A keydown that belongs to an IME composition must never be treated as a
+    // command: Enter there means "commit this candidate", and intercepting it
+    // inserted a newline in the middle of a Chinese word.
+    function isComposingEvent(event) {
+      if (!event) return false
+      if (event.isComposing) return true
+      const native = event.nativeEvent
+      return Boolean((native && native.isComposing) || event.keyCode === 229)
+    }
+
     function commentToken(ext) {
       if (['py', 'sh', 'bash', 'zsh', 'yml', 'yaml', 'toml', 'ps1', 'rb', 'conf', 'ini'].includes(ext)) return '#'
       if (ext === 'sql') return '--'
@@ -38,7 +48,7 @@
       window.requestAnimationFrame(() => {
         node.selectionStart = from
         node.selectionEnd = from + next.length
-        updateCaret(node, updated)
+        updateCaret(node, { ...tab, text: updated })
       })
     }
 

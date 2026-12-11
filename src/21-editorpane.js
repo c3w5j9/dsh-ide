@@ -238,7 +238,7 @@
         const limit = Math.min(all.length, 8000)
         // Walking 8000 lines per scroll frame just to find the longest one showed up
         // in profiles; the answer only changes when the text does.
-        const textKey = String(tab.path || '') + '|' + tab.text.length
+        const textKey = String(tab.path || '') + '|' + docId(doc)
         if (!minimapMetricsRef.current || minimapMetricsRef.current.key !== textKey) {
           let longest = 1
           for (let index = 0; index < limit; index += 1) {
@@ -255,7 +255,7 @@
         // Re-typesetting thousands of 2px runs on every scroll frame is what made
         // dragging stutter. The glyph layer is built once per (size, file, theme)
         // and only blitted afterwards.
-        const key = width + 'x' + height + '|' + String(tab.path || '') + '|' + tab.text.length + '|' + dark + '|' + sx.toFixed(2)
+        const key = width + 'x' + height + '|' + String(tab.path || '') + '|' + docId(doc) + '|' + dark + '|' + sx.toFixed(2)
         let layer = minimapLayerRef.current
         if (!layer || layer.key !== key) {
           const off = document.createElement('canvas')
@@ -504,6 +504,21 @@
         return byLine
       }, [matches, doc, find.open])
 
+      // Preview needs its own rows. In plainMode buildDocument never splits the
+      // text (that is exactly the point of plainMode), so reusing doc.rows left a
+      // big file as a blank preview pane. Only the first screenful is ever
+      // materialised, and the split is memoised so scrolling never repeats it.
+      const PREVIEW_LINES = 4000
+      const previewRows = React.useMemo(() => {
+        const source = plainMode ? (doc.text ? doc.text.split('\n') : []) : lines
+        return source.length > PREVIEW_LINES ? source.slice(0, PREVIEW_LINES) : source
+      }, [plainMode, doc, lines])
+      const previewClipped = (plainMode ? doc.lineCount : lines.length) > PREVIEW_LINES
+      // Only the plain-code preview stops at PREVIEW_LINES: markdown renders the
+      // whole text and the CSV grid virtualises itself, so the note would lie.
+      const plainPreview =
+        Boolean(tab) && isTextTab(tab) && tab.kind !== 'markdown' && !isTableText(tab) && tab.mode === 'preview'
+
       // Rendered lines are cached by their own text. Typing edits one line, so
       // every other line hands back the same element array as last render and
       // React can skip reconciling those subtrees.
@@ -550,6 +565,7 @@
                 value: find.query,
                 onChange: (event) => findStore.set({ query: event.target.value, index: 0 }),
                 onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
                   if (event.key === 'Enter') {
                     event.preventDefault()
                     step(event.shiftKey ? -1 : 1)
@@ -732,7 +748,7 @@
                 h(
                   'pre',
                   { className: 'dide-preview' },
-                  lines.slice(0, 4000).map((line, index) =>
+                  previewRows.map((line, index) =>
                     h(
                       'div',
                       { key: index, className: 'dide-line' },
@@ -837,14 +853,21 @@
                       }
                       syncMinimap(node)
                     },
-                    onSelect: (event) => updateCaret(event.target, tab.text),
-                    onClick: (event) => updateCaret(event.target, tab.text),
-                    onKeyUp: (event) => updateCaret(event.target, tab.text),
+                    onSelect: (event) => updateCaret(event.target, tab),
+                    onClick: (event) => updateCaret(event.target, tab),
+                    onKeyUp: (event) => updateCaret(event.target, tab),
                     onMouseUp: (event) => {
-                      updateCaret(event.target, tab.text)
+                      updateCaret(event.target, tab)
                       syncMinimap(event.target)
                     },
                     onKeyDown: (event) => {
+                      // A read-only tab (truncated, or decoded from GBK/UTF-16) must
+                      // not be edited through these handlers: the textarea is
+                      // readOnly, but Enter/Tab/pairs still rewrote the model and
+                      // lit the "unsaved" dot on a tab that can never be saved.
+                      if (!isWritable(tab)) return
+                      // An IME owns this keydown: Enter commits a candidate word.
+                      if (isComposingEvent(event)) return
                       const node = event.target
                       if (event.key === 'Tab') {
                         event.preventDefault()
@@ -855,7 +878,7 @@
                         window.requestAnimationFrame(() => {
                           node.selectionStart = start + 2
                           node.selectionEnd = start + 2
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                         return
                       }
@@ -877,7 +900,7 @@
                         patchTab(tab.path, () => ({ text: next }))
                         window.requestAnimationFrame(() => {
                           node.selectionStart = node.selectionEnd = start + insert.length
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                         return
                       }
@@ -893,7 +916,7 @@
                         const caret = start + 1 + selected.length
                         window.requestAnimationFrame(() => {
                           node.selectionStart = node.selectionEnd = caret
-                          updateCaret(node, next)
+                          updateCaret(node, { ...tab, text: next })
                         })
                       }
                     },
@@ -922,6 +945,9 @@
           : null,
         tab && plainMode
           ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
+          : null,
+        tab && plainPreview && previewClipped
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.previewClipped', { lines: 4000 }))
           : null,
         tab && tab.truncated
           ? h(

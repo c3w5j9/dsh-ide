@@ -514,6 +514,9 @@
 .dide-banner-btn:hover{background:var(--dide-hover)}
 `
 
+    // Returns a disposer for whatever it installed. A plain <style> tag has to be
+    // removable: HMR re-applies the module, and a tag nobody owns survives the
+    // unload. The styles service, when present, owns its own lifetime.
     function injectCss(ctx) {
       // `ctx.styles` throws unless the service is declared in `inject`; `get()`
       // is safe either way, so the styles service is only used when present.
@@ -525,15 +528,28 @@
       }
       if (styles && typeof styles.insert === 'function') {
         try {
-          styles.insert(CSS)
-          return
+          const handle = styles.insert(CSS)
+          if (handle && typeof handle.remove === 'function') {
+            return () => {
+              try {
+                handle.remove()
+              } catch {
+                /* already gone */
+              }
+            }
+          }
+          if (typeof handle === 'function') return handle
+          return null
         } catch {
           /* fall through to a plain style tag */
         }
       }
-      if (document.getElementById('dsh-ide-styles')) return
+      if (document.getElementById('dsh-ide-styles')) return null
       const style = document.createElement('style')
       style.id = 'dsh-ide-styles'
       style.textContent = CSS
       document.head.appendChild(style)
+      return () => {
+        if (style.parentNode) style.parentNode.removeChild(style)
+      }
     }

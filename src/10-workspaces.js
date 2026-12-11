@@ -183,8 +183,11 @@
       const previous = uiStore.get().sessionId
       try {
         // Hand the conversation DOM back first: a node moved out of the old
-        // workspace would otherwise survive the switch inside our pane.
-        if (wasOpen) closeIde()
+        // workspace would otherwise survive the switch inside our pane. The
+        // caller already asked about unsaved tabs, so there is no second prompt
+        // here - a "cancel" at this point used to be ignored while the app
+        // navigated away and openIde dropped the tabs anyway.
+        if (wasOpen && !closeIde(true)) return
         await action(uiWorkspace)
         const next = await waitForNewSession(previous)
         if (wasOpen) {

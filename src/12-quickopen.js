@@ -30,8 +30,11 @@
       paletteStore.set({ open: false })
     }
 
-    // Subsequence score: every query character must appear in order; earlier
-    // matches and exact substrings win.
+    // Subsequence score: every query character must appear in order; an exact
+    // substring always outranks a scattered match, and among exact matches the
+    // earliest offset wins. Scattered matches are pushed past every exact one so
+    // they can never jump ahead of a real hit.
+    const SCATTER_BASE = 100000
     function fuzzyRank(path, query) {
       const lower = path.toLowerCase()
       const needle = query.toLowerCase()
@@ -42,7 +45,7 @@
         at += 1
       }
       const exact = lower.lastIndexOf(needle)
-      return exact >= 0 ? exact : lower.length
+      return exact >= 0 ? exact : SCATTER_BASE + lower.length
     }
 
     function chooseQuickFile(relative) {

@@ -101,13 +101,28 @@ function send(res, status, payload) {
   res.end(body)
 }
 
-function sendBytes(res, status, mime, bytes) {
+function sendBytes(res, status, mime, bytes, extra) {
   res.writeHead(status, {
     'content-type': mime,
     'cache-control': 'no-store',
     'content-length': String(bytes.length),
+    ...(extra || {}),
   })
   res.end(bytes)
+}
+
+// `/raw` answers file bytes from the app's own origin, so the response has to
+// stay inert: an SVG is a document, and a document from this origin can drive
+// the whole file API. Images ignore Content-Disposition when they load as a
+// subresource, so `<img src>` keeps working while a top-level navigation to the
+// same URL downloads instead of executing.
+function rawSafetyHeaders(mime, file) {
+  const headers = { 'x-content-type-options': 'nosniff' }
+  if (mime === 'image/svg+xml') {
+    headers['content-security-policy'] = "default-src 'none'; sandbox"
+    headers['content-disposition'] = `attachment; filename="${encodeURIComponent(nodePath.basename(file))}"`
+  }
+  return headers
 }
 
 function isLoopbackHost(host) {
@@ -283,9 +298,12 @@ function liveSessionCwds(ctx) {
 // from the registries rather than from the request. Listing it costs a walk over
 // the session snapshot, hence the short cache.
 let knownRootsCache = { at: 0, exact: new Set(), workspaces: [] }
-function knownRoots(ctx) {
+function knownRoots(ctx, force) {
   const now = Date.now()
-  if (now - knownRootsCache.at < 1000) return knownRootsCache
+  // `force` exists for one case: a workspace created a moment ago is not in the
+  // cached snapshot yet, so the first request after creating one used to answer
+  // 403 until the second tick. A miss is rare, so re-walking there is cheap.
+  if (!force && now - knownRootsCache.at < 1000) return knownRootsCache
   const workspaces = workspacePaths(ctx)
   const exact = new Set()
   for (const candidate of [...workspaces, ...liveSessionCwds(ctx)]) {
@@ -296,8 +314,8 @@ function knownRoots(ctx) {
   return knownRootsCache
 }
 
-async function isKnownRoot(ctx, canonical) {
-  const state = knownRoots(ctx)
+async function isKnownRoot(ctx, canonical, force) {
+  const state = knownRoots(ctx, force)
   const target = REL(canonical)
   // Cheap path: both sides are already canonical spellings, so a string compare
   // settles almost every request without touching the disk.
@@ -325,7 +343,11 @@ async function resolveScope(ctx, input) {
   const claimed = text(input && input.root)
   if (claimed) {
     const canonical = await canonicalRoot(claimed)
-    if (!(await isKnownRoot(ctx, canonical))) throw new HttpError(403, 'outside workspace')
+    // The known-root set is cached for a second; a workspace registered in that
+    // window would otherwise be refused. Re-walk once before saying no.
+    if (!(await isKnownRoot(ctx, canonical)) && !(await isKnownRoot(ctx, canonical, true))) {
+      throw new HttpError(403, 'outside workspace')
+    }
     return { root: canonical, source: 'known-root' }
   }
   const sid = text(input && input.sid)
@@ -1222,10 +1244,12 @@ let atomicCounter = 0
 // the original intact instead of a half-written file.
 async function writeAtomic(file, content) {
   const tmp = `${file}.dsh-ide-${process.pid}-${(atomicCounter += 1)}.tmp`
-  await fsp.writeFile(tmp, content, 'utf8')
   try {
+    await fsp.writeFile(tmp, content, 'utf8')
     await fsp.rename(tmp, file)
   } catch (error) {
+    // Both steps can fail (full disk, locked target); the temp file must not
+    // survive either of them.
     await fsp.rm(tmp, { force: true }).catch(() => {})
     throw new HttpError(409, `写入失败：${error instanceof Error ? error.message : String(error)}`)
   }
@@ -1246,7 +1270,15 @@ function trashStamp() {
   return `${date}-${time}-${salt}`
 }
 
-// Keeps the bracket bounded, oldest first.
+// Keeps the bracket bounded, oldest first. The id is `YYYYMMDD-HHMMSS-salt`, so
+// it is parsed instead of compared as text: a plain string sort silently starts
+// deleting the wrong entries the day the id format grows a field.
+function trashStampMs(id) {
+  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(id)
+  if (!match) return 0
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]))
+}
+
 async function trimTrash(root) {
   const dir = trashRoot(root)
   let names
@@ -1255,10 +1287,13 @@ async function trimTrash(root) {
   } catch {
     return
   }
-  const ids = names.filter((name) => TRASH_ID.test(name)).sort()
+  const ids = names
+    .filter((name) => TRASH_ID.test(name))
+    .map((name) => ({ name, at: trashStampMs(name) }))
+    .sort((left, right) => left.at - right.at || left.name.localeCompare(right.name))
   const extra = ids.length - TRASH_KEEP
   for (let index = 0; index < extra; index += 1) {
-    await fsp.rm(nodePath.join(dir, ids[index]), { recursive: true, force: true }).catch(() => {})
+    await fsp.rm(nodePath.join(dir, ids[index].name), { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -1273,7 +1308,14 @@ async function moveToTrash(root, target) {
   const payload = nodePath.join(bucket, 'payload')
   // rename keeps the original bytes and metadata; a copy would double the space
   // and lose the inode the version check relies on.
-  await fsp.rename(target, payload)
+  try {
+    await fsp.rename(target, payload)
+  } catch (error) {
+    // Do not hand the raw EPERM string back: it carries the absolute path.
+    await fsp.rm(bucket, { recursive: true, force: true }).catch(() => {})
+    const code = (error && error.code) || 'rename failed'
+    throw new HttpError(409, `无法移入回收站（${code}），文件可能正被占用`)
+  }
   const meta = {
     id,
     path: target,
@@ -1409,12 +1451,29 @@ async function searchIn(root, query, limit, options) {
 
 /* -------------------------------------------------------------------- log */
 
+// Every log line has to stay parseable: slicing the serialized object cut
+// mid-JSON, which corrupted the whole file for anyone reading it back.
+function clipLogText(value, limit) {
+  const text = typeof value === 'string' ? value : ''
+  return text.length > limit ? text.slice(0, Math.max(0, limit)) + '…' : text
+}
+
 async function appendLog(payload) {
-  const line = JSON.stringify(payload).slice(0, LOG_LINE_MAX) + '\n'
+  const raw = payload && typeof payload === 'object' ? payload : {}
+  const entry = {
+    at: typeof raw.at === 'string' && raw.at ? raw.at : new Date().toISOString(),
+    stage: clipLogText(raw.stage, 160),
+    detail: clipLogText(raw.detail, LOG_LINE_MAX - 320),
+  }
+  let line = JSON.stringify(entry)
+  if (line.length > LOG_LINE_MAX) {
+    entry.detail = clipLogText(entry.detail, Math.max(0, LOG_LINE_MAX - 400))
+    line = JSON.stringify(entry)
+  }
   try {
     const stat = await fsp.stat(LOG_PATH).catch(() => null)
     if (stat && stat.size > LOG_MAX_BYTES) await fsp.writeFile(LOG_PATH, '', 'utf8')
-    await fsp.appendFile(LOG_PATH, line, 'utf8')
+    await fsp.appendFile(LOG_PATH, line + '\n', 'utf8')
   } catch {
     /* logging is best effort */
   }
@@ -1535,7 +1594,8 @@ async function handle(ctx, req, res) {
       if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
       if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'image too large')
       const bytes = await fsp.readFile(file)
-      sendBytes(res, 200, MIME_BY_EXT[nodePath.extname(file).toLowerCase()] || 'application/octet-stream', bytes)
+      const mime = MIME_BY_EXT[nodePath.extname(file).toLowerCase()] || 'application/octet-stream'
+      sendBytes(res, 200, mime, bytes, rawSafetyHeaders(mime, file))
       return
     }
 
@@ -1722,6 +1782,12 @@ async function handle(ctx, req, res) {
       // Both ends are checked against the same resolved root, so a rename can
       // never move a file out of the workspace.
       const next = await guardPath(ctx, body, body.to, { forWrite: true })
+      if (REL(target) === REL(next.path)) throw new HttpError(400, '目标与源同名')
+      // rename() replaces an existing file on every platform Node runs on, and
+      // nothing puts the replaced file in the trash - so an unchecked rename is
+      // silent data loss. Refuse instead, exactly like `create` does with 'wx'.
+      const clash = await fsp.stat(next.path).catch(() => null)
+      if (clash) throw new HttpError(409, '目标已存在', { path: next.path })
       await fsp.rename(target, next.path)
       send(res, 200, { ok: true, path: next.path, from: target })
       return
@@ -1731,7 +1797,8 @@ async function handle(ctx, req, res) {
       requirePost(req)
       const body = await readBody(req)
       const { root, path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
-      if (target === trashRoot(root)) throw new HttpError(400, 'cannot delete the trash folder itself')
+      if (REL(target) === REL(root)) throw new HttpError(400, '不能删除工作区根目录')
+      if (REL(target) === REL(trashRoot(root))) throw new HttpError(400, 'cannot delete the trash folder itself')
       const meta = await moveToTrash(root, target)
       send(res, 200, { ok: true, ...meta })
       return

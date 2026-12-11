@@ -12,7 +12,8 @@
         try {
           clientCtx = ctx
           report('apply-enter')
-          injectCss(ctx)
+          const disposeCss = injectCss(ctx)
+          if (typeof disposeCss === 'function') ctx.effect(() => disposeCss)
           report('css-ok')
 
           ctx.slots.inject('shell.overlay', () =>
@@ -51,12 +52,17 @@
           // Console escape hatch, so the IDE is reachable even if a host build
           // renames the header seat.
           if (typeof window !== 'undefined') {
-            window.__dshIde = {
+            const handle = {
               open: (sessionId) => openIde(sessionId),
               close: () => closeIde(),
               state: () => uiStore.get(),
               measure: () => measureLayout(),
             }
+            window.__dshIde = handle
+            // Leave the console clean once the plugin is unloaded again.
+            ctx.effect(() => () => {
+              if (window.__dshIde === handle) delete window.__dshIde
+            })
           }
 
           const onKey = (event) => {

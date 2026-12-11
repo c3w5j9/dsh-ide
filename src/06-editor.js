@@ -68,6 +68,20 @@
     const documentCache = new Map()
     const DOCUMENT_CACHE_SIZE = 12
 
+    // A stable small number per built document. The minimap keys its cached
+    // glyph layer on this instead of on `text.length`: an edit that keeps the
+    // length (a → b) left the old lines painted until the size changed.
+    let documentSerial = 0
+    const documentIds = new WeakMap()
+    function docId(doc) {
+      if (!doc) return 0
+      if (!documentIds.has(doc)) {
+        documentSerial += 1
+        documentIds.set(doc, documentSerial)
+      }
+      return documentIds.get(doc)
+    }
+
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
@@ -354,8 +368,11 @@
       const tab = editorStore.get().tabs.find((item) => item.path === path)
       if (!tab) return
       // An image or binary tab has no editable body; writing it back would
-      // truncate the file to zero bytes.
-      if (tab.kind !== 'text' && tab.kind !== 'markdown') return
+      // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
+      if (tab.kind !== 'text' && tab.kind !== 'markdown') {
+        setMessage(t('msg.saveNotText', { name: tab.name }))
+        return
+      }
       // A truncated tab only holds the head of the file; saving it would delete
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
@@ -366,6 +383,13 @@
       // change the file's encoding behind the user's back.
       if (tab.encoding && tab.encoding !== 'utf-8') {
         setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
+        return
+      }
+      // The Host caps the request body at 9MB. JSON escaping can push an 8MB
+      // file past that, and the user would only see an opaque "body too large"
+      // after the save silently did nothing.
+      if (JSON.stringify(tab.text).length > 9 * 1024 * 1024 - 4096) {
+        setMessage(t('msg.saveTooLarge', { name: tab.name }))
         return
       }
       uiStore.set({ busy: true })

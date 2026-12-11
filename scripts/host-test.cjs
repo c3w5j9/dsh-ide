@@ -196,6 +196,13 @@ async function main() {
   await fsp.writeFile(path.join(workspace, 'manual.pdf'), '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n', 'utf8')
   await fsp.writeFile(path.join(workspace, 'books.xlsx'), zipStore(XLSX_PARTS))
   await fsp.writeFile(path.join(workspace, 'fake.xlsx'), 'definitely not a workbook\n', 'utf8')
+  // `/raw` has to keep a scriptable document inert; the svg fixture proves the
+  // response headers, not just the content type.
+  await fsp.writeFile(
+    path.join(workspace, 'evil.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script></svg>',
+    'utf8',
+  )
 
   // A junction inside the workspace that points at a directory outside it.
   const junction = path.join(workspace, 'link-out')
@@ -207,13 +214,17 @@ async function main() {
     junctionReady = false
   }
 
+  // The registry is mutable so one case can register a workspace mid-run: the
+  // known-root set is cached for a second, and a fresh workspace used to answer
+  // "403 outside workspace" until that cache expired.
+  const registryRows = [{ id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' }]
   const services = {
     sessions: {
       get: (id) => (id === 'sess-1' ? { header: { cwd: workspace } } : undefined),
       list: () => [],
     },
     workspaceRegistry: {
-      list: () => [{ id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' }],
+      list: () => registryRows,
     },
   }
 
@@ -289,6 +300,15 @@ async function main() {
 
   const badSid = await call('tree', { query: { sid: 'nope', path: workspace } })
   check('unknown session id is refused', badSid.status === 409, badSid.raw)
+
+  // The known-root set is cached for a second. A workspace registered inside that
+  // window used to be refused; a miss now re-walks the registries before saying no.
+  const lateDir = path.join(base, 'late-workspace')
+  await fsp.mkdir(lateDir, { recursive: true })
+  await call('tree', { query: { sid: 'sess-1' } })
+  registryRows.push({ id: 'ws-late', workspaceId: 'ws-late', path: lateDir, title: 'late' })
+  const lateRoot = await call('tree', { query: { root: lateDir, path: lateDir } })
+  check('a workspace registered just now is accepted immediately', lateRoot.status === 200, lateRoot.raw)
 
   const escape = await call('file', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
   check('absolute path outside the root is refused', escape.status === 403, escape.raw)
@@ -446,6 +466,24 @@ async function main() {
     docxRaw.status === 200 && String(docxRaw.headers['content-type']) === 'application/octet-stream',
     String(docxRaw.headers && docxRaw.headers['content-type']),
   )
+  check(
+    'raw marks every response nosniff',
+    String(pdfRaw.headers['x-content-type-options']) === 'nosniff',
+    JSON.stringify(pdfRaw.headers),
+  )
+  const svgRaw = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'evil.svg') } })
+  check(
+    'raw keeps a scriptable document inert',
+    svgRaw.status === 200 &&
+      /sandbox/.test(String(svgRaw.headers['content-security-policy'])) &&
+      /^attachment/.test(String(svgRaw.headers['content-disposition'])),
+    JSON.stringify(svgRaw.headers),
+  )
+  check(
+    'raw leaves an inline viewer type alone',
+    pdfRaw.status === 200 && pdfRaw.headers['content-disposition'] === undefined,
+    JSON.stringify(pdfRaw.headers),
+  )
 
   // --- browse (folder picker) ------------------------------------------
   const browse = await call('browse', { query: { path: base } })
@@ -498,6 +536,19 @@ async function main() {
   })
   check('rename cannot leave the workspace', escapeRename.status === 403, escapeRename.raw)
 
+  // rename() replaces an existing target on POSIX and Windows alike, and nothing
+  // puts the replaced file in the trash - so the guard has to refuse it.
+  const keepA = path.join(workspace, 'keep-a.txt')
+  const keepB = path.join(workspace, 'keep-b.txt')
+  await fsp.writeFile(keepA, 'AAAA', 'utf8')
+  await fsp.writeFile(keepB, 'BBBB', 'utf8')
+  const clashRename = await post('rename', { sid: 'sess-1', path: keepA, to: keepB })
+  check('rename refuses to overwrite an existing target', clashRename.status === 409, clashRename.raw)
+  check('the overwrite target keeps its bytes', (await fsp.readFile(keepB, 'utf8')) === 'BBBB')
+  check('the rename source is still there', (await fsp.stat(keepA).catch(() => null)) !== null)
+  await fsp.rm(keepA, { force: true })
+  await fsp.rm(keepB, { force: true })
+
   // --- deletion is reversible -------------------------------------------
   const renamedPath = path.join(workspace, 'renamed.txt')
   const trashed = await post('trash', { sid: 'sess-1', path: renamedPath })
@@ -537,6 +588,16 @@ async function main() {
     'rename is gone: there is no unlink endpoint left',
     (await post('remove', { sid: 'sess-1', path: renamedPath })).status === 404,
   )
+
+  // Trashing the workspace root itself used to fail with a raw EPERM string that
+  // carried the absolute path; it has to be refused up front.
+  const trashWorkspace = await post('trash', { sid: 'sess-1', path: workspace })
+  check(
+    'trash refuses the workspace root',
+    trashWorkspace.status === 400 && trashWorkspace.body && trashWorkspace.body.error === '不能删除工作区根目录',
+    trashWorkspace.raw,
+  )
+  check('the workspace root survives that attempt', (await fsp.stat(workspace).catch(() => null)) !== null)
 
   const writeToDir = await post('write', { sid: 'sess-1', path: path.join(workspace, 'src'), text: 'x' })
   check('write refuses a directory target', writeToDir.status === 400, writeToDir.raw)
@@ -595,6 +656,19 @@ async function main() {
 
   const logPost = await post('log', { stage: 'fail-x', detail: 'y'.repeat(9000) })
   check('log still accepts a bounded entry', logPost.status === 200, logPost.raw)
+
+  // Trimming the serialized object cut records mid-JSON and made the whole file
+  // unreadable; every line has to stay parseable.
+  const logFile = path.join(os.tmpdir(), 'dsh-ide-client.log')
+  const logLines = (await fsp.readFile(logFile, 'utf8').catch(() => '')).split('\n').filter(Boolean)
+  const logTail = logLines[logLines.length - 1] || ''
+  let logRecord = null
+  try {
+    logRecord = JSON.parse(logTail)
+  } catch {
+    logRecord = null
+  }
+  check('the log keeps one parseable JSON record per line', logRecord !== null && typeof logRecord.stage === 'string', logTail.slice(0, 160))
 
   // --- cross-site fence -------------------------------------------------
   const crossSite = await call('ping', { headers: { 'sec-fetch-site': 'cross-site' } })
