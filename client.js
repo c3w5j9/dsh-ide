@@ -4677,7 +4677,9 @@ window.__ModuleLoader__.load({
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
       const winRef = React.useRef(win)
       winRef.current = win
-      React.useEffect(() => {
+      // Layout effect: a window swap has to be placed before the browser paints,
+      // otherwise the plain view flashes the top of the file for one frame.
+      React.useLayoutEffect(() => {
         const node = targetRef.current
         if (!node) return undefined
         let frame = 0
@@ -4690,6 +4692,10 @@ window.__ModuleLoader__.load({
               layer.scrollTop = node.scrollTop
               layer.scrollLeft = node.scrollLeft
             } else {
+              // Leaving the plain view leaves a scroll offset behind; a transformed
+              // canvas on top of it would be pushed twice.
+              if (layer.scrollTop) layer.scrollTop = 0
+              if (layer.scrollLeft) layer.scrollLeft = 0
               layer.style.transform = 'translate3d(' + left + 'px,' + top + 'px,0)'
             }
           }
@@ -4759,25 +4765,50 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Below this many lines the coloured view scrolls fine, and degrading would only
+    // add flicker.
+    const DEGRADE_ABOVE_LINES = 600
+
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
       const canvasRef = React.useRef(null)
-      // Plain mode paints one text node in the pre itself, so the pre is what has to
-      // follow the scroll - passing the (unmounted) canvas here froze the text.
+      const [degraded, setDegraded] = React.useState(false)
+      const plain = doc.plainMode || degraded
+      // The coloured rows and the plain text are the same pre, so the scroll target
+      // follows the mode: plain scrolls the pre, colours translate the canvas.
       const win = useCodeWindow(
         props.targetRef,
         lineCount,
         props.resetKey,
         true,
-        doc.plainMode,
-        doc.plainMode ? props.layerRef : canvasRef,
+        plain,
+        plain ? props.layerRef : canvasRef,
         null,
       )
       React.useEffect(() => {
         scheduleIdleProbe()
       }, [])
-      if (doc.plainMode) {
+      // A coloured 7000-line file scrolls slower than a plain one, so the row window
+      // is swapped for the plain text while the wheel is moving and restored 180 ms
+      // after it stops. The colours settle back on their own.
+      React.useEffect(() => {
+        if (doc.plainMode || lineCount < DEGRADE_ABOVE_LINES) return undefined
+        const node = props.targetRef.current
+        if (!node) return undefined
+        let timer = 0
+        const onScroll = () => {
+          setDegraded(true)
+          window.clearTimeout(timer)
+          timer = window.setTimeout(() => setDegraded(false), 180)
+        }
+        node.addEventListener('scroll', onScroll, { passive: true })
+        return () => {
+          node.removeEventListener('scroll', onScroll)
+          window.clearTimeout(timer)
+        }
+      }, [doc.plainMode, lineCount, props.targetRef])
+      if (plain) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
       const rows = []
