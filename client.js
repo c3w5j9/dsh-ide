@@ -4595,8 +4595,55 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function noteScrollFrame(workMs, lineCount, plain) {
-      const at = nowMs()
+    // A burst summary only tells us the stall happened while scrolling. This one
+    // samples two and a half seconds of idle frames once per session: the same
+    // ~93ms tasks appearing with nothing on screen moving would mean they belong to
+    // the app, not to the editor.
+    let idleProbeScheduled = false
+
+    function scheduleIdleProbe() {
+      if (idleProbeScheduled || typeof window === 'undefined') return
+      idleProbeScheduled = true
+      window.setTimeout(() => {
+        const marks = []
+        const tasksBefore = longTaskLog.length
+        const start = nowMs()
+        let last = start
+        const tick = () => {
+          const at = nowMs()
+          marks.push(at - last)
+          last = at
+          if (at - start < 2500) {
+            window.requestAnimationFrame(tick)
+            return
+          }
+          const worst = marks.reduce((max, value) => (value > max ? value : max), 0)
+          const tasks = longTaskLog.slice(tasksBefore).map((task) => task.ms)
+          if (worst < 24 && !tasks.length) return
+          try {
+            void fetch(API + '/log', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                stage: 'idle-frames',
+                detail: JSON.stringify({
+                  frames: marks.length,
+                  worstGapMs: Math.round(worst),
+                  avgGapMs: Math.round((marks.reduce((sum, value) => sum + value, 0) || 0) / Math.max(1, marks.length)),
+                  longTasks: tasks.join(','),
+                }),
+                at: new Date().toISOString(),
+              }),
+            }).catch(() => {})
+          } catch {
+            /* diagnostics must never break the editor */
+          }
+        }
+        window.requestAnimationFrame(tick)
+      }, 5000)
+    }
+
+    function noteScrollFrame(workMs, lineCount, plain) {      const at = nowMs()
       if (!scrollBurst.frames) {
         scrollBurst.started = at
         scrollBurst.worst = 0
@@ -4712,6 +4759,9 @@ window.__ModuleLoader__.load({
       const lineCount = doc.rows.length
       const canvasRef = React.useRef(null)
       const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, true, doc.plainMode, canvasRef, null)
+      React.useEffect(() => {
+        scheduleIdleProbe()
+      }, [])
       if (doc.plainMode) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
