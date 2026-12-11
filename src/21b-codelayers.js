@@ -116,6 +116,7 @@
               taskToWindowMs: offsets.join(','),
               windowSteps: windowUpdates.length,
               chatMutations: chatMutationCount - scrollBurst.chat,
+              plain: Boolean(scrollBurst.plain),
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -126,7 +127,7 @@
       }
     }
 
-    function noteScrollFrame(workMs, lineCount) {
+    function noteScrollFrame(workMs, lineCount, plain) {
       const at = nowMs()
       if (!scrollBurst.frames) {
         scrollBurst.started = at
@@ -140,6 +141,7 @@
       scrollBurst.last = at
       scrollBurst.frames += 1
       scrollBurst.lines = lineCount
+      scrollBurst.plain = Boolean(plain)
       if (workMs > scrollBurst.work) scrollBurst.work = workMs
       window.clearTimeout(scrollBurst.timer)
       scrollBurst.timer = window.setTimeout(flushScrollBurst, 500)
@@ -147,7 +149,7 @@
 
     // Follows the textarea's scroll box. Coalesced into one update per animation
     // frame, so a fast wheel costs one window change per frame, not one per event.
-    function useLineWindow(targetRef, lineCount, resetKey, probe) {
+    function useLineWindow(targetRef, lineCount, resetKey, probe, plain) {
       // A default window for the first paint: the effect below refines it against
       // the real viewport, but starting empty would flash an unlit editor.
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
@@ -161,7 +163,7 @@
           const started = probe ? nowMs() : 0
           const box = scrollBox(node)
           const next = lineWindowFor(node.scrollTop, box.clientHeight, lineCount)
-          if (probe) noteScrollFrame(nowMs() - started, lineCount)
+          if (probe) noteScrollFrame(nowMs() - started, lineCount, plain)
           if (next.start === lastRef.current.start && next.end === lastRef.current.end) return
           lastRef.current = next
           if (probe) noteWindowUpdate()
@@ -213,7 +215,7 @@
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
-      const win = useLineWindow(props.targetRef, lineCount, props.resetKey, true)
+      const win = useLineWindow(props.targetRef, lineCount, props.resetKey, true, doc.plainMode)
       if (doc.plainMode) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
