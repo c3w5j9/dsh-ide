@@ -61,6 +61,66 @@
       return isTableText(tab) ? 'sheet' : 'file'
     }
 
+    // The editor needs the document split into lines, plus each line's offset. That
+    // costs one string per line, and it was being redone on every tab switch and
+    // every keystroke. Entries are keyed by path and validated against the text
+    // itself, so a cached document can never go stale.
+    const documentCache = new Map()
+    const DOCUMENT_CACHE_SIZE = 12
+
+    function buildDocument(tab) {
+      const text = tab ? tab.text : ''
+      const path = tab ? tab.path : ''
+      const cached = documentCache.get(path)
+      if (cached && cached.text === text) return cached.doc
+
+      // One pass with no allocations decides whether highlighting is affordable:
+      // line count, and the longest line among the first 4000.
+      let lineCount = text ? 1 : 0
+      let longest = 0
+      let lineStart = 0
+      let scanned = 0
+      for (let index = 0; index < text.length; index += 1) {
+        if (text.charCodeAt(index) !== 10) continue
+        if (scanned < 4000) {
+          const length = index - lineStart
+          if (length > longest) longest = length
+          scanned += 1
+        }
+        lineCount += 1
+        lineStart = index + 1
+      }
+      if (text && scanned < 4000 && text.length - lineStart > longest) longest = text.length - lineStart
+
+      // Only genuinely huge dumps lose highlighting; a 24KB HTML file with one long
+      // minified line must keep its colours. The line ceiling is separate: the
+      // highlight layer stops at 20000 lines, so past that the transparent textarea
+      // would draw over nothing.
+      const plainMode = Boolean(
+        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
+      )
+
+      let rows = []
+      let starts = []
+      if (!plainMode && text) {
+        rows = text.split('\n')
+        starts = new Array(rows.length)
+        let at = 0
+        for (let index = 0; index < rows.length; index += 1) {
+          starts[index] = at
+          at += rows[index].length + 1
+        }
+      }
+      const doc = { text, rows, starts, plainMode, lineCount: Math.max(rows.length || lineCount, 1) }
+
+      documentCache.set(path, { text, doc })
+      if (documentCache.size > DOCUMENT_CACHE_SIZE) {
+        const oldest = documentCache.keys().next().value
+        documentCache.delete(oldest)
+      }
+      return doc
+    }
+
     async function openFile(path) {
       const state = editorStore.get()
       if (state.tabs.some((tab) => tab.path === path)) {

@@ -131,6 +131,7 @@
           const numeric = cell && cell.t === 'n'
           const align = cell && cell.al ? (cell.al === 'c' ? 'center' : 'right') : numeric ? 'right' : undefined
           if (align) style.textAlign = align
+          const text = cell ? String(cell.v == null ? '' : cell.v) : ''
           cells.push(
             h(
               'td',
@@ -140,8 +141,11 @@
                 style: Object.keys(style).length ? style : undefined,
                 colSpan: cell && cell.cs ? cell.cs : undefined,
                 rowSpan: cell && cell.rs ? cell.rs : undefined,
+                // Cells are clipped to their column width; the tooltip is how the
+                // rest of a long value stays reachable.
+                title: text.length > 12 ? text : undefined,
               },
-              cell ? String(cell.v == null ? '' : cell.v) : '',
+              text,
             ),
           )
         }

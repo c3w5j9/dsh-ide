@@ -31,8 +31,8 @@
   },
   {
     "name": "06-editor",
-    "lines": 327,
-    "bytes": 12716
+    "lines": 387,
+    "bytes": 15067
   },
   {
     "name": "07-search",
@@ -96,8 +96,8 @@
   },
   {
     "name": "18c-sheetview",
-    "lines": 308,
-    "bytes": 10432
+    "lines": 312,
+    "bytes": 10660
   },
   {
     "name": "19-chip",
@@ -111,8 +111,8 @@
   },
   {
     "name": "21-editorpane",
-    "lines": 857,
-    "bytes": 38096
+    "lines": 850,
+    "bytes": 37695
   },
   {
     "name": "22-welcome",

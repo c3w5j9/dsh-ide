@@ -799,6 +799,66 @@ window.__ModuleLoader__.load({
       return isTableText(tab) ? 'sheet' : 'file'
     }
 
+    // The editor needs the document split into lines, plus each line's offset. That
+    // costs one string per line, and it was being redone on every tab switch and
+    // every keystroke. Entries are keyed by path and validated against the text
+    // itself, so a cached document can never go stale.
+    const documentCache = new Map()
+    const DOCUMENT_CACHE_SIZE = 12
+
+    function buildDocument(tab) {
+      const text = tab ? tab.text : ''
+      const path = tab ? tab.path : ''
+      const cached = documentCache.get(path)
+      if (cached && cached.text === text) return cached.doc
+
+      // One pass with no allocations decides whether highlighting is affordable:
+      // line count, and the longest line among the first 4000.
+      let lineCount = text ? 1 : 0
+      let longest = 0
+      let lineStart = 0
+      let scanned = 0
+      for (let index = 0; index < text.length; index += 1) {
+        if (text.charCodeAt(index) !== 10) continue
+        if (scanned < 4000) {
+          const length = index - lineStart
+          if (length > longest) longest = length
+          scanned += 1
+        }
+        lineCount += 1
+        lineStart = index + 1
+      }
+      if (text && scanned < 4000 && text.length - lineStart > longest) longest = text.length - lineStart
+
+      // Only genuinely huge dumps lose highlighting; a 24KB HTML file with one long
+      // minified line must keep its colours. The line ceiling is separate: the
+      // highlight layer stops at 20000 lines, so past that the transparent textarea
+      // would draw over nothing.
+      const plainMode = Boolean(
+        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
+      )
+
+      let rows = []
+      let starts = []
+      if (!plainMode && text) {
+        rows = text.split('\n')
+        starts = new Array(rows.length)
+        let at = 0
+        for (let index = 0; index < rows.length; index += 1) {
+          starts[index] = at
+          at += rows[index].length + 1
+        }
+      }
+      const doc = { text, rows, starts, plainMode, lineCount: Math.max(rows.length || lineCount, 1) }
+
+      documentCache.set(path, { text, doc })
+      if (documentCache.size > DOCUMENT_CACHE_SIZE) {
+        const oldest = documentCache.keys().next().value
+        documentCache.delete(oldest)
+      }
+      return doc
+    }
+
     async function openFile(path) {
       const state = editorStore.get()
       if (state.tabs.some((tab) => tab.path === path)) {
@@ -2724,6 +2784,7 @@ window.__ModuleLoader__.load({
           const numeric = cell && cell.t === 'n'
           const align = cell && cell.al ? (cell.al === 'c' ? 'center' : 'right') : numeric ? 'right' : undefined
           if (align) style.textAlign = align
+          const text = cell ? String(cell.v == null ? '' : cell.v) : ''
           cells.push(
             h(
               'td',
@@ -2733,8 +2794,11 @@ window.__ModuleLoader__.load({
                 style: Object.keys(style).length ? style : undefined,
                 colSpan: cell && cell.cs ? cell.cs : undefined,
                 rowSpan: cell && cell.rs ? cell.rs : undefined,
+                // Cells are clipped to their column width; the tooltip is how the
+                // rest of a long value stays reachable.
+                title: text.length > 12 ? text : undefined,
               },
-              cell ? String(cell.v == null ? '' : cell.v) : '',
+              text,
             ),
           )
         }
@@ -3518,7 +3582,11 @@ window.__ModuleLoader__.load({
         }
         const onScroll = () => schedule(true)
         node.addEventListener('scroll', onScroll, { passive: true })
-        const tick = window.setInterval(() => schedule(false), 600)
+        // Nothing to keep in sync while the window is hidden.
+        const tick = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          schedule(false)
+        }, 600)
         // Measure once without revealing: the bar only shows up while scrolling.
         schedule(false)
         return () => {
@@ -3707,6 +3775,17 @@ window.__ModuleLoader__.load({
         return () => window.clearTimeout(handle)
       }, [tab ? tab.path : '', tab ? tab.mode : '', tab ? tab.text : ''])
 
+      // The canvas is sized from its CSS box; after a window resize it keeps the old
+      // pixel size until the next scroll, so the map looks stretched.
+      React.useEffect(() => {
+        if (!tab || tab.mode !== 'edit') return undefined
+        const onResize = () => {
+          if (textareaRef.current) syncMinimap(textareaRef.current)
+        }
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [tab ? tab.path : '', tab ? tab.mode : ''])
+
       // Wheel over a crowded tab strip scrolls it sideways instead of doing
       // nothing (the strip has no vertical overflow to consume the delta).
       React.useEffect(() => {
@@ -3770,40 +3849,18 @@ window.__ModuleLoader__.load({
         if (tab && tab.mode === 'edit' && node) node.focus()
       }, [tab && tab.path])
 
-      // Everything derived from the file text is computed once per text change.
-      // Before this, every keystroke re-split the document, walked 4000 lines for
-      // the longest one, and rescanned the whole file for hits - all of it while
-      // the user was still typing.
-      const doc = React.useMemo(() => {
-        const text = tab ? tab.text : ''
-        const rows = text ? text.split('\n') : []
-        const starts = []
-        let at = 0
-        let longest = 0
-        for (let index = 0; index < rows.length; index += 1) {
-          starts.push(at)
-          at += rows[index].length + 1
-          // Only the head is measured: one 6MB line already forces plain mode,
-          // and scanning a 20k-line file for its longest row helps nobody.
-          if (index < 4000 && rows[index].length > longest) longest = rows[index].length
-        }
-        // Only genuinely huge data dumps lose highlighting. A 24KB HTML file
-        // with one long minified line must keep its colours. The line ceiling is
-        // separate: the highlight layer stops at 20000 lines, so past that the
-        // transparent textarea would be drawing over nothing and the file would
-        // look empty - long line counts go plain instead.
-        const plainMode = Boolean(
-          tab && (text.length > 2000000 || rows.length > 20000 || (longest > 8000 && text.length > 400000)),
-        )
-        return { text, rows, starts, plainMode, lineCount: Math.max(rows.length, 1) }
-      }, [tab ? tab.text : '', tab ? tab.path : ''])
+      // Everything derived from the file text is computed once per text change, and
+      // cached per file: switching back to an unedited tab reuses its split.
+      const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
       const lineStarts = doc.starts
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
+      // A closed find bar leaves its query behind; without the `find.open` guard
+      // every keystroke in the editor re-scanned the whole file for nothing.
       const matches = React.useMemo(
-        () => (doc.text && find.query ? findMatches(doc.text, find.query, find.caseSensitive) : []),
-        [doc.text, find.query, find.caseSensitive],
+        () => (find.open && doc.text && find.query ? findMatches(doc.text, find.query, find.caseSensitive) : []),
+        [doc.text, find.query, find.caseSensitive, find.open],
       )
       const current = matches.length ? Math.min(Math.max(find.index, 0), matches.length - 1) : 0
 

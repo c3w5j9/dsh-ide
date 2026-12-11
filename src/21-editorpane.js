@@ -86,7 +86,11 @@
         }
         const onScroll = () => schedule(true)
         node.addEventListener('scroll', onScroll, { passive: true })
-        const tick = window.setInterval(() => schedule(false), 600)
+        // Nothing to keep in sync while the window is hidden.
+        const tick = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          schedule(false)
+        }, 600)
         // Measure once without revealing: the bar only shows up while scrolling.
         schedule(false)
         return () => {
@@ -275,6 +279,17 @@
         return () => window.clearTimeout(handle)
       }, [tab ? tab.path : '', tab ? tab.mode : '', tab ? tab.text : ''])
 
+      // The canvas is sized from its CSS box; after a window resize it keeps the old
+      // pixel size until the next scroll, so the map looks stretched.
+      React.useEffect(() => {
+        if (!tab || tab.mode !== 'edit') return undefined
+        const onResize = () => {
+          if (textareaRef.current) syncMinimap(textareaRef.current)
+        }
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [tab ? tab.path : '', tab ? tab.mode : ''])
+
       // Wheel over a crowded tab strip scrolls it sideways instead of doing
       // nothing (the strip has no vertical overflow to consume the delta).
       React.useEffect(() => {
@@ -338,40 +353,18 @@
         if (tab && tab.mode === 'edit' && node) node.focus()
       }, [tab && tab.path])
 
-      // Everything derived from the file text is computed once per text change.
-      // Before this, every keystroke re-split the document, walked 4000 lines for
-      // the longest one, and rescanned the whole file for hits - all of it while
-      // the user was still typing.
-      const doc = React.useMemo(() => {
-        const text = tab ? tab.text : ''
-        const rows = text ? text.split('\n') : []
-        const starts = []
-        let at = 0
-        let longest = 0
-        for (let index = 0; index < rows.length; index += 1) {
-          starts.push(at)
-          at += rows[index].length + 1
-          // Only the head is measured: one 6MB line already forces plain mode,
-          // and scanning a 20k-line file for its longest row helps nobody.
-          if (index < 4000 && rows[index].length > longest) longest = rows[index].length
-        }
-        // Only genuinely huge data dumps lose highlighting. A 24KB HTML file
-        // with one long minified line must keep its colours. The line ceiling is
-        // separate: the highlight layer stops at 20000 lines, so past that the
-        // transparent textarea would be drawing over nothing and the file would
-        // look empty - long line counts go plain instead.
-        const plainMode = Boolean(
-          tab && (text.length > 2000000 || rows.length > 20000 || (longest > 8000 && text.length > 400000)),
-        )
-        return { text, rows, starts, plainMode, lineCount: Math.max(rows.length, 1) }
-      }, [tab ? tab.text : '', tab ? tab.path : ''])
+      // Everything derived from the file text is computed once per text change, and
+      // cached per file: switching back to an unedited tab reuses its split.
+      const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
       const lineStarts = doc.starts
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
+      // A closed find bar leaves its query behind; without the `find.open` guard
+      // every keystroke in the editor re-scanned the whole file for nothing.
       const matches = React.useMemo(
-        () => (doc.text && find.query ? findMatches(doc.text, find.query, find.caseSensitive) : []),
-        [doc.text, find.query, find.caseSensitive],
+        () => (find.open && doc.text && find.query ? findMatches(doc.text, find.query, find.caseSensitive) : []),
+        [doc.text, find.query, find.caseSensitive, find.open],
       )
       const current = matches.length ? Math.min(Math.max(find.index, 0), matches.length - 1) : 0
 
