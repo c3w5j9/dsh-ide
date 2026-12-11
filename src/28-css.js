@@ -187,7 +187,7 @@
 .dide-tabs-actions{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding:0 6px 0 8px;
   border-left:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
 .dide-edit-wrap{flex:1;display:flex;min-height:0;overflow:hidden}
-.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;
+.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-line{position:absolute;left:0;right:0;height:20px;line-height:20px}
@@ -197,7 +197,7 @@
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
   font-family:var(--dide-mono);
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
-.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden}
+.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
 .dide-hl-line{position:absolute;left:0;right:0;height:20px;line-height:20px;white-space:pre}
 /* Virtualised rows sit inside this canvas, whose height is the full document:

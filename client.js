@@ -3556,15 +3556,18 @@ window.__ModuleLoader__.load({
           frame = 0
           const show = reveal
           reveal = false
-          const max = node.scrollHeight - node.clientHeight
+          // Cached: reading these forces a layout flush, and the scroll path has just
+          // written scrollTop on two layers.
+          const box = scrollBox(node)
+          const max = box.scrollHeight - box.clientHeight
           if (max < 8) {
             bar.classList.remove('is-live')
             thumb.style.opacity = '0'
             return
           }
           thumb.style.opacity = '1'
-          const height = Math.max(28, (node.clientHeight / Math.max(1, node.scrollHeight)) * node.clientHeight)
-          const top = (node.scrollTop / max) * Math.max(0, node.clientHeight - height)
+          const height = Math.max(28, (box.clientHeight / Math.max(1, box.scrollHeight)) * box.clientHeight)
+          const top = (node.scrollTop / max) * Math.max(0, box.clientHeight - height)
           thumb.style.height = height + 'px'
           thumb.style.transform = 'translateY(' + top + 'px)'
           if (show) {
@@ -3649,13 +3652,38 @@ window.__ModuleLoader__.load({
       const minimapHoverRef = React.useRef(false)
       const minimapDragRef = React.useRef(false)
       const minimapLayerRef = React.useRef(null)
+      const minimapMetricsRef = React.useRef(null)
+      const minimapSizeRef = React.useRef(null)
+      const minimapPaintedRef = React.useRef('')
+      const minimapBoxRef = React.useRef(false)
       const tabsRef = React.useRef(null)
 
       // Minimap: each line becomes one thin bar on a canvas (scaled text at 3px
       // turned into mush), plus a viewport box. Click or drag scrolls the file.
+      //
+      // Its geometry is measured here, not in the draw path: reading clientWidth /
+      // clientHeight right after the scroll handler wrote scrollTop on two layers
+      // forces a layout flush in the middle of every scroll frame.
+      const measureMinimap = () => {
+        const canvas = minimapRef.current
+        const strip = canvas && canvas.parentElement
+        if (!canvas || !strip) return null
+        const paneHeight = Math.max(1, Math.round(strip.parentElement ? strip.parentElement.clientHeight : 0))
+        const want = Math.max(24, Math.min(paneHeight, Math.max(1, lines.length) * 2))
+        if (Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
+        const size = {
+          width: Math.max(1, Math.round(canvas.clientWidth)),
+          height: Math.max(1, Math.round(canvas.clientHeight)),
+        }
+        minimapSizeRef.current = size
+        return size
+      }
+
       const drawMinimap = (node) => {
         const canvas = minimapRef.current
         if (!canvas || !tab || tab.mode !== 'edit') return
+        const size = minimapSizeRef.current || measureMinimap()
+        if (!size) return
         const ctx = canvas.getContext('2d')
         if (!ctx) return
         const dpr = window.devicePixelRatio || 1
@@ -3663,24 +3691,25 @@ window.__ModuleLoader__.load({
         // again on every scroll frame was the reason big files scrolled badly.
         const all = lines
         const ROW = 2
-        // The strip is only as tall as what it draws: 30 lines -> 60px, never a
-        // full-height plate with 90% emptiness below the glyphs.
-        const strip = canvas.parentElement
-        const paneHeight = Math.max(1, Math.round(strip && strip.parentElement ? strip.parentElement.clientHeight : 0))
-        const want = Math.max(24, Math.min(paneHeight, Math.max(1, all.length) * ROW))
-        if (strip && Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
-        const width = Math.max(1, Math.round(canvas.clientWidth))
-        const height = Math.max(1, Math.round(canvas.clientHeight))
+        const width = size.width
+        const height = size.height
         if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
           canvas.width = Math.round(width * dpr)
           canvas.height = Math.round(height * dpr)
         }
         const dark = currentTheme !== 'light'
         const limit = Math.min(all.length, 8000)
-        let longest = 1
-        for (let index = 0; index < limit; index += 1) {
-          if (all[index].length > longest) longest = all[index].length
+        // Walking 8000 lines per scroll frame just to find the longest one showed up
+        // in profiles; the answer only changes when the text does.
+        const textKey = String(tab.path || '') + '|' + tab.text.length
+        if (!minimapMetricsRef.current || minimapMetricsRef.current.key !== textKey) {
+          let longest = 1
+          for (let index = 0; index < limit; index += 1) {
+            if (all[index].length > longest) longest = all[index].length
+          }
+          minimapMetricsRef.current = { key: textKey, longest: longest }
         }
+        const longest = minimapMetricsRef.current.longest
         // Real size, not stretched: 2px per line means a 30-line file fills 60px
         // of the strip instead of being smeared over 900. Long lines are scaled
         // horizontally so a 2000-char line still fits inside the 56px width.
@@ -3710,19 +3739,29 @@ window.__ModuleLoader__.load({
           layer = { key: key, canvas: off }
           minimapLayerRef.current = layer
         }
+        const showBox = minimapHoverRef.current || minimapDragRef.current
+        // While scrolling with the pointer elsewhere the glyph layer does not change
+        // at all - the only moving part is the viewport box, which is drawn on hover.
+        // Repainting the strip every frame was pure cost; the one repaint that is
+        // still needed is the one that erases a box the pointer just left.
+        const boxWasShown = minimapBoxRef.current
+        if (!showBox && !boxWasShown && minimapPaintedRef.current === key) return
         ctx.setTransform(1, 0, 0, 1, 0, 0)
         ctx.clearRect(0, 0, canvas.width, canvas.height)
         ctx.globalAlpha = minimapHoverRef.current ? 1 : 0.78
         ctx.drawImage(layer.canvas, 0, 0)
         ctx.globalAlpha = 1
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        minimapPaintedRef.current = key
+        minimapBoxRef.current = showBox
 
         // The viewport box is a hover affordance: hidden by default, shown only
         // while the pointer is on the strip or a drag is in progress.
-        if (!minimapHoverRef.current && !minimapDragRef.current) return
+        if (!showBox) return
 
-        const scrollable = Math.max(1, node.scrollHeight - node.clientHeight)
-        const visibleRatio = Math.min(1, node.clientHeight / Math.max(1, node.scrollHeight))
+        const box = scrollBox(node)
+        const scrollable = Math.max(1, box.scrollHeight - box.clientHeight)
+        const visibleRatio = Math.min(1, box.clientHeight / Math.max(1, box.scrollHeight))
         const boxHeight = Math.max(12, drawn * visibleRatio)
         const boxTop = (Math.min(scrollable, Math.max(0, node.scrollTop)) / scrollable) * Math.max(0, drawn - boxHeight)
         // Same two colours as the scrollbar thumb, read from the rail tokens, so
@@ -3766,7 +3805,11 @@ window.__ModuleLoader__.load({
       // per character. Wait for the typing to pause instead.
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
+        // The strip height depends on the line count, so the cached geometry is
+        // re-measured here (and only here) rather than in the scroll path.
+        minimapSizeRef.current = null
         const handle = window.setTimeout(() => {
+          measureMinimap()
           if (textareaRef.current) drawMinimap(textareaRef.current)
         }, 280)
         return () => window.clearTimeout(handle)
@@ -3777,6 +3820,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
         const onResize = () => {
+          minimapSizeRef.current = null
           if (textareaRef.current) syncMinimap(textareaRef.current)
         }
         window.addEventListener('resize', onResize)
@@ -4349,9 +4393,80 @@ window.__ModuleLoader__.load({
       return { start: start, end: Math.min(lineCount, start + Math.max(span, 1)) }
     }
 
+    function nowMs() {
+      return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
+    }
+
+    // scrollHeight/clientHeight force a layout flush, and the scroll path writes
+    // scrollTop on two layers immediately before asking for them. The box only
+    // changes when the document or the viewport does, so it is cached briefly.
+    const scrollBoxCache = new WeakMap()
+
+    function scrollBox(node) {
+      const at = nowMs()
+      const cached = scrollBoxCache.get(node)
+      if (cached && at - cached.at < 300) return cached
+      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight, at: at }
+      scrollBoxCache.set(node, next)
+      return next
+    }
+
+    // Jank meter: one summary per scroll burst, posted only when the burst really
+    // stuttered. Smooth scrolling stays silent, so the log stays readable.
+    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, lines: 0, timer: 0 }
+
+    function flushScrollBurst() {
+      const frames = scrollBurst.frames
+      const span = scrollBurst.last - scrollBurst.started
+      const worst = scrollBurst.worst
+      const work = scrollBurst.work
+      const lines = scrollBurst.lines
+      scrollBurst.frames = 0
+      scrollBurst.worst = 0
+      scrollBurst.work = 0
+      if (frames < 12 || span < 250 || worst < 24) return
+      try {
+        void fetch(API + '/log', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            stage: 'scroll-slow',
+            detail: JSON.stringify({
+              frames: frames,
+              spanMs: Math.round(span),
+              worstGapMs: Math.round(worst),
+              avgGapMs: Math.round(span / frames),
+              windowWorstMs: Number(work.toFixed(2)),
+              lines: lines,
+            }),
+            at: new Date().toISOString(),
+          }),
+        }).catch(() => {})
+      } catch {
+        /* diagnostics must never break the editor */
+      }
+    }
+
+    function noteScrollFrame(workMs, lineCount) {
+      const at = nowMs()
+      if (!scrollBurst.frames) {
+        scrollBurst.started = at
+        scrollBurst.worst = 0
+        scrollBurst.work = 0
+      } else if (at - scrollBurst.last > scrollBurst.worst) {
+        scrollBurst.worst = at - scrollBurst.last
+      }
+      scrollBurst.last = at
+      scrollBurst.frames += 1
+      scrollBurst.lines = lineCount
+      if (workMs > scrollBurst.work) scrollBurst.work = workMs
+      window.clearTimeout(scrollBurst.timer)
+      scrollBurst.timer = window.setTimeout(flushScrollBurst, 500)
+    }
+
     // Follows the textarea's scroll box. Coalesced into one update per animation
     // frame, so a fast wheel costs one window change per frame, not one per event.
-    function useLineWindow(targetRef, lineCount, resetKey) {
+    function useLineWindow(targetRef, lineCount, resetKey, probe) {
       // A default window for the first paint: the effect below refines it against
       // the real viewport, but starting empty would flash an unlit editor.
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
@@ -4361,7 +4476,10 @@ window.__ModuleLoader__.load({
         let frame = 0
         const apply = () => {
           frame = 0
-          const next = lineWindowFor(node.scrollTop, node.clientHeight, lineCount)
+          const started = probe ? nowMs() : 0
+          const box = scrollBox(node)
+          const next = lineWindowFor(node.scrollTop, box.clientHeight, lineCount)
+          if (probe) noteScrollFrame(nowMs() - started, lineCount)
           setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
         }
         const schedule = () => {
@@ -4406,7 +4524,7 @@ window.__ModuleLoader__.load({
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
-      const win = useLineWindow(props.targetRef, lineCount, props.resetKey)
+      const win = useLineWindow(props.targetRef, lineCount, props.resetKey, true)
       if (doc.plainMode) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
@@ -6007,7 +6125,7 @@ window.__ModuleLoader__.load({
 .dide-tabs-actions{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding:0 6px 0 8px;
   border-left:1px solid var(--dide-border);background:var(--dsw-alias-bg-base,transparent)}
 .dide-edit-wrap{flex:1;display:flex;min-height:0;overflow:hidden}
-.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;
+.dide-gutter{flex:none;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-line{position:absolute;left:0;right:0;height:20px;line-height:20px}
@@ -6017,7 +6135,7 @@ window.__ModuleLoader__.load({
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
   font-family:var(--dide-mono);
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
-.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden}
+.dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
 .dide-hl-line{position:absolute;left:0;right:0;height:20px;line-height:20px;white-space:pre}
 /* Virtualised rows sit inside this canvas, whose height is the full document:

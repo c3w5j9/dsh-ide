@@ -1,5 +1,5 @@
 // @section 21b-codelayers
-// @needs React, h
+// @needs API, React, h
     /* --------------------------------------------------------- code layers */
 
     // The editor paints text in a layer under a transparent textarea, one element per
@@ -17,9 +17,80 @@
       return { start: start, end: Math.min(lineCount, start + Math.max(span, 1)) }
     }
 
+    function nowMs() {
+      return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
+    }
+
+    // scrollHeight/clientHeight force a layout flush, and the scroll path writes
+    // scrollTop on two layers immediately before asking for them. The box only
+    // changes when the document or the viewport does, so it is cached briefly.
+    const scrollBoxCache = new WeakMap()
+
+    function scrollBox(node) {
+      const at = nowMs()
+      const cached = scrollBoxCache.get(node)
+      if (cached && at - cached.at < 300) return cached
+      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight, at: at }
+      scrollBoxCache.set(node, next)
+      return next
+    }
+
+    // Jank meter: one summary per scroll burst, posted only when the burst really
+    // stuttered. Smooth scrolling stays silent, so the log stays readable.
+    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, lines: 0, timer: 0 }
+
+    function flushScrollBurst() {
+      const frames = scrollBurst.frames
+      const span = scrollBurst.last - scrollBurst.started
+      const worst = scrollBurst.worst
+      const work = scrollBurst.work
+      const lines = scrollBurst.lines
+      scrollBurst.frames = 0
+      scrollBurst.worst = 0
+      scrollBurst.work = 0
+      if (frames < 12 || span < 250 || worst < 24) return
+      try {
+        void fetch(API + '/log', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            stage: 'scroll-slow',
+            detail: JSON.stringify({
+              frames: frames,
+              spanMs: Math.round(span),
+              worstGapMs: Math.round(worst),
+              avgGapMs: Math.round(span / frames),
+              windowWorstMs: Number(work.toFixed(2)),
+              lines: lines,
+            }),
+            at: new Date().toISOString(),
+          }),
+        }).catch(() => {})
+      } catch {
+        /* diagnostics must never break the editor */
+      }
+    }
+
+    function noteScrollFrame(workMs, lineCount) {
+      const at = nowMs()
+      if (!scrollBurst.frames) {
+        scrollBurst.started = at
+        scrollBurst.worst = 0
+        scrollBurst.work = 0
+      } else if (at - scrollBurst.last > scrollBurst.worst) {
+        scrollBurst.worst = at - scrollBurst.last
+      }
+      scrollBurst.last = at
+      scrollBurst.frames += 1
+      scrollBurst.lines = lineCount
+      if (workMs > scrollBurst.work) scrollBurst.work = workMs
+      window.clearTimeout(scrollBurst.timer)
+      scrollBurst.timer = window.setTimeout(flushScrollBurst, 500)
+    }
+
     // Follows the textarea's scroll box. Coalesced into one update per animation
     // frame, so a fast wheel costs one window change per frame, not one per event.
-    function useLineWindow(targetRef, lineCount, resetKey) {
+    function useLineWindow(targetRef, lineCount, resetKey, probe) {
       // A default window for the first paint: the effect below refines it against
       // the real viewport, but starting empty would flash an unlit editor.
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
@@ -29,7 +100,10 @@
         let frame = 0
         const apply = () => {
           frame = 0
-          const next = lineWindowFor(node.scrollTop, node.clientHeight, lineCount)
+          const started = probe ? nowMs() : 0
+          const box = scrollBox(node)
+          const next = lineWindowFor(node.scrollTop, box.clientHeight, lineCount)
+          if (probe) noteScrollFrame(nowMs() - started, lineCount)
           setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
         }
         const schedule = () => {
@@ -74,7 +148,7 @@
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
-      const win = useLineWindow(props.targetRef, lineCount, props.resetKey)
+      const win = useLineWindow(props.targetRef, lineCount, props.resetKey, true)
       if (doc.plainMode) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }

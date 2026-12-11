@@ -63,15 +63,18 @@
           frame = 0
           const show = reveal
           reveal = false
-          const max = node.scrollHeight - node.clientHeight
+          // Cached: reading these forces a layout flush, and the scroll path has just
+          // written scrollTop on two layers.
+          const box = scrollBox(node)
+          const max = box.scrollHeight - box.clientHeight
           if (max < 8) {
             bar.classList.remove('is-live')
             thumb.style.opacity = '0'
             return
           }
           thumb.style.opacity = '1'
-          const height = Math.max(28, (node.clientHeight / Math.max(1, node.scrollHeight)) * node.clientHeight)
-          const top = (node.scrollTop / max) * Math.max(0, node.clientHeight - height)
+          const height = Math.max(28, (box.clientHeight / Math.max(1, box.scrollHeight)) * box.clientHeight)
+          const top = (node.scrollTop / max) * Math.max(0, box.clientHeight - height)
           thumb.style.height = height + 'px'
           thumb.style.transform = 'translateY(' + top + 'px)'
           if (show) {
@@ -156,13 +159,38 @@
       const minimapHoverRef = React.useRef(false)
       const minimapDragRef = React.useRef(false)
       const minimapLayerRef = React.useRef(null)
+      const minimapMetricsRef = React.useRef(null)
+      const minimapSizeRef = React.useRef(null)
+      const minimapPaintedRef = React.useRef('')
+      const minimapBoxRef = React.useRef(false)
       const tabsRef = React.useRef(null)
 
       // Minimap: each line becomes one thin bar on a canvas (scaled text at 3px
       // turned into mush), plus a viewport box. Click or drag scrolls the file.
+      //
+      // Its geometry is measured here, not in the draw path: reading clientWidth /
+      // clientHeight right after the scroll handler wrote scrollTop on two layers
+      // forces a layout flush in the middle of every scroll frame.
+      const measureMinimap = () => {
+        const canvas = minimapRef.current
+        const strip = canvas && canvas.parentElement
+        if (!canvas || !strip) return null
+        const paneHeight = Math.max(1, Math.round(strip.parentElement ? strip.parentElement.clientHeight : 0))
+        const want = Math.max(24, Math.min(paneHeight, Math.max(1, lines.length) * 2))
+        if (Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
+        const size = {
+          width: Math.max(1, Math.round(canvas.clientWidth)),
+          height: Math.max(1, Math.round(canvas.clientHeight)),
+        }
+        minimapSizeRef.current = size
+        return size
+      }
+
       const drawMinimap = (node) => {
         const canvas = minimapRef.current
         if (!canvas || !tab || tab.mode !== 'edit') return
+        const size = minimapSizeRef.current || measureMinimap()
+        if (!size) return
         const ctx = canvas.getContext('2d')
         if (!ctx) return
         const dpr = window.devicePixelRatio || 1
@@ -170,24 +198,25 @@
         // again on every scroll frame was the reason big files scrolled badly.
         const all = lines
         const ROW = 2
-        // The strip is only as tall as what it draws: 30 lines -> 60px, never a
-        // full-height plate with 90% emptiness below the glyphs.
-        const strip = canvas.parentElement
-        const paneHeight = Math.max(1, Math.round(strip && strip.parentElement ? strip.parentElement.clientHeight : 0))
-        const want = Math.max(24, Math.min(paneHeight, Math.max(1, all.length) * ROW))
-        if (strip && Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
-        const width = Math.max(1, Math.round(canvas.clientWidth))
-        const height = Math.max(1, Math.round(canvas.clientHeight))
+        const width = size.width
+        const height = size.height
         if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
           canvas.width = Math.round(width * dpr)
           canvas.height = Math.round(height * dpr)
         }
         const dark = currentTheme !== 'light'
         const limit = Math.min(all.length, 8000)
-        let longest = 1
-        for (let index = 0; index < limit; index += 1) {
-          if (all[index].length > longest) longest = all[index].length
+        // Walking 8000 lines per scroll frame just to find the longest one showed up
+        // in profiles; the answer only changes when the text does.
+        const textKey = String(tab.path || '') + '|' + tab.text.length
+        if (!minimapMetricsRef.current || minimapMetricsRef.current.key !== textKey) {
+          let longest = 1
+          for (let index = 0; index < limit; index += 1) {
+            if (all[index].length > longest) longest = all[index].length
+          }
+          minimapMetricsRef.current = { key: textKey, longest: longest }
         }
+        const longest = minimapMetricsRef.current.longest
         // Real size, not stretched: 2px per line means a 30-line file fills 60px
         // of the strip instead of being smeared over 900. Long lines are scaled
         // horizontally so a 2000-char line still fits inside the 56px width.
@@ -217,19 +246,29 @@
           layer = { key: key, canvas: off }
           minimapLayerRef.current = layer
         }
+        const showBox = minimapHoverRef.current || minimapDragRef.current
+        // While scrolling with the pointer elsewhere the glyph layer does not change
+        // at all - the only moving part is the viewport box, which is drawn on hover.
+        // Repainting the strip every frame was pure cost; the one repaint that is
+        // still needed is the one that erases a box the pointer just left.
+        const boxWasShown = minimapBoxRef.current
+        if (!showBox && !boxWasShown && minimapPaintedRef.current === key) return
         ctx.setTransform(1, 0, 0, 1, 0, 0)
         ctx.clearRect(0, 0, canvas.width, canvas.height)
         ctx.globalAlpha = minimapHoverRef.current ? 1 : 0.78
         ctx.drawImage(layer.canvas, 0, 0)
         ctx.globalAlpha = 1
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        minimapPaintedRef.current = key
+        minimapBoxRef.current = showBox
 
         // The viewport box is a hover affordance: hidden by default, shown only
         // while the pointer is on the strip or a drag is in progress.
-        if (!minimapHoverRef.current && !minimapDragRef.current) return
+        if (!showBox) return
 
-        const scrollable = Math.max(1, node.scrollHeight - node.clientHeight)
-        const visibleRatio = Math.min(1, node.clientHeight / Math.max(1, node.scrollHeight))
+        const box = scrollBox(node)
+        const scrollable = Math.max(1, box.scrollHeight - box.clientHeight)
+        const visibleRatio = Math.min(1, box.clientHeight / Math.max(1, box.scrollHeight))
         const boxHeight = Math.max(12, drawn * visibleRatio)
         const boxTop = (Math.min(scrollable, Math.max(0, node.scrollTop)) / scrollable) * Math.max(0, drawn - boxHeight)
         // Same two colours as the scrollbar thumb, read from the rail tokens, so
@@ -273,7 +312,11 @@
       // per character. Wait for the typing to pause instead.
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
+        // The strip height depends on the line count, so the cached geometry is
+        // re-measured here (and only here) rather than in the scroll path.
+        minimapSizeRef.current = null
         const handle = window.setTimeout(() => {
+          measureMinimap()
           if (textareaRef.current) drawMinimap(textareaRef.current)
         }, 280)
         return () => window.clearTimeout(handle)
@@ -284,6 +327,7 @@
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
         const onResize = () => {
+          minimapSizeRef.current = null
           if (textareaRef.current) syncMinimap(textareaRef.current)
         }
         window.addEventListener('resize', onResize)
