@@ -37,7 +37,7 @@
 
     // Jank meter: one summary per scroll burst, posted only when the burst really
     // stuttered. Smooth scrolling stays silent, so the log stays readable.
-    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, render: 0, lines: 0, timer: 0 }
+    const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, render: 0, lines: 0, timer: 0, chat: 0 }
 
     // Long tasks are main-thread JS blocks (ours, the app's, or GC). If a stall in
     // the frame gaps has no long task behind it, it is rendering/paint, not script.
@@ -59,12 +59,13 @@
     }
 
     // When a window step lands, remember when: a long task starting right after one
-    // is ours to fix, a task starting at an unrelated moment is not.
+    // is ours to fix, a task starting at an unrelated moment is not. Cleared at the
+    // start of every burst so old steps cannot be paired with new tasks.
     const windowUpdates = []
 
     function noteWindowUpdate() {
       windowUpdates.push(nowMs())
-      if (windowUpdates.length > 120) windowUpdates.shift()
+      if (windowUpdates.length > 2000) windowUpdates.shift()
     }
 
     function noteScrollRender(ms) {
@@ -111,10 +112,10 @@
               profiler: Boolean(React.Profiler),
               longTasks: tasks.map((task) => task.ms).join(',') || '',
               longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.at - burstStart))).join(','),
-              // -1 means no window step was recorded for the burst at all.
+              // -1 means the burst recorded no window step at all.
               taskToWindowMs: offsets.join(','),
               windowSteps: windowUpdates.length,
-              chatMutations: chatMutationCount,
+              chatMutations: chatMutationCount - scrollBurst.chat,
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -131,6 +132,8 @@
         scrollBurst.started = at
         scrollBurst.worst = 0
         scrollBurst.work = 0
+        scrollBurst.chat = chatMutationCount
+        windowUpdates.length = 0
       } else if (at - scrollBurst.last > scrollBurst.worst) {
         scrollBurst.worst = at - scrollBurst.last
       }
