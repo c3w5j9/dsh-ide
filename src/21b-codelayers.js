@@ -95,7 +95,18 @@
       if (windowUpdates.length > 2000) windowUpdates.shift()
     }
 
+    // The scroll meter writes to the Host log, which is noise unless someone is
+    // actually investigating. Enable it with localStorage['dsh-ide:perf'] = '1'.
+    const PERF_PROBE = (() => {
+      try {
+        return typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('dsh-ide:perf') === '1'
+      } catch {
+        return false
+      }
+    })()
+
     function noteScrollRender(ms) {
+      if (!PERF_PROBE) return
       if (ms > scrollBurst.render) scrollBurst.render = ms
     }
 
@@ -163,7 +174,7 @@
     let idleProbeScheduled = false
 
     function scheduleIdleProbe() {
-      if (idleProbeScheduled || typeof window === 'undefined') return
+      if (!PERF_PROBE || idleProbeScheduled || typeof window === 'undefined') return
       idleProbeScheduled = true
       window.setTimeout(() => {
         const marks = []
@@ -204,7 +215,9 @@
       }, 5000)
     }
 
-    function noteScrollFrame(workMs, lineCount, plain) {      const at = nowMs()
+    function noteScrollFrame(workMs, lineCount, plain) {
+      if (!PERF_PROBE) return
+      const at = nowMs()
       if (!scrollBurst.frames) {
         scrollBurst.started = at
         scrollBurst.worst = 0

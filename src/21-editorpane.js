@@ -396,10 +396,7 @@
       // cached per file: switching back to an unedited tab reuses its split. The
       // plain toggle is part of the key - without it the memo returned the old
       // document and the switch did nothing.
-      const doc = React.useMemo(
-        () => buildDocument(tab),
-        [tab ? tab.text : '', tab ? tab.path : '', tab ? Boolean(tab.plain) : false],
-      )
+      const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
@@ -568,10 +565,6 @@
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
                     { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
-                    {
-                      label: item.plain ? t('tab.highlight') : t('tab.plainText'),
-                      run: () => patchTab(item.path, (tab) => ({ plain: !tab.plain })),
-                    },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
@@ -616,18 +609,6 @@
           h(
             'div',
             { className: 'dide-tabs-actions' },
-            tab && isTextTab(tab)
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dide-icon-btn' + (tab.plain ? ' dide-icon-btn-strong' : ''),
-                    title: tab.plain ? t('tab.highlight') : t('tab.plainText'),
-                    onClick: () => patchTab(tab.path, (item) => ({ plain: !item.plain })),
-                  },
-                  h('span', { className: 'dide-aa' }, 'Aa'),
-                )
-              : null,
             tab && isTextTab(tab)
               ? h(
                   'button',
@@ -874,7 +855,7 @@
             )
           : null,
         tab && plainMode
-          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t(tab.plain ? 'banner.plainForced' : 'banner.plainMode'))
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
           : null,
         tab && tab.truncated
           ? h(

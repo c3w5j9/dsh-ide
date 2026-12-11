@@ -6,8 +6,8 @@
   },
   {
     "name": "01-i18n",
-    "lines": 396,
-    "bytes": 23424
+    "lines": 390,
+    "bytes": 22991
   },
   {
     "name": "02-store",
@@ -31,8 +31,8 @@
   },
   {
     "name": "06-editor",
-    "lines": 388,
-    "bytes": 15401
+    "lines": 387,
+    "bytes": 15277
   },
   {
     "name": "07-search",
@@ -111,13 +111,13 @@
   },
   {
     "name": "21-editorpane",
-    "lines": 899,
-    "bytes": 40027
+    "lines": 880,
+    "bytes": 39194
   },
   {
     "name": "21b-codelayers",
-    "lines": 377,
-    "bytes": 14830
+    "lines": 390,
+    "bytes": 15291
   },
   {
     "name": "22-welcome",
@@ -151,8 +151,8 @@
   },
   {
     "name": "28-css",
-    "lines": 549,
-    "bytes": 41023
+    "lines": 548,
+    "bytes": 40919
   },
   {
     "name": "29-apply",

@@ -79,8 +79,6 @@ window.__ModuleLoader__.load({
         'search.metaHits': '{hits} 处匹配 · {groups} 个文件 · 扫描 {scanned} 个',
         'search.timedOut': '扫描到时间上限，结果可能不完整',
         'tab.reveal': '在文件树中定位',
-        'tab.plainText': '切换为纯文本（关闭高亮）',
-        'tab.highlight': '恢复语法高亮',
         'tab.closeOthers': '关闭其他（{count}）',
         'tab.closeAll': '全部关闭',
         'tab.toPreview': '切换到高亮预览',
@@ -111,7 +109,6 @@ window.__ModuleLoader__.load({
         'banner.reload': '重新载入',
         'banner.keep': '保留当前内容',
         'banner.plainMode': '大文件：已关闭逐行语法高亮以保证流畅（编辑与保存正常）',
-        'banner.plainForced': '纯文本模式：已关闭语法高亮（右键标签可恢复）',
         'banner.truncated': '文件共 {total}MB，仅加载前 {loaded}MB（只读预览）',
         'banner.encoding': '{encoding} 编码：已按该编码解码显示；写回会改变文件编码，因此本标签只读',
         'banner.renderError': 'IDE 渲染出错：{message}',
@@ -260,8 +257,6 @@ window.__ModuleLoader__.load({
         'search.metaHits': '{hits} matches · {groups} files · {scanned} scanned',
         'search.timedOut': 'Scan hit its time limit; results may be partial',
         'tab.reveal': 'Reveal in file tree',
-        'tab.plainText': 'Plain text mode (no highlighting)',
-        'tab.highlight': 'Restore syntax highlighting',
         'tab.closeOthers': 'Close others ({count})',
         'tab.closeAll': 'Close all',
         'tab.toPreview': 'Switch to highlighted preview',
@@ -292,7 +287,6 @@ window.__ModuleLoader__.load({
         'banner.reload': 'Reload',
         'banner.keep': 'Keep my version',
         'banner.plainMode': 'Large file: per-line highlighting is off to stay responsive (editing and saving still work)',
-        'banner.plainForced': 'Plain text mode: highlighting is off (right-click the tab to restore)',
         'banner.truncated': '{total}MB total, first {loaded}MB loaded (read-only preview)',
         'banner.encoding': 'Encoding: {encoding} — decoded for display. Saving would re-encode the file, so this tab is read-only.',
         'banner.renderError': 'IDE render failed: {message}',
@@ -815,9 +809,8 @@ window.__ModuleLoader__.load({
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
-      const forced = Boolean(tab && tab.plain)
       const cached = documentCache.get(path)
-      if (cached && cached.text === text && cached.forced === forced) return cached.doc
+      if (cached && cached.text === text) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide
@@ -838,12 +831,12 @@ window.__ModuleLoader__.load({
       // minified line must keep its colours. The line ceiling is separate: the
       // highlight layer stops at 20000 lines, so past that the transparent textarea
       // would draw over nothing.
-      // Measured: past a few thousand lines the coloured view scrolls visibly worse
-      // than the plain one, while the plain one is smooth. Big files therefore open
-      // plain by default; the Aa button brings the colours back per tab.
-      const plainMode =
-        forced ||
-        Boolean(tab && (text.length > 2000000 || lineCount > 4000 || (longest > 8000 && text.length > 400000)))
+      // Highlighting is the point of the editor, so even a 7000-line file keeps it:
+      // the measured cost of scrolling it is the browser painting, not this layer.
+      // Only absurd sizes drop to plain.
+      const plainMode = Boolean(
+        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
+      )
 
       let rows = []
       let starts = []
@@ -858,7 +851,7 @@ window.__ModuleLoader__.load({
       }
       const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
-      documentCache.set(path, { text, doc, forced })
+      documentCache.set(path, { text, doc })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
         const oldest = documentCache.keys().next().value
         documentCache.delete(oldest)
@@ -3946,10 +3939,7 @@ window.__ModuleLoader__.load({
       // cached per file: switching back to an unedited tab reuses its split. The
       // plain toggle is part of the key - without it the memo returned the old
       // document and the switch did nothing.
-      const doc = React.useMemo(
-        () => buildDocument(tab),
-        [tab ? tab.text : '', tab ? tab.path : '', tab ? Boolean(tab.plain) : false],
-      )
+      const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
       const lines = doc.rows
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
@@ -4118,10 +4108,6 @@ window.__ModuleLoader__.load({
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
                     { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
-                    {
-                      label: item.plain ? t('tab.highlight') : t('tab.plainText'),
-                      run: () => patchTab(item.path, (tab) => ({ plain: !tab.plain })),
-                    },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
@@ -4166,18 +4152,6 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dide-tabs-actions' },
-            tab && isTextTab(tab)
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dide-icon-btn' + (tab.plain ? ' dide-icon-btn-strong' : ''),
-                    title: tab.plain ? t('tab.highlight') : t('tab.plainText'),
-                    onClick: () => patchTab(tab.path, (item) => ({ plain: !item.plain })),
-                  },
-                  h('span', { className: 'dide-aa' }, 'Aa'),
-                )
-              : null,
             tab && isTextTab(tab)
               ? h(
                   'button',
@@ -4424,7 +4398,7 @@ window.__ModuleLoader__.load({
             )
           : null,
         tab && plainMode
-          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t(tab.plain ? 'banner.plainForced' : 'banner.plainMode'))
+          ? h('div', { className: 'dide-banner dide-banner-quiet' }, t('banner.plainMode'))
           : null,
         tab && tab.truncated
           ? h(
@@ -4542,7 +4516,18 @@ window.__ModuleLoader__.load({
       if (windowUpdates.length > 2000) windowUpdates.shift()
     }
 
+    // The scroll meter writes to the Host log, which is noise unless someone is
+    // actually investigating. Enable it with localStorage['dsh-ide:perf'] = '1'.
+    const PERF_PROBE = (() => {
+      try {
+        return typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('dsh-ide:perf') === '1'
+      } catch {
+        return false
+      }
+    })()
+
     function noteScrollRender(ms) {
+      if (!PERF_PROBE) return
       if (ms > scrollBurst.render) scrollBurst.render = ms
     }
 
@@ -4610,7 +4595,7 @@ window.__ModuleLoader__.load({
     let idleProbeScheduled = false
 
     function scheduleIdleProbe() {
-      if (idleProbeScheduled || typeof window === 'undefined') return
+      if (!PERF_PROBE || idleProbeScheduled || typeof window === 'undefined') return
       idleProbeScheduled = true
       window.setTimeout(() => {
         const marks = []
@@ -4651,7 +4636,9 @@ window.__ModuleLoader__.load({
       }, 5000)
     }
 
-    function noteScrollFrame(workMs, lineCount, plain) {      const at = nowMs()
+    function noteScrollFrame(workMs, lineCount, plain) {
+      if (!PERF_PROBE) return
+      const at = nowMs()
       if (!scrollBurst.frames) {
         scrollBurst.started = at
         scrollBurst.worst = 0
@@ -6541,7 +6528,6 @@ window.__ModuleLoader__.load({
 .dide-pdf-bar{z-index:3}
 .dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
 /* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
-.dide-aa{font-size:11px;font-weight:600;letter-spacing:.2px;line-height:1;font-family:var(--dide-mono)}
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
 .dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}

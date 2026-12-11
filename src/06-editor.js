@@ -71,9 +71,8 @@
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
       const path = tab ? tab.path : ''
-      const forced = Boolean(tab && tab.plain)
       const cached = documentCache.get(path)
-      if (cached && cached.text === text && cached.forced === forced) return cached.doc
+      if (cached && cached.text === text) return cached.doc
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide
@@ -94,12 +93,12 @@
       // minified line must keep its colours. The line ceiling is separate: the
       // highlight layer stops at 20000 lines, so past that the transparent textarea
       // would draw over nothing.
-      // Measured: past a few thousand lines the coloured view scrolls visibly worse
-      // than the plain one, while the plain one is smooth. Big files therefore open
-      // plain by default; the Aa button brings the colours back per tab.
-      const plainMode =
-        forced ||
-        Boolean(tab && (text.length > 2000000 || lineCount > 4000 || (longest > 8000 && text.length > 400000)))
+      // Highlighting is the point of the editor, so even a 7000-line file keeps it:
+      // the measured cost of scrolling it is the browser painting, not this layer.
+      // Only absurd sizes drop to plain.
+      const plainMode = Boolean(
+        tab && (text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)),
+      )
 
       let rows = []
       let starts = []
@@ -114,7 +113,7 @@
       }
       const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
-      documentCache.set(path, { text, doc, forced })
+      documentCache.set(path, { text, doc })
       if (documentCache.size > DOCUMENT_CACHE_SIZE) {
         const oldest = documentCache.keys().next().value
         documentCache.delete(oldest)
