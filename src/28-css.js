@@ -98,12 +98,12 @@
 .dide-ws-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dide-ws-session-time{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
-/* Narrow window: three equal columns. The middle column must never fall under a
-   third of the width, so when the stored side widths would do exactly that, the
-   panes drop their pixel widths and share the space evenly. */
-.dide-main-thirds .dide-pane-left,
-.dide-main-thirds .dide-pane-mid,
-.dide-main-thirds .dide-pane-right{flex:1 1 0;min-width:0;width:auto}
+/* Narrow window: the middle column must never fall under a third of the width, so
+   when the stored side widths would do exactly that, the panes drop their pixel
+   widths and share the space 2 : 4 : 4 - tree, editor, session. */
+.dide-main-compact .dide-pane-left{flex:2 1 0;min-width:0;width:auto}
+.dide-main-compact .dide-pane-mid{flex:4 1 0;min-width:0;width:auto}
+.dide-main-compact .dide-pane-right{flex:4 1 0;min-width:0;width:auto}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
 .dide-pane-mid{flex:1;background:var(--dsw-alias-bg-base,#101216)}

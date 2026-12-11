@@ -1,5 +1,5 @@
 // @section 27-popups
-// @needs DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, MIN_LEFT, MIN_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
+// @needs COMPACT_SHARES, DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, MIN_LEFT, MIN_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
     /* ------------------------------------------------------ popups & palette */
 
     function ContextMenu() {
@@ -182,14 +182,17 @@
 
       const left = Number(ui.left) || DEFAULT_LEFT
       const right = Number(ui.right) || DEFAULT_RIGHT
-      const thirds = !manual && wantsThirds(mainWidth, left, right)
-      // Taking hold of a divider while the panes are evenly split starts the drag
-      // from what is actually on screen, not from a pixel width the user cannot
-      // see any more.
+      const compact = !manual && wantsCompact(mainWidth, left, right)
+      // Taking hold of a divider while the panes are proportionally split starts
+      // the drag from what is actually on screen, not from a pixel width the user
+      // cannot see any more.
       const grab = () => {
-        if (thirds) {
-          const share = Math.max(MIN_LEFT, Math.round((mainWidth - 14) / 3))
-          uiStore.set({ left: share, right: Math.max(MIN_RIGHT, share) })
+        if (compact) {
+          const unit = Math.round((mainWidth - 14) / 10)
+          uiStore.set({
+            left: Math.max(MIN_LEFT, unit * COMPACT_SHARES[0]),
+            right: Math.max(MIN_RIGHT, unit * COMPACT_SHARES[2]),
+          })
           persistLayout()
         }
         setManual(true)
@@ -302,10 +305,10 @@
         ),
         h(
           'div',
-          { className: 'dide-main' + (thirds ? ' dide-main-thirds' : ''), ref: mainRef },
+          { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
           h(
             'div',
-            { className: 'dide-pane dide-pane-left', style: thirds ? undefined : { width: left + 'px' } },
+            { className: 'dide-pane dide-pane-left', style: compact ? undefined : { width: left + 'px' } },
             h(FilePane),
           ),
           h(Resizer, { side: 'left', onGrab: grab }),
@@ -313,7 +316,7 @@
           h(Resizer, { side: 'right', onGrab: grab }),
           h(
             'div',
-            { className: 'dide-pane dide-pane-right', style: thirds ? undefined : { width: right + 'px' } },
+            { className: 'dide-pane dide-pane-right', style: compact ? undefined : { width: right + 'px' } },
             h(ChatPane, { contentRef, composerRef }),
           ),
         ),

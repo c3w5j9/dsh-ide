@@ -28,10 +28,13 @@
       return Math.round(Math.max(min, Math.min(value, max)))
     }
 
-    // Equal thirds whenever the stored side widths would leave the middle column
-    // under a third of the available width - which is what a narrow window inherits
-    // from a layout that was dragged wide on a big screen.
-    function wantsThirds(width, left, right) {
+    // Compressed mode: the middle column must never fall under a third of the
+    // width, which is what a narrow window inherits from a layout dragged wide on
+    // a big screen. When it would, the three columns drop their pixel widths and
+    // share the space 2 : 4 : 4 (tree, editor, session).
+    const COMPACT_SHARES = [2, 4, 4]
+
+    function wantsCompact(width, left, right) {
       return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
     }
 

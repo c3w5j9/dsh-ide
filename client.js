@@ -525,10 +525,13 @@ window.__ModuleLoader__.load({
       return Math.round(Math.max(min, Math.min(value, max)))
     }
 
-    // Equal thirds whenever the stored side widths would leave the middle column
-    // under a third of the available width - which is what a narrow window inherits
-    // from a layout that was dragged wide on a big screen.
-    function wantsThirds(width, left, right) {
+    // Compressed mode: the middle column must never fall under a third of the
+    // width, which is what a narrow window inherits from a layout dragged wide on
+    // a big screen. When it would, the three columns drop their pixel widths and
+    // share the space 2 : 4 : 4 (tree, editor, session).
+    const COMPACT_SHARES = [2, 4, 4]
+
+    function wantsCompact(width, left, right) {
       return width > 0 && (Number(left) || 0) + (Number(right) || 0) > (width * 2) / 3
     }
 
@@ -5256,14 +5259,17 @@ window.__ModuleLoader__.load({
 
       const left = Number(ui.left) || DEFAULT_LEFT
       const right = Number(ui.right) || DEFAULT_RIGHT
-      const thirds = !manual && wantsThirds(mainWidth, left, right)
-      // Taking hold of a divider while the panes are evenly split starts the drag
-      // from what is actually on screen, not from a pixel width the user cannot
-      // see any more.
+      const compact = !manual && wantsCompact(mainWidth, left, right)
+      // Taking hold of a divider while the panes are proportionally split starts
+      // the drag from what is actually on screen, not from a pixel width the user
+      // cannot see any more.
       const grab = () => {
-        if (thirds) {
-          const share = Math.max(MIN_LEFT, Math.round((mainWidth - 14) / 3))
-          uiStore.set({ left: share, right: Math.max(MIN_RIGHT, share) })
+        if (compact) {
+          const unit = Math.round((mainWidth - 14) / 10)
+          uiStore.set({
+            left: Math.max(MIN_LEFT, unit * COMPACT_SHARES[0]),
+            right: Math.max(MIN_RIGHT, unit * COMPACT_SHARES[2]),
+          })
           persistLayout()
         }
         setManual(true)
@@ -5376,10 +5382,10 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: 'dide-main' + (thirds ? ' dide-main-thirds' : ''), ref: mainRef },
+          { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
           h(
             'div',
-            { className: 'dide-pane dide-pane-left', style: thirds ? undefined : { width: left + 'px' } },
+            { className: 'dide-pane dide-pane-left', style: compact ? undefined : { width: left + 'px' } },
             h(FilePane),
           ),
           h(Resizer, { side: 'left', onGrab: grab }),
@@ -5387,7 +5393,7 @@ window.__ModuleLoader__.load({
           h(Resizer, { side: 'right', onGrab: grab }),
           h(
             'div',
-            { className: 'dide-pane dide-pane-right', style: thirds ? undefined : { width: right + 'px' } },
+            { className: 'dide-pane dide-pane-right', style: compact ? undefined : { width: right + 'px' } },
             h(ChatPane, { contentRef, composerRef }),
           ),
         ),
@@ -5496,12 +5502,12 @@ window.__ModuleLoader__.load({
 .dide-ws-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dide-ws-session-time{flex:none;font-size:11px;color:var(--dide-label-3);font-variant-numeric:tabular-nums}
 .dide-main{flex:1;display:flex;min-height:0}
-/* Narrow window: three equal columns. The middle column must never fall under a
-   third of the width, so when the stored side widths would do exactly that, the
-   panes drop their pixel widths and share the space evenly. */
-.dide-main-thirds .dide-pane-left,
-.dide-main-thirds .dide-pane-mid,
-.dide-main-thirds .dide-pane-right{flex:1 1 0;min-width:0;width:auto}
+/* Narrow window: the middle column must never fall under a third of the width, so
+   when the stored side widths would do exactly that, the panes drop their pixel
+   widths and share the space 2 : 4 : 4 - tree, editor, session. */
+.dide-main-compact .dide-pane-left{flex:2 1 0;min-width:0;width:auto}
+.dide-main-compact .dide-pane-mid{flex:4 1 0;min-width:0;width:auto}
+.dide-main-compact .dide-pane-right{flex:4 1 0;min-width:0;width:auto}
 .dide-pane{display:flex;flex-direction:column;min-height:0;min-width:0}
 .dide-pane-left{flex:none;background:var(--dide-surface-2)}
 .dide-pane-mid{flex:1;background:var(--dsw-alias-bg-base,#101216)}
