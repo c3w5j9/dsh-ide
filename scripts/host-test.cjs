@@ -361,6 +361,20 @@ async function main() {
     gbkSearch.raw.slice(0, 200),
   )
 
+  // A read stops at 8MB, which can land inside a multi-byte character. That must
+  // not turn a valid UTF-8 file into "some other encoding".
+  const bigPath = path.join(workspace, 'big-utf8.txt')
+  const maxRead = 8 * 1024 * 1024
+  await fsp.writeFile(bigPath, Buffer.concat([Buffer.alloc(maxRead - 1, 0x61), Buffer.from('中文', 'utf8')]))
+  const big = await call('file', { query: { sid: 'sess-1', path: bigPath } })
+  check(
+    'a cut inside a multi-byte character still decodes as UTF-8',
+    big.status === 200 && big.body.encoding === 'utf-8' && !big.body.text.includes('\ufffd'),
+    big.body && (big.body.encoding + ' / ' + String(big.body.text.slice(-4))),
+  )
+  check('a truncated read reports truncated', big.body && big.body.truncated === true && big.body.loaded === maxRead, big.body && String(big.body.loaded))
+  await fsp.rm(bigPath, { force: true })
+
   // --- documents --------------------------------------------------------
   const doc = await call('docx', { query: { sid: 'sess-1', path: path.join(workspace, 'report.docx') } })
   const blocks = doc.body && Array.isArray(doc.body.blocks) ? doc.body.blocks : []

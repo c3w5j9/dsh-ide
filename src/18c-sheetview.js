@@ -53,9 +53,14 @@
       const sheet = props.sheet
       const rows = sheet.rows || []
       const cols = sheet.cols || 0
-      const widths = sheet.widths && sheet.widths.length === cols ? sheet.widths : sheetWidths(rows, cols)
+      // Column widths walk up to 400 rows; scrolling re-renders this component on
+      // every animation frame, so the walk is done once per sheet instead.
+      const widths = React.useMemo(
+        () => (sheet.widths && sheet.widths.length === cols ? sheet.widths : sheetWidths(rows, cols)),
+        [sheet, rows, cols],
+      )
       const wrapRef = React.useRef(null)
-      const [win, setWin] = React.useState({ start: 0, end: 60 })
+      const [win, setWin] = React.useState({ start: 0, end: 62 })
 
       const measure = () => {
         const node = wrapRef.current
@@ -289,11 +294,13 @@
       const delimiter = tab.ext === 'csv' ? ',' : '\t'
       const model = React.useMemo(() => parseDelimited(tab.text || '', delimiter), [tab.text, delimiter])
       const rows = React.useMemo(() => model.rows.map((line) => line.slice(0, model.cols)), [model])
+      // A fresh object every render would defeat the width memo inside the grid.
+      const sheet = React.useMemo(() => ({ rows: rows, cols: model.cols }), [rows, model.cols])
       return h(
         'div',
         { className: 'dide-sheet' },
         h(SpreadsheetGrid, {
-          sheet: { rows: rows, cols: model.cols },
+          sheet: sheet,
           subtitle: `${rows.length} × ${model.cols}`,
         }),
       )

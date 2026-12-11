@@ -6,8 +6,8 @@
   },
   {
     "name": "01-i18n",
-    "lines": 382,
-    "bytes": 22290
+    "lines": 386,
+    "bytes": 22782
   },
   {
     "name": "02-store",
@@ -16,8 +16,8 @@
   },
   {
     "name": "03-layout",
-    "lines": 93,
-    "bytes": 3270
+    "lines": 116,
+    "bytes": 4337
   },
   {
     "name": "04-api",
@@ -31,8 +31,8 @@
   },
   {
     "name": "06-editor",
-    "lines": 305,
-    "bytes": 11771
+    "lines": 327,
+    "bytes": 12716
   },
   {
     "name": "07-search",
@@ -66,8 +66,8 @@
   },
   {
     "name": "13-watch",
-    "lines": 93,
-    "bytes": 3499
+    "lines": 94,
+    "bytes": 3545
   },
   {
     "name": "14-keys",
@@ -96,8 +96,8 @@
   },
   {
     "name": "18c-sheetview",
-    "lines": 301,
-    "bytes": 10053
+    "lines": 308,
+    "bytes": 10432
   },
   {
     "name": "19-chip",
@@ -111,8 +111,8 @@
   },
   {
     "name": "21-editorpane",
-    "lines": 837,
-    "bytes": 36909
+    "lines": 840,
+    "bytes": 37115
   },
   {
     "name": "22-welcome",
@@ -126,13 +126,13 @@
   },
   {
     "name": "24-chat",
-    "lines": 58,
-    "bytes": 2283
+    "lines": 166,
+    "bytes": 7364
   },
   {
     "name": "25-status",
-    "lines": 275,
-    "bytes": 10821
+    "lines": 280,
+    "bytes": 10940
   },
   {
     "name": "26-topbar",
@@ -141,13 +141,13 @@
   },
   {
     "name": "27-popups",
-    "lines": 278,
-    "bytes": 10129
+    "lines": 342,
+    "bytes": 13201
   },
   {
     "name": "28-css",
-    "lines": 529,
-    "bytes": 39220
+    "lines": 537,
+    "bytes": 39773
   },
   {
     "name": "29-apply",

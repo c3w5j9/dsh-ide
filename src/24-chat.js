@@ -16,7 +16,7 @@
     function chatCardPath(node) {
       if (!node) return ''
       const button = node.tagName === 'BUTTON' ? node : node.querySelector('button')
-      const raw = (button && button.getAttribute('title')) || node.getAttribute('title') || ''
+      const raw = String((button && button.getAttribute('title')) || node.getAttribute('title') || '').trim()
       if (!raw) return ''
       if (ABSOLUTE_PATH.test(raw)) return raw
       // Relative name: resolve against the workspace the IDE has open.
@@ -48,13 +48,28 @@
 
     // The review panel (the app's own diff tab) lists files relative to the
     // session cwd, so a relative entry is resolved against the cwd the Host
-    // reports for this session - not against whatever folder the IDE has open.
-    let reviewCwd = ''
+    // reports for that session - not against whatever folder the IDE has open.
+    // Cached per session, because the IDE can switch sessions without a reload.
+    const reviewCwdCache = new Map()
 
-    async function resolveSessionRelativePath(raw) {
+    async function reviewCwdFor(sessionId) {
+      const key = String(sessionId || '')
+      if (reviewCwdCache.has(key)) return reviewCwdCache.get(key)
+      let cwd = ''
+      try {
+        const info = await get('session', { sessionId: key })
+        cwd = String((info && info.cwd) || '')
+      } catch {
+        cwd = ''
+      }
+      if (!cwd) cwd = uiStore.get().root || ''
+      reviewCwdCache.set(key, cwd)
+      return cwd
+    }
+
+    function resolveSessionRelativePath(raw, root) {
       if (!raw) return ''
       if (ABSOLUTE_PATH.test(raw)) return raw
-      const root = reviewCwd || uiStore.get().root || ''
       if (!root) return raw
       const separator = root.includes('\\') ? '\\' : '/'
       const rest = raw.replace(/^(?:\.?[\\/])+/, '').replace(/[\\/]+/g, separator)
@@ -68,15 +83,8 @@
       const selector = (panel && panel.querySelector('[data-review-file]')) || (node.closest && node.closest('[data-review-file]'))
       const raw = selector ? selector.getAttribute('data-review-file') : ''
       if (!raw) return ''
-      if (!reviewCwd) {
-        try {
-          const info = await get('session', { sessionId: uiStore.get().sessionId || '' })
-          reviewCwd = String((info && info.cwd) || '') || uiStore.get().root || ''
-        } catch {
-          reviewCwd = uiStore.get().root || ''
-        }
-      }
-      return resolveSessionRelativePath(raw)
+      const cwd = await reviewCwdFor(uiStore.get().sessionId)
+      return resolveSessionRelativePath(raw, cwd)
     }
 
     function ChatPane({ contentRef, composerRef }) {

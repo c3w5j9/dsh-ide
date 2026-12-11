@@ -445,7 +445,23 @@ async function listDirs(dir) {
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
 const GBK_STRICT = new TextDecoder('gb18030', { fatal: true })
 
-function decodeText(buffer) {
+// A read cut at MAX_READ_BYTES can end in the middle of a multi-byte character,
+// which makes a strict decode fail on a file that is perfectly valid UTF-8. One
+// to three bytes off the tail is the fix; a GBK file fails earlier than that.
+function decodeStrict(decoder, buffer, maxTrim) {
+  for (let trim = 0; trim <= maxTrim; trim += 1) {
+    const slice = trim ? buffer.subarray(0, buffer.length - trim) : buffer
+    try {
+      return decoder.decode(slice)
+    } catch {
+      /* try a shorter tail */
+    }
+  }
+  return null
+}
+
+function decodeText(buffer, options) {
+  const tailTrim = options && options.truncated ? 3 : 0
   if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
     return { text: buffer.toString('utf8', 3), encoding: 'utf-8', binary: false }
   }
@@ -454,7 +470,8 @@ function decodeText(buffer) {
   }
   if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
     const swapped = Buffer.from(buffer.subarray(2))
-    swapped.swap16()
+    // swap16() throws on an odd byte count; a truncated file should not 500.
+    if (swapped.length % 2 === 0) swapped.swap16()
     return { text: swapped.toString('utf16le'), encoding: 'utf-16be', binary: false }
   }
   // A NUL in the head usually means binary - except a BOM-less UTF-16LE file,
@@ -473,16 +490,12 @@ function decodeText(buffer) {
     }
     return { text: '', encoding: '', binary: true }
   }
-  try {
-    return { text: UTF8_STRICT.decode(buffer), encoding: 'utf-8', binary: false }
-  } catch {
-    try {
-      return { text: GBK_STRICT.decode(buffer), encoding: 'gb18030', binary: false }
-    } catch {
-      // Neither UTF-8 nor GBK: treat it as opaque rather than showing garbage.
-      return { text: '', encoding: '', binary: true }
-    }
-  }
+  const utf8 = decodeStrict(UTF8_STRICT, buffer, tailTrim)
+  if (utf8 !== null) return { text: utf8, encoding: 'utf-8', binary: false }
+  const gbk = decodeStrict(GBK_STRICT, buffer, tailTrim ? 1 : 0)
+  if (gbk !== null) return { text: gbk, encoding: 'gb18030', binary: false }
+  // Neither UTF-8 nor GBK: treat it as opaque rather than showing garbage.
+  return { text: '', encoding: '', binary: true }
 }
 
 async function readFile(file) {
@@ -494,7 +507,7 @@ async function readFile(file) {
       const buffer = Buffer.alloc(MAX_READ_BYTES)
       const { bytesRead } = await handle.read(buffer, 0, MAX_READ_BYTES, 0)
       const slice = buffer.subarray(0, bytesRead)
-      const decoded = decodeText(slice)
+      const decoded = decodeText(slice, { truncated: true })
       return {
         path: file,
         text: decoded.text,
