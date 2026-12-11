@@ -29,6 +29,46 @@
       )
     }
 
+    // Arrow keys move the highlight; the list has to follow it. Kept as its own
+    // component so the ref/effect live below QuickOpen's early return.
+    function PaletteList(props) {
+      const listRef = React.useRef(null)
+      const active = props.active
+      const ranked = props.ranked
+      React.useEffect(() => {
+        const list = listRef.current
+        if (!list) return
+        const row = list.querySelector('[data-index="' + active + '"]')
+        if (!row) return
+        const view = list.getBoundingClientRect()
+        const box = row.getBoundingClientRect()
+        if (box.top < view.top) list.scrollTop -= view.top - box.top + 4
+        else if (box.bottom > view.bottom) list.scrollTop += box.bottom - view.bottom + 4
+      }, [active, ranked.length])
+      return h(
+        'div',
+        { className: 'dide-palette-list', ref: listRef },
+        props.loading
+          ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
+          : ranked.length
+            ? ranked.map((item, index) =>
+                h(
+                  'div',
+                  {
+                    key: item.file,
+                    'data-index': index,
+                    className: 'dide-palette-row' + (props.active === index ? ' is-active' : ''),
+                    title: item.file,
+                    onMouseEnter: () => paletteStore.set({ active: index }),
+                    onClick: () => chooseQuickFile(item.file),
+                  },
+                  item.file,
+                ),
+              )
+            : h('div', { className: 'dide-picker-note' }, props.query ? t('picker.noMatch') : t('picker.openFirst')),
+      )
+    }
+
     function QuickOpen() {
       const palette = useStore(paletteStore)
       if (!palette.open) return null
@@ -72,27 +112,12 @@
               }
             },
           }),
-          h(
-            'div',
-            { className: 'dide-palette-list' },
-            palette.loading
-              ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
-              : ranked.length
-                ? ranked.map((item, index) =>
-                    h(
-                      'div',
-                      {
-                        key: item.file,
-                        className: 'dide-palette-row' + (index === active ? ' is-active' : ''),
-                        title: item.file,
-                        onMouseEnter: () => paletteStore.set({ active: index }),
-                        onClick: () => chooseQuickFile(item.file),
-                      },
-                      item.file,
-                    ),
-                  )
-                : h('div', { className: 'dide-picker-note' }, query ? t('picker.noMatch') : t('picker.openFirst')),
-          ),
+          h(PaletteList, {
+            ranked: ranked,
+            active: active,
+            loading: palette.loading,
+            query: query,
+          }),
           h(
             'div',
             { className: 'dide-picker-foot' },
@@ -259,6 +284,13 @@
             if (isTextTab(activeTab())) {
               event.preventDefault()
               findStore.set({ open: true })
+            }
+          }
+          if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'e') {
+            const active = activeTab()
+            if (active) {
+              event.preventDefault()
+              void revealInTree(active.path)
             }
           }
           if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {

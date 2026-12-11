@@ -6,8 +6,8 @@
   },
   {
     "name": "01-i18n",
-    "lines": 386,
-    "bytes": 22782
+    "lines": 390,
+    "bytes": 22991
   },
   {
     "name": "02-store",
@@ -26,8 +26,8 @@
   },
   {
     "name": "05-tree",
-    "lines": 53,
-    "bytes": 1883
+    "lines": 74,
+    "bytes": 2777
   },
   {
     "name": "06-editor",
@@ -106,13 +106,13 @@
   },
   {
     "name": "20-treeview",
-    "lines": 383,
-    "bytes": 13855
+    "lines": 438,
+    "bytes": 15812
   },
   {
     "name": "21-editorpane",
-    "lines": 840,
-    "bytes": 37115
+    "lines": 857,
+    "bytes": 38096
   },
   {
     "name": "22-welcome",
@@ -141,13 +141,13 @@
   },
   {
     "name": "27-popups",
-    "lines": 342,
-    "bytes": 13201
+    "lines": 374,
+    "bytes": 14413
   },
   {
     "name": "28-css",
-    "lines": 537,
-    "bytes": 39773
+    "lines": 539,
+    "bytes": 39968
   },
   {
     "name": "29-apply",

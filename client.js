@@ -78,6 +78,7 @@ window.__ModuleLoader__.load({
         'search.metaFiles': '{files} 个文件 · 扫描 {scanned} 个',
         'search.metaHits': '{hits} 处匹配 · {groups} 个文件 · 扫描 {scanned} 个',
         'search.timedOut': '扫描到时间上限，结果可能不完整',
+        'tab.reveal': '在文件树中定位',
         'tab.closeOthers': '关闭其他（{count}）',
         'tab.closeAll': '全部关闭',
         'tab.toPreview': '切换到高亮预览',
@@ -203,6 +204,7 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title}（未拿到工作区 id，会话未切换）',
         'msg.locateFailed': '无法在 IDE 中定位：{path}',
         'msg.truncatedLocked': '{name} 只读取了前 {loaded}MB，已禁止写回',
+        'msg.notInTree': '{name} 不在当前工作区',
         'msg.encodingReadOnly': '该文件是 {encoding} 编码，保存会改变编码，已禁止写入',
         'msg.staleWarn': '{name} 在磁盘上已被改动，再次保存将覆盖',
         'msg.saveFailed': '保存失败：{error}',
@@ -254,6 +256,7 @@ window.__ModuleLoader__.load({
         'search.metaFiles': '{files} files · {scanned} scanned',
         'search.metaHits': '{hits} matches · {groups} files · {scanned} scanned',
         'search.timedOut': 'Scan hit its time limit; results may be partial',
+        'tab.reveal': 'Reveal in file tree',
         'tab.closeOthers': 'Close others ({count})',
         'tab.closeAll': 'Close all',
         'tab.toPreview': 'Switch to highlighted preview',
@@ -379,6 +382,7 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title} (no workspace id, so the session did not move)',
         'msg.locateFailed': 'Cannot locate this file in the IDE: {path}',
         'msg.truncatedLocked': '{name} only loaded its first {loaded}MB, so writing back is disabled',
+        'msg.notInTree': '{name} is not in this workspace',
         'msg.encodingReadOnly': 'This file is {encoding}; saving would change its encoding, so writing is disabled',
         'msg.staleWarn': '{name} changed on disk; saving again overwrites it',
         'msg.saveFailed': 'Save failed: {error}',
@@ -685,6 +689,27 @@ window.__ModuleLoader__.load({
         treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
         setMessage(t('msg.dirFailed', { error: error.message }))
       }
+    }
+
+    // Every directory between the workspace root and `path`, root first. The tree
+    // has to load and expand each of them before the file's own row exists.
+    function ancestorDirs(root, path) {
+      if (!root || !path) return []
+      const separator = root.includes('\\') ? '\\' : '/'
+      const normalize = (value) => String(value).replace(/[\\/]+/g, separator)
+      const base = normalize(root).replace(new RegExp(escapeRegExp(separator) + '+$'), '')
+      const target = normalize(path)
+      if (!target.toLowerCase().startsWith(base.toLowerCase())) return []
+      const parts = target.slice(base.length).replace(/^[\\/]+/, '').split(/[\\/]/)
+      parts.pop()
+      const dirs = [base]
+      let current = base
+      for (const part of parts) {
+        if (!part) continue
+        current = current + separator + part
+        dirs.push(current)
+      }
+      return dirs
     }
 
     function toggleDir(path) {
@@ -3018,11 +3043,12 @@ window.__ModuleLoader__.load({
       return FILE_COLORS[ext] || 'var(--dide-label-3)'
     }
 
-    function TreeRow({ entry, depth }) {
-      const tree = useStore(treeStore)
+    // Rows take the tree snapshot and a precomputed `active` flag as props so they
+    // can be memoised: editorStore changes on every keystroke, and each row used to
+    // subscribe to it and re-render the whole tree per character.
+    function TreeRowInner({ entry, depth, tree, active, activePath }) {
       const expanded = Boolean(tree.expanded[entry.path])
       const loading = Boolean(tree.loading[entry.path])
-      const active = useStore(editorStore).active === entry.path
       const children = tree.entries[entry.path]
       return h(
         'div',
@@ -3033,6 +3059,7 @@ window.__ModuleLoader__.load({
             className: 'dide-row' + (active ? ' dide-row-active' : ''),
             style: { paddingLeft: 6 + depth * 12 + 'px', '--dide-depth': String(depth) },
             title: entry.path,
+            'data-path': entry.path,
             onContextMenu: (event) => openRowMenu(event, entry),
             onClick: () => {
               if (entry.dir) toggleDir(entry.path)
@@ -3058,10 +3085,25 @@ window.__ModuleLoader__.load({
           loading ? h('span', { className: 'dide-row-loading' }, '…') : null,
         ),
         entry.dir && expanded && children
-          ? h('div', { className: 'dide-children' }, children.map((child) => h(TreeRow, { key: child.path, entry: child, depth: depth + 1 })))
+          ? h(
+              'div',
+              { className: 'dide-children' },
+              children.map((child) =>
+                h(TreeRow, {
+                  key: child.path,
+                  entry: child,
+                  depth: depth + 1,
+                  tree: tree,
+                  activePath: activePath,
+                  active: child.path === activePath,
+                }),
+              ),
+            )
           : null,
       )
     }
+
+    const TreeRow = React.memo(TreeRowInner)
 
     function relativeTo(path, root) {
       if (!root) return path
@@ -3114,6 +3156,34 @@ window.__ModuleLoader__.load({
         node.scrollTop = Math.max(0, (line - 1) * 20 - Math.round(node.clientHeight / 2))
       }
       window.requestAnimationFrame(attempt)
+    }
+
+    // Expand every folder between the workspace root and the file, then bring its
+    // row into view and flash it: the tree is lazy, so the row does not exist
+    // until its parents have been loaded.
+    async function revealInTree(path) {
+      const root = uiStore.get().root
+      const dirs = ancestorDirs(root, path)
+      if (!dirs.length) {
+        setMessage(t('msg.notInTree', { name: nameOf(path) }))
+        return
+      }
+      const expanded = { ...treeStore.get().expanded }
+      for (const dir of dirs) expanded[dir] = true
+      treeStore.set({ expanded })
+      for (const dir of dirs) await loadDir(dir, false)
+      const selector = '.dide-row[data-path=' + JSON.stringify(path) + ']'
+      const flash = (tries) => {
+        const row = document.querySelector(selector)
+        if (!row) {
+          if (tries > 0) window.setTimeout(() => flash(tries - 1), 60)
+          return
+        }
+        row.scrollIntoView({ block: 'center' })
+        row.classList.add('is-flash')
+        window.setTimeout(() => row.classList.remove('is-flash'), 900)
+      }
+      flash(6)
     }
 
     function dirOf(path, root) {
@@ -3215,6 +3285,7 @@ window.__ModuleLoader__.load({
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
       const search = useStore(searchStore)
+      const activePath = useStore(editorStore).active
       const treeRef = React.useRef(null)
       const bodyRef = React.useRef(null)
       const showing = Boolean(search.query.trim())
@@ -3276,7 +3347,16 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dide-tree', ref: treeRef },
               rootEntries
-                ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+                ? rootEntries.map((entry) =>
+                    h(TreeRow, {
+                      key: entry.path,
+                      entry: entry,
+                      depth: 0,
+                      tree: tree,
+                      activePath: activePath,
+                      active: entry.path === activePath,
+                    }),
+                  )
                 : h('div', { className: 'dide-empty' }, ui.root ? t('tree.loading') : t('tree.openSessionFirst')),
             ),
             // Same overlay scrollbar as the editor: one component, one palette.
@@ -3492,7 +3572,9 @@ window.__ModuleLoader__.load({
 
     function EditorPane() {
       const state = useStore(editorStore)
-      const ui = useStore(uiStore)
+      // No uiStore subscription here on purpose: messages and the busy flag change
+      // on every save/open, and re-rendering the whole editor for a status line was
+      // pure waste.
       const find = useStore(findStore)
       const tab = state.tabs.find((item) => item.path === state.active) || null
       const textareaRef = React.useRef(null)
@@ -3657,6 +3739,19 @@ window.__ModuleLoader__.load({
         strip.addEventListener('wheel', onWheel, { passive: false })
         return () => strip.removeEventListener('wheel', onWheel)
       }, [state.tabs.length])
+
+      // A tab opened from the tree can land outside the strip's viewport. Scroll it
+      // in by hand: scrollIntoView would also move the panes' own scrollers.
+      React.useEffect(() => {
+        const strip = tabsRef.current
+        if (!strip || !state.active) return
+        const node = strip.querySelector('[data-path=' + JSON.stringify(state.active) + ']')
+        if (!node) return
+        const view = strip.getBoundingClientRect()
+        const box = node.getBoundingClientRect()
+        if (box.left < view.left) strip.scrollLeft -= view.left - box.left + 8
+        else if (box.right > view.right) strip.scrollLeft += box.right - view.right + 8
+      }, [state.active, state.tabs.length])
 
       React.useEffect(() => {
         const node = textareaRef.current
@@ -3856,6 +3951,7 @@ window.__ModuleLoader__.load({
                 key: item.path,
                 className: 'dide-tab' + (item.path === state.active ? ' dide-tab-active' : ''),
                 title: item.path,
+                'data-path': item.path,
                 draggable: true,
                 onClick: () => editorStore.set({ active: item.path }),
                 onAuxClick: (event) => {
@@ -3867,6 +3963,7 @@ window.__ModuleLoader__.load({
                   event.preventDefault()
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
+                    { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
@@ -5233,6 +5330,46 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Arrow keys move the highlight; the list has to follow it. Kept as its own
+    // component so the ref/effect live below QuickOpen's early return.
+    function PaletteList(props) {
+      const listRef = React.useRef(null)
+      const active = props.active
+      const ranked = props.ranked
+      React.useEffect(() => {
+        const list = listRef.current
+        if (!list) return
+        const row = list.querySelector('[data-index="' + active + '"]')
+        if (!row) return
+        const view = list.getBoundingClientRect()
+        const box = row.getBoundingClientRect()
+        if (box.top < view.top) list.scrollTop -= view.top - box.top + 4
+        else if (box.bottom > view.bottom) list.scrollTop += box.bottom - view.bottom + 4
+      }, [active, ranked.length])
+      return h(
+        'div',
+        { className: 'dide-palette-list', ref: listRef },
+        props.loading
+          ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
+          : ranked.length
+            ? ranked.map((item, index) =>
+                h(
+                  'div',
+                  {
+                    key: item.file,
+                    'data-index': index,
+                    className: 'dide-palette-row' + (props.active === index ? ' is-active' : ''),
+                    title: item.file,
+                    onMouseEnter: () => paletteStore.set({ active: index }),
+                    onClick: () => chooseQuickFile(item.file),
+                  },
+                  item.file,
+                ),
+              )
+            : h('div', { className: 'dide-picker-note' }, props.query ? t('picker.noMatch') : t('picker.openFirst')),
+      )
+    }
+
     function QuickOpen() {
       const palette = useStore(paletteStore)
       if (!palette.open) return null
@@ -5276,27 +5413,12 @@ window.__ModuleLoader__.load({
               }
             },
           }),
-          h(
-            'div',
-            { className: 'dide-palette-list' },
-            palette.loading
-              ? h('div', { className: 'dide-picker-note' }, t('picker.indexing'))
-              : ranked.length
-                ? ranked.map((item, index) =>
-                    h(
-                      'div',
-                      {
-                        key: item.file,
-                        className: 'dide-palette-row' + (index === active ? ' is-active' : ''),
-                        title: item.file,
-                        onMouseEnter: () => paletteStore.set({ active: index }),
-                        onClick: () => chooseQuickFile(item.file),
-                      },
-                      item.file,
-                    ),
-                  )
-                : h('div', { className: 'dide-picker-note' }, query ? t('picker.noMatch') : t('picker.openFirst')),
-          ),
+          h(PaletteList, {
+            ranked: ranked,
+            active: active,
+            loading: palette.loading,
+            query: query,
+          }),
           h(
             'div',
             { className: 'dide-picker-foot' },
@@ -5463,6 +5585,13 @@ window.__ModuleLoader__.load({
             if (isTextTab(activeTab())) {
               event.preventDefault()
               findStore.set({ open: true })
+            }
+          }
+          if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'e') {
+            const active = activeTab()
+            if (active) {
+              event.preventDefault()
+              void revealInTree(active.path)
             }
           }
           if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
@@ -5690,6 +5819,8 @@ window.__ModuleLoader__.load({
 .dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
 .dide-row:hover{background:var(--dide-hover)}
+/* Reveal-in-tree flash: the row is scrolled into view and briefly tinted. */
+.dide-row.is-flash{background:color-mix(in srgb,var(--dide-accent) 26%,transparent);transition:background .18s ease}
 .dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
 .dide-row-active .dide-row-name{color:var(--dide-label)}
 .dide-caret{display:inline-flex;transition:transform .12s ease;color:var(--dide-label-3)}

@@ -146,6 +146,8 @@
 .dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
 .dide-row:hover{background:var(--dide-hover)}
+/* Reveal-in-tree flash: the row is scrolled into view and briefly tinted. */
+.dide-row.is-flash{background:color-mix(in srgb,var(--dide-accent) 26%,transparent);transition:background .18s ease}
 .dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
 .dide-row-active .dide-row-name{color:var(--dide-label)}
 .dide-caret{display:inline-flex;transition:transform .12s ease;color:var(--dide-label-3)}

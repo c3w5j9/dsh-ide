@@ -47,7 +47,7 @@ const React = {
   useEffect: () => {}, useRef: (v) => ({ current: v }),
   useReducer: (r, s) => [s, () => {}], useMemo: (f) => f(), useCallback: (f) => f(),
   Fragment: 'Fragment', Component: class { constructor(p){this.props=p;this.state={}} setState(){} }, createContext: (v) => ({ v, Provider: 'Provider' }), useContext: (c) => c.v,
-  useLayoutEffect: () => {}, useSyncExternalStore: (s) => s(),
+  useLayoutEffect: () => {}, useSyncExternalStore: (s) => s(), memo: (component) => component,
 }
 const requireFn = (name) => {
   if (name === 'react') return React

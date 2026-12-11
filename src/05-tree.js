@@ -25,6 +25,27 @@
       }
     }
 
+    // Every directory between the workspace root and `path`, root first. The tree
+    // has to load and expand each of them before the file's own row exists.
+    function ancestorDirs(root, path) {
+      if (!root || !path) return []
+      const separator = root.includes('\\') ? '\\' : '/'
+      const normalize = (value) => String(value).replace(/[\\/]+/g, separator)
+      const base = normalize(root).replace(new RegExp(escapeRegExp(separator) + '+$'), '')
+      const target = normalize(path)
+      if (!target.toLowerCase().startsWith(base.toLowerCase())) return []
+      const parts = target.slice(base.length).replace(/^[\\/]+/, '').split(/[\\/]/)
+      parts.pop()
+      const dirs = [base]
+      let current = base
+      for (const part of parts) {
+        if (!part) continue
+        current = current + separator + part
+        dirs.push(current)
+      }
+      return dirs
+    }
+
     function toggleDir(path) {
       const state = treeStore.get()
       const expanded = { ...state.expanded }

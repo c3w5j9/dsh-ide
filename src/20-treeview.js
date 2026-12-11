@@ -47,11 +47,12 @@
       return FILE_COLORS[ext] || 'var(--dide-label-3)'
     }
 
-    function TreeRow({ entry, depth }) {
-      const tree = useStore(treeStore)
+    // Rows take the tree snapshot and a precomputed `active` flag as props so they
+    // can be memoised: editorStore changes on every keystroke, and each row used to
+    // subscribe to it and re-render the whole tree per character.
+    function TreeRowInner({ entry, depth, tree, active, activePath }) {
       const expanded = Boolean(tree.expanded[entry.path])
       const loading = Boolean(tree.loading[entry.path])
-      const active = useStore(editorStore).active === entry.path
       const children = tree.entries[entry.path]
       return h(
         'div',
@@ -62,6 +63,7 @@
             className: 'dide-row' + (active ? ' dide-row-active' : ''),
             style: { paddingLeft: 6 + depth * 12 + 'px', '--dide-depth': String(depth) },
             title: entry.path,
+            'data-path': entry.path,
             onContextMenu: (event) => openRowMenu(event, entry),
             onClick: () => {
               if (entry.dir) toggleDir(entry.path)
@@ -87,10 +89,25 @@
           loading ? h('span', { className: 'dide-row-loading' }, '…') : null,
         ),
         entry.dir && expanded && children
-          ? h('div', { className: 'dide-children' }, children.map((child) => h(TreeRow, { key: child.path, entry: child, depth: depth + 1 })))
+          ? h(
+              'div',
+              { className: 'dide-children' },
+              children.map((child) =>
+                h(TreeRow, {
+                  key: child.path,
+                  entry: child,
+                  depth: depth + 1,
+                  tree: tree,
+                  activePath: activePath,
+                  active: child.path === activePath,
+                }),
+              ),
+            )
           : null,
       )
     }
+
+    const TreeRow = React.memo(TreeRowInner)
 
     function relativeTo(path, root) {
       if (!root) return path
@@ -143,6 +160,34 @@
         node.scrollTop = Math.max(0, (line - 1) * 20 - Math.round(node.clientHeight / 2))
       }
       window.requestAnimationFrame(attempt)
+    }
+
+    // Expand every folder between the workspace root and the file, then bring its
+    // row into view and flash it: the tree is lazy, so the row does not exist
+    // until its parents have been loaded.
+    async function revealInTree(path) {
+      const root = uiStore.get().root
+      const dirs = ancestorDirs(root, path)
+      if (!dirs.length) {
+        setMessage(t('msg.notInTree', { name: nameOf(path) }))
+        return
+      }
+      const expanded = { ...treeStore.get().expanded }
+      for (const dir of dirs) expanded[dir] = true
+      treeStore.set({ expanded })
+      for (const dir of dirs) await loadDir(dir, false)
+      const selector = '.dide-row[data-path=' + JSON.stringify(path) + ']'
+      const flash = (tries) => {
+        const row = document.querySelector(selector)
+        if (!row) {
+          if (tries > 0) window.setTimeout(() => flash(tries - 1), 60)
+          return
+        }
+        row.scrollIntoView({ block: 'center' })
+        row.classList.add('is-flash')
+        window.setTimeout(() => row.classList.remove('is-flash'), 900)
+      }
+      flash(6)
     }
 
     function dirOf(path, root) {
@@ -244,6 +289,7 @@
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
       const search = useStore(searchStore)
+      const activePath = useStore(editorStore).active
       const treeRef = React.useRef(null)
       const bodyRef = React.useRef(null)
       const showing = Boolean(search.query.trim())
@@ -305,7 +351,16 @@
               'div',
               { className: 'dide-tree', ref: treeRef },
               rootEntries
-                ? rootEntries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+                ? rootEntries.map((entry) =>
+                    h(TreeRow, {
+                      key: entry.path,
+                      entry: entry,
+                      depth: 0,
+                      tree: tree,
+                      activePath: activePath,
+                      active: entry.path === activePath,
+                    }),
+                  )
                 : h('div', { className: 'dide-empty' }, ui.root ? t('tree.loading') : t('tree.openSessionFirst')),
             ),
             // Same overlay scrollbar as the editor: one component, one palette.

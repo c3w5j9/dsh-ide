@@ -1,5 +1,5 @@
 // @section 21-editorpane
-// @needs KEYWORDS, MINIMAP_FONT, PAIRS, React, currentTheme, editorScroll, editorStore, findStore, h, tabDragPath, uiStore
+// @needs KEYWORDS, MINIMAP_FONT, PAIRS, React, currentTheme, editorScroll, editorStore, findStore, h, tabDragPath
     function lineIndexAt(starts, at) {
       let low = 0
       let high = starts.length - 1
@@ -140,7 +140,9 @@
 
     function EditorPane() {
       const state = useStore(editorStore)
-      const ui = useStore(uiStore)
+      // No uiStore subscription here on purpose: messages and the busy flag change
+      // on every save/open, and re-rendering the whole editor for a status line was
+      // pure waste.
       const find = useStore(findStore)
       const tab = state.tabs.find((item) => item.path === state.active) || null
       const textareaRef = React.useRef(null)
@@ -305,6 +307,19 @@
         strip.addEventListener('wheel', onWheel, { passive: false })
         return () => strip.removeEventListener('wheel', onWheel)
       }, [state.tabs.length])
+
+      // A tab opened from the tree can land outside the strip's viewport. Scroll it
+      // in by hand: scrollIntoView would also move the panes' own scrollers.
+      React.useEffect(() => {
+        const strip = tabsRef.current
+        if (!strip || !state.active) return
+        const node = strip.querySelector('[data-path=' + JSON.stringify(state.active) + ']')
+        if (!node) return
+        const view = strip.getBoundingClientRect()
+        const box = node.getBoundingClientRect()
+        if (box.left < view.left) strip.scrollLeft -= view.left - box.left + 8
+        else if (box.right > view.right) strip.scrollLeft += box.right - view.right + 8
+      }, [state.active, state.tabs.length])
 
       React.useEffect(() => {
         const node = textareaRef.current
@@ -504,6 +519,7 @@
                 key: item.path,
                 className: 'dide-tab' + (item.path === state.active ? ' dide-tab-active' : ''),
                 title: item.path,
+                'data-path': item.path,
                 draggable: true,
                 onClick: () => editorStore.set({ active: item.path }),
                 onAuxClick: (event) => {
@@ -515,6 +531,7 @@
                   event.preventDefault()
                   const others = state.tabs.filter((tab) => tab.path !== item.path)
                   openMenu(event.clientX, event.clientY, [
+                    { label: t('tab.reveal'), run: () => void revealInTree(item.path) },
                     { label: t('common.close'), run: () => closeTab(item.path) },
                     { label: t('tab.closeOthers', { count: others.length }), run: () => closeOtherTabs(item.path) },
                     { label: t('tab.closeAll'), run: () => closeAllTabs() },
