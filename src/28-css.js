@@ -402,6 +402,10 @@
 .dide-welcome-tip{font-size:11.5px;line-height:1.6;color:var(--dide-label-3)}
 .dide-banner{padding:4px 12px;font-size:11.5px;color:var(--dsw-alias-state-error-primary,#ff6b6b);
   border-top:1px solid var(--dide-border)}
+/* Informational banners must not borrow the error colour: the two-class selector
+   wins the cascade no matter where the base banner rule is declared. */
+.dide-banner.dide-banner-quiet{color:var(--dide-label-3);background:var(--dide-surface-2);
+  border-top-color:var(--dide-border)}
 .dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
   cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
   border:1px solid var(--dide-border);background:var(--dide-hover);color:var(--dide-label-2);

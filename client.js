@@ -203,7 +203,6 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title}（未拿到工作区 id，会话未切换）',
         'msg.locateFailed': '无法在 IDE 中定位：{path}',
         'msg.truncatedLocked': '{name} 只读取了前 {loaded}MB，已禁止写回',
-        'msg.encodingDetected': '检测到 {encoding} 编码，已按该编码解码显示（只读）',
         'msg.encodingReadOnly': '该文件是 {encoding} 编码，保存会改变编码，已禁止写入',
         'msg.staleWarn': '{name} 在磁盘上已被改动，再次保存将覆盖',
         'msg.saveFailed': '保存失败：{error}',
@@ -380,7 +379,6 @@ window.__ModuleLoader__.load({
         'msg.noWorkspaceId': '{title} (no workspace id, so the session did not move)',
         'msg.locateFailed': 'Cannot locate this file in the IDE: {path}',
         'msg.truncatedLocked': '{name} only loaded its first {loaded}MB, so writing back is disabled',
-        'msg.encodingDetected': 'Detected {encoding}; decoded for display (read-only)',
         'msg.encodingReadOnly': 'This file is {encoding}; saving would change its encoding, so writing is disabled',
         'msg.staleWarn': '{name} changed on disk; saving again overwrites it',
         'msg.saveFailed': 'Save failed: {error}',
@@ -927,12 +925,12 @@ window.__ModuleLoader__.load({
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+        // The encoding notice belongs to the banner and the status bar; a toast
+        // here only repeated it in the error colour.
         setMessage(
           data.truncated
             ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-            : data.encoding && data.encoding !== 'utf-8'
-              ? t('msg.encodingDetected', { encoding: data.encoding })
-              : '',
+            : '',
         )
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
@@ -5746,6 +5744,10 @@ window.__ModuleLoader__.load({
 .dide-welcome-tip{font-size:11.5px;line-height:1.6;color:var(--dide-label-3)}
 .dide-banner{padding:4px 12px;font-size:11.5px;color:var(--dsw-alias-state-error-primary,#ff6b6b);
   border-top:1px solid var(--dide-border)}
+/* Informational banners must not borrow the error colour: the two-class selector
+   wins the cascade no matter where the base banner rule is declared. */
+.dide-banner.dide-banner-quiet{color:var(--dide-label-3);background:var(--dide-surface-2);
+  border-top-color:var(--dide-border)}
 .dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
   cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
   border:1px solid var(--dide-border);background:var(--dide-hover);color:var(--dide-label-2);

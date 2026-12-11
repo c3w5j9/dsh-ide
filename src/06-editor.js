@@ -235,12 +235,12 @@
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+        // The encoding notice belongs to the banner and the status bar; a toast
+        // here only repeated it in the error colour.
         setMessage(
           data.truncated
             ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-            : data.encoding && data.encoding !== 'utf-8'
-              ? t('msg.encodingDetected', { encoding: data.encoding })
-              : '',
+            : '',
         )
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
