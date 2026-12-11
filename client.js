@@ -3720,7 +3720,7 @@ window.__ModuleLoader__.load({
       const minimapLayerRef = React.useRef(null)
       const minimapMetricsRef = React.useRef(null)
       const minimapSizeRef = React.useRef(null)
-      const minimapPaintedRef = React.useRef('')
+      const minimapPaintedRef = React.useRef({ canvas: null, key: '' })
       const minimapBoxRef = React.useRef(false)
       const tabsRef = React.useRef(null)
 
@@ -3822,17 +3822,19 @@ window.__ModuleLoader__.load({
         const showBox = minimapHoverRef.current || minimapDragRef.current
         // While scrolling with the pointer elsewhere the glyph layer does not change
         // at all - the only moving part is the viewport box, which is drawn on hover.
-        // Repainting the strip every frame was pure cost; the one repaint that is
-        // still needed is the one that erases a box the pointer just left.
+        // The skip only holds for the same canvas element: leaving and re-entering the
+        // editor mounts a fresh, blank canvas with an unchanged key, and skipping then
+        // left the strip empty until the pointer moved over it.
         const boxWasShown = minimapBoxRef.current
-        if (!showBox && !boxWasShown && minimapPaintedRef.current === key) return
+        const painted = minimapPaintedRef.current
+        if (!showBox && !boxWasShown && painted.canvas === canvas && painted.key === key) return
         ctx.setTransform(1, 0, 0, 1, 0, 0)
         ctx.clearRect(0, 0, canvas.width, canvas.height)
         ctx.globalAlpha = minimapHoverRef.current ? 1 : 0.78
         ctx.drawImage(layer.canvas, 0, 0)
         ctx.globalAlpha = 1
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        minimapPaintedRef.current = key
+        minimapPaintedRef.current = { canvas: canvas, key: key }
         minimapBoxRef.current = showBox
 
         // The viewport box is a hover affordance: hidden by default, shown only
@@ -3885,11 +3887,19 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
         minimapSizeRef.current = null
-        const frame = window.requestAnimationFrame(() => {
+        const draw = () => {
           measureMinimap()
           if (textareaRef.current) drawMinimap(textareaRef.current)
-        })
-        return () => window.cancelAnimationFrame(frame)
+        }
+        // One pass on the next frame, one after the layout settles: the strip's height
+        // is set from a measurement, and the very first pass can still see a
+        // zero-height box.
+        const frame = window.requestAnimationFrame(draw)
+        const late = window.setTimeout(draw, 120)
+        return () => {
+          window.cancelAnimationFrame(frame)
+          window.clearTimeout(late)
+        }
       }, [tab ? tab.path : '', tab ? tab.mode : ''])
 
       // Redrawing on every keystroke meant re-typesetting up to 8000 glyph runs
