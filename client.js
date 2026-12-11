@@ -3717,11 +3717,25 @@ window.__ModuleLoader__.load({
       // Its geometry is measured here, not in the draw path: reading clientWidth /
       // clientHeight right after the scroll handler wrote scrollTop on two layers
       // forces a layout flush in the middle of every scroll frame.
-      const measureMinimap = () => {
+      const measureMinimap = (attempt) => {
         const canvas = minimapRef.current
         const strip = canvas && canvas.parentElement
         if (!canvas || !strip) return null
-        const paneHeight = Math.max(1, Math.round(strip.parentElement ? strip.parentElement.clientHeight : 0))
+        const wrap = canvas.closest ? canvas.closest('.dide-edit-wrap') : strip.parentElement
+        const paneHeight = Math.round(wrap ? wrap.clientHeight : 0)
+        if (paneHeight < 120) {
+          // Measuring during a transient zero-height layout (right after a mode
+          // switch) pinned the strip at its 24px minimum and left the minimap a
+          // sliver. Wait for a real height instead.
+          const tries = attempt || 0
+          if (tries < 6) {
+            window.setTimeout(() => {
+              measureMinimap(tries + 1)
+              if (textareaRef.current) drawMinimap(textareaRef.current)
+            }, 120)
+          }
+          return null
+        }
         const want = Math.max(24, Math.min(paneHeight, Math.max(1, lines.length) * 2))
         if (Math.abs(strip.clientHeight - want) > 1) strip.style.height = want + 'px'
         const size = {
@@ -3927,15 +3941,24 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const node = textareaRef.current
-        if (node) {
-          // Each tab remembers where it was left; only a first visit starts at
-          // the top.
-          const remembered = editorScroll.get(tab && tab.path) || { top: 0, left: 0 }
-          // The paint layer follows through the scroll event this fires.
-          node.scrollTop = remembered.top
-          node.scrollLeft = remembered.left
+        if (!node) return
+        // Each tab remembers where it was left; a first visit starts at the top.
+        const remembered = editorScroll.get(tab && tab.path) || null
+        // Focus first: focusing a textarea scrolls it to the caret, and the caret
+        // sits at the end of a freshly assigned value - that is why every long file
+        // opened at its last line. The restore below has to come after it.
+        if (tab && tab.mode === 'edit') node.focus()
+        if (!remembered) {
+          try {
+            node.selectionStart = 0
+            node.selectionEnd = 0
+          } catch {
+            /* some inputs refuse a selection */
+          }
         }
-        if (tab && tab.mode === 'edit' && node) node.focus()
+        // The paint layer follows through the scroll event this fires.
+        node.scrollTop = remembered ? remembered.top : 0
+        node.scrollLeft = remembered ? remembered.left : 0
       }, [tab && tab.path])
 
       // Everything derived from the file text is computed once per text change, and
