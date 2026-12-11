@@ -1,22 +1,62 @@
 // @section 18b-docview
-// @needs h
+// @needs React, h
     /* ------------------------------------------------------------- documents */
 
     // PDF goes straight to the renderer's own viewer: /raw already answers with
     // application/pdf, so paging, zoom and search are Chromium's, not ours.
+    //
+    // The viewer sizes its viewport from the frame's CSS box, and it does that
+    // once per load: a frame that was laid out small (or whose height was still
+    // unresolved) keeps drawing a postage-stamp page. Hence the absolute fill and
+    // the explicit zoom buttons - fit-width first, then fixed scales.
+    const PDF_ZOOMS = ['100', '125', '150', '200']
+
     function PdfView(props) {
       const tab = props.tab
+      const [zoom, setZoom] = React.useState('fit')
+      React.useEffect(() => {
+        setZoom('fit')
+      }, [tab.path])
+      const hash = zoom === 'fit' ? '#view=FitH&navpanes=0' : '#zoom=' + zoom + '&navpanes=0'
+      const src = tab.url + hash
       return h(
         'div',
         { className: 'dide-pdf' },
         h('iframe', {
-          // Remount on a new version: an <iframe> keeps showing the old bytes if
-          // only the query string changes.
-          key: tab.url,
+          // Remount on any change of the URL: an <iframe> keeps showing the old
+          // bytes (and the old zoom) if only the fragment moves.
+          key: src,
           className: 'dide-pdf-frame',
-          src: tab.url + '#view=FitH&navpanes=0',
+          src: src,
           title: tab.name,
         }),
+        h(
+          'div',
+          { className: 'dide-zoom-bar dide-pdf-bar' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-zoom-fit' + (zoom === 'fit' ? ' is-on' : ''),
+              title: t('image.fitHint'),
+              onClick: () => setZoom('fit'),
+            },
+            t('image.fit'),
+          ),
+          PDF_ZOOMS.map((value) =>
+            h(
+              'button',
+              {
+                key: value,
+                type: 'button',
+                className: 'dide-zoom-fit' + (zoom === value ? ' is-on' : ''),
+                title: t('pdf.zoomHint', { value: value }),
+                onClick: () => setZoom(value),
+              },
+              value + '%',
+            ),
+          ),
+        ),
       )
     }
 

@@ -97,6 +97,7 @@ window.__ModuleLoader__.load({
         'image.zoomIn': '放大 (滚轮)',
         'image.fitHint': '适应窗口 (双击图片)',
         'image.fit': '适应',
+        'pdf.zoomHint': '缩放到 {value}%',
         'image.binary': '二进制文件不可见',
         'docx.empty': '文档没有可显示的正文',
         'docx.images': '文档含 {count} 个图片/图形，当前只显示文字与表格',
@@ -263,6 +264,7 @@ window.__ModuleLoader__.load({
         'image.zoomIn': 'Zoom in (wheel)',
         'image.fitHint': 'Fit to window (double-click)',
         'image.fit': 'Fit',
+        'pdf.zoomHint': 'Zoom to {value}%',
         'image.binary': 'Binary file, nothing to show',
         'docx.empty': 'No body text to show',
         'docx.images': 'The document has {count} image(s); only text and tables are drawn',
@@ -2214,19 +2216,59 @@ window.__ModuleLoader__.load({
 
     // PDF goes straight to the renderer's own viewer: /raw already answers with
     // application/pdf, so paging, zoom and search are Chromium's, not ours.
+    //
+    // The viewer sizes its viewport from the frame's CSS box, and it does that
+    // once per load: a frame that was laid out small (or whose height was still
+    // unresolved) keeps drawing a postage-stamp page. Hence the absolute fill and
+    // the explicit zoom buttons - fit-width first, then fixed scales.
+    const PDF_ZOOMS = ['100', '125', '150', '200']
+
     function PdfView(props) {
       const tab = props.tab
+      const [zoom, setZoom] = React.useState('fit')
+      React.useEffect(() => {
+        setZoom('fit')
+      }, [tab.path])
+      const hash = zoom === 'fit' ? '#view=FitH&navpanes=0' : '#zoom=' + zoom + '&navpanes=0'
+      const src = tab.url + hash
       return h(
         'div',
         { className: 'dide-pdf' },
         h('iframe', {
-          // Remount on a new version: an <iframe> keeps showing the old bytes if
-          // only the query string changes.
-          key: tab.url,
+          // Remount on any change of the URL: an <iframe> keeps showing the old
+          // bytes (and the old zoom) if only the fragment moves.
+          key: src,
           className: 'dide-pdf-frame',
-          src: tab.url + '#view=FitH&navpanes=0',
+          src: src,
           title: tab.name,
         }),
+        h(
+          'div',
+          { className: 'dide-zoom-bar dide-pdf-bar' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-zoom-fit' + (zoom === 'fit' ? ' is-on' : ''),
+              title: t('image.fitHint'),
+              onClick: () => setZoom('fit'),
+            },
+            t('image.fit'),
+          ),
+          PDF_ZOOMS.map((value) =>
+            h(
+              'button',
+              {
+                key: value,
+                type: 'button',
+                className: 'dide-zoom-fit' + (zoom === value ? ' is-on' : ''),
+                title: t('pdf.zoomHint', { value: value }),
+                onClick: () => setZoom(value),
+              },
+              value + '%',
+            ),
+          ),
+        ),
       )
     }
 
@@ -5182,9 +5224,14 @@ window.__ModuleLoader__.load({
 .dide-binary svg{width:26px;height:26px;opacity:.6}
 .dide-binary-title{font-size:13px;color:var(--dide-label-2)}
 .dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
-/* PDF: the renderer's own viewer fills the pane; the frame is only a substrate. */
-.dide-pdf{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dide-surface-2)}
-.dide-pdf-frame{flex:1;min-height:0;width:100%;border:none;background:var(--dide-surface-2);color-scheme:light}
+/* PDF: the renderer's own viewer fills the pane. The frame is absolutely
+   positioned so nothing about the parent's layout can shrink it - the viewer
+   measures its viewport from the CSS box at load time and keeps it. */
+.dide-pdf{flex:1 1 auto;min-height:0;min-width:0;position:relative;display:block;background:var(--dide-surface-2)}
+.dide-pdf-frame{position:absolute;inset:0;width:100%;height:100%;border:none;display:block;
+  background:var(--dide-surface-2);color-scheme:light}
+.dide-pdf-bar{z-index:3}
+.dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
 .dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}

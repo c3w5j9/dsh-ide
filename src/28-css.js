@@ -307,9 +307,14 @@
 .dide-binary svg{width:26px;height:26px;opacity:.6}
 .dide-binary-title{font-size:13px;color:var(--dide-label-2)}
 .dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
-/* PDF: the renderer's own viewer fills the pane; the frame is only a substrate. */
-.dide-pdf{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dide-surface-2)}
-.dide-pdf-frame{flex:1;min-height:0;width:100%;border:none;background:var(--dide-surface-2);color-scheme:light}
+/* PDF: the renderer's own viewer fills the pane. The frame is absolutely
+   positioned so nothing about the parent's layout can shrink it - the viewer
+   measures its viewport from the CSS box at load time and keeps it. */
+.dide-pdf{flex:1 1 auto;min-height:0;min-width:0;position:relative;display:block;background:var(--dide-surface-2)}
+.dide-pdf-frame{position:absolute;inset:0;width:100%;height:100%;border:none;display:block;
+  background:var(--dide-surface-2);color-scheme:light}
+.dide-pdf-bar{z-index:3}
+.dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
 .dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}
