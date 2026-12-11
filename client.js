@@ -1980,6 +1980,11 @@ window.__ModuleLoader__.load({
     const CHAT_SELECTOR = '[data-conversation-content][data-conversation-session]'
     const COMPOSER_SELECTOR = '[data-composer-seat]'
 
+    // Counted for the scroll jank probe: mutations inside the session pane mean the
+    // app is re-rendering the conversation, which competes with scrolling for the
+    // main thread.
+    let chatMutationCount = 0
+
     // Two app nodes are streamed into the right pane: the transcript region and,
     // separately, the composer seat. They must not overlap: pinning the composer
     // over the scroller covered streaming answers and blocked the wheel.
@@ -2210,6 +2215,12 @@ window.__ModuleLoader__.load({
             return false
           }
           observer = new MutationObserver((records) => {
+            // Counted before filtering: a busy session pane is the other candidate
+            // for the long tasks that show up during scrolling.
+            for (const record of records) {
+              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
+              if (node && typeof node.closest === 'function' && node.closest('.dide-pane-right')) chatMutationCount += 1
+            }
             if (relevant(records)) schedule()
           })
           // Child lists only: attribute and text churn inside a streaming reply
@@ -4420,7 +4431,7 @@ window.__ModuleLoader__.load({
     // now, each positioned at its own offset, so the painted text still sits exactly
     // under the caret - the textarea keeps its full height and stays the scroller.
     const LINE_PX = 20
-    const OVERSCAN = 14
+    const OVERSCAN = 8
 
     function lineWindowFor(scrollTop, viewport, lineCount) {
       if (!lineCount) return { start: 0, end: 0 }
@@ -4453,12 +4464,14 @@ window.__ModuleLoader__.load({
 
     // Long tasks are main-thread JS blocks (ours, the app's, or GC). If a stall in
     // the frame gaps has no long task behind it, it is rendering/paint, not script.
+    // The start time is kept so a task can be matched against our own DOM updates.
     const longTaskLog = []
     if (typeof PerformanceObserver === 'function') {
       try {
         const watcher = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
-            longTaskLog.push({ ms: Math.round(entry.duration), at: Math.round(nowMs()) })
+            const startAt = (entry.startTime || nowMs() - entry.duration) 
+            longTaskLog.push({ ms: Math.round(entry.duration), startAt: startAt, at: Math.round(nowMs()) })
             if (longTaskLog.length > 30) longTaskLog.shift()
           }
         })
@@ -4466,6 +4479,15 @@ window.__ModuleLoader__.load({
       } catch {
         /* entry type unsupported: the field stays empty */
       }
+    }
+
+    // When a window step lands, remember when: a long task starting right after one
+    // is ours to fix, a task starting at an unrelated moment is not.
+    const windowUpdates = []
+
+    function noteWindowUpdate() {
+      windowUpdates.push(nowMs())
+      if (windowUpdates.length > 120) windowUpdates.shift()
     }
 
     function noteScrollRender(ms) {
@@ -4486,6 +4508,16 @@ window.__ModuleLoader__.load({
       scrollBurst.work = 0
       scrollBurst.render = 0
       if (frames < 12 || span < 250 || worst < 24) return
+      // How far each long task started from our nearest window step: values under a
+      // few ms mean the step caused it, larger values mean it came from elsewhere.
+      const offsets = tasks.slice(0, 10).map((task) => {
+        let nearest = Infinity
+        for (const at of windowUpdates) {
+          const delta = Math.abs(task.startAt - at)
+          if (delta < nearest) nearest = delta
+        }
+        return Number.isFinite(nearest) ? Math.round(nearest) : -1
+      })
       try {
         void fetch(API + '/log', {
           method: 'POST',
@@ -4502,6 +4534,10 @@ window.__ModuleLoader__.load({
               profiler: Boolean(React.Profiler),
               longTasks: tasks.map((task) => task.ms).join(',') || '',
               longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.at - burstStart))).join(','),
+              // -1 means no window step was recorded for the burst at all.
+              taskToWindowMs: offsets.join(','),
+              windowSteps: windowUpdates.length,
+              chatMutations: chatMutationCount,
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -4535,6 +4571,7 @@ window.__ModuleLoader__.load({
       // A default window for the first paint: the effect below refines it against
       // the real viewport, but starting empty would flash an unlit editor.
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
+      const lastRef = React.useRef({ start: -1, end: -1 })
       React.useEffect(() => {
         const node = targetRef.current
         if (!node) return undefined
@@ -4545,7 +4582,10 @@ window.__ModuleLoader__.load({
           const box = scrollBox(node)
           const next = lineWindowFor(node.scrollTop, box.clientHeight, lineCount)
           if (probe) noteScrollFrame(nowMs() - started, lineCount)
-          setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
+          if (next.start === lastRef.current.start && next.end === lastRef.current.end) return
+          lastRef.current = next
+          if (probe) noteWindowUpdate()
+          setWin(next)
         }
         const schedule = () => {
           if (frame) return

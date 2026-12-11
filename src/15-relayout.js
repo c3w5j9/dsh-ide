@@ -9,6 +9,11 @@
     const CHAT_SELECTOR = '[data-conversation-content][data-conversation-session]'
     const COMPOSER_SELECTOR = '[data-composer-seat]'
 
+    // Counted for the scroll jank probe: mutations inside the session pane mean the
+    // app is re-rendering the conversation, which competes with scrolling for the
+    // main thread.
+    let chatMutationCount = 0
+
     // Two app nodes are streamed into the right pane: the transcript region and,
     // separately, the composer seat. They must not overlap: pinning the composer
     // over the scroller covered streaming answers and blocked the wheel.
@@ -239,6 +244,12 @@
             return false
           }
           observer = new MutationObserver((records) => {
+            // Counted before filtering: a busy session pane is the other candidate
+            // for the long tasks that show up during scrolling.
+            for (const record of records) {
+              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
+              if (node && typeof node.closest === 'function' && node.closest('.dide-pane-right')) chatMutationCount += 1
+            }
             if (relevant(records)) schedule()
           })
           // Child lists only: attribute and text churn inside a streaming reply

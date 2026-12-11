@@ -1,5 +1,5 @@
 // @section 21b-codelayers
-// @needs API, React, h
+// @needs API, React, chatMutationCount, h
     /* --------------------------------------------------------- code layers */
 
     // The editor paints text in a layer under a transparent textarea, one element per
@@ -8,7 +8,7 @@
     // now, each positioned at its own offset, so the painted text still sits exactly
     // under the caret - the textarea keeps its full height and stays the scroller.
     const LINE_PX = 20
-    const OVERSCAN = 14
+    const OVERSCAN = 8
 
     function lineWindowFor(scrollTop, viewport, lineCount) {
       if (!lineCount) return { start: 0, end: 0 }
@@ -41,12 +41,14 @@
 
     // Long tasks are main-thread JS blocks (ours, the app's, or GC). If a stall in
     // the frame gaps has no long task behind it, it is rendering/paint, not script.
+    // The start time is kept so a task can be matched against our own DOM updates.
     const longTaskLog = []
     if (typeof PerformanceObserver === 'function') {
       try {
         const watcher = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
-            longTaskLog.push({ ms: Math.round(entry.duration), at: Math.round(nowMs()) })
+            const startAt = (entry.startTime || nowMs() - entry.duration) 
+            longTaskLog.push({ ms: Math.round(entry.duration), startAt: startAt, at: Math.round(nowMs()) })
             if (longTaskLog.length > 30) longTaskLog.shift()
           }
         })
@@ -54,6 +56,15 @@
       } catch {
         /* entry type unsupported: the field stays empty */
       }
+    }
+
+    // When a window step lands, remember when: a long task starting right after one
+    // is ours to fix, a task starting at an unrelated moment is not.
+    const windowUpdates = []
+
+    function noteWindowUpdate() {
+      windowUpdates.push(nowMs())
+      if (windowUpdates.length > 120) windowUpdates.shift()
     }
 
     function noteScrollRender(ms) {
@@ -74,6 +85,16 @@
       scrollBurst.work = 0
       scrollBurst.render = 0
       if (frames < 12 || span < 250 || worst < 24) return
+      // How far each long task started from our nearest window step: values under a
+      // few ms mean the step caused it, larger values mean it came from elsewhere.
+      const offsets = tasks.slice(0, 10).map((task) => {
+        let nearest = Infinity
+        for (const at of windowUpdates) {
+          const delta = Math.abs(task.startAt - at)
+          if (delta < nearest) nearest = delta
+        }
+        return Number.isFinite(nearest) ? Math.round(nearest) : -1
+      })
       try {
         void fetch(API + '/log', {
           method: 'POST',
@@ -90,6 +111,10 @@
               profiler: Boolean(React.Profiler),
               longTasks: tasks.map((task) => task.ms).join(',') || '',
               longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.at - burstStart))).join(','),
+              // -1 means no window step was recorded for the burst at all.
+              taskToWindowMs: offsets.join(','),
+              windowSteps: windowUpdates.length,
+              chatMutations: chatMutationCount,
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -123,6 +148,7 @@
       // A default window for the first paint: the effect below refines it against
       // the real viewport, but starting empty would flash an unlit editor.
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
+      const lastRef = React.useRef({ start: -1, end: -1 })
       React.useEffect(() => {
         const node = targetRef.current
         if (!node) return undefined
@@ -133,7 +159,10 @@
           const box = scrollBox(node)
           const next = lineWindowFor(node.scrollTop, box.clientHeight, lineCount)
           if (probe) noteScrollFrame(nowMs() - started, lineCount)
-          setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
+          if (next.start === lastRef.current.start && next.end === lastRef.current.end) return
+          lastRef.current = next
+          if (probe) noteWindowUpdate()
+          setWin(next)
         }
         const schedule = () => {
           if (frame) return
