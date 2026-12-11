@@ -4426,14 +4426,10 @@ window.__ModuleLoader__.load({
     // never a blank pane.
     /* --------------------------------------------------------- code layers */
 
-    // The editor paints text in a layer under a transparent textarea. Mounting one
-    // element per line made a 20k-line file cost 40k nodes before anything showed;
-    // now only the lines inside the viewport are mounted.
-    //
-    // The layer does not scroll either: it is a viewport-sized box whose content is
-    // translated by -scrollTop. A transform is a compositor operation, while writing
-    // scrollTop on a tall box repainted it - and the tall box itself was a huge
-    // surface to rasterise.
+    // The editor paints text in a layer under a transparent textarea, one element per
+    // line. Mounting every line made a 20k-line file cost 40k nodes before anything
+    // showed; now only the lines inside the viewport are mounted, inside a box whose
+    // height is the whole document so the layer scrolls in step with the textarea.
     const LINE_PX = 20
     const OVERSCAN = 8
 
@@ -4448,8 +4444,7 @@ window.__ModuleLoader__.load({
       return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
     }
 
-    // scrollHeight/clientHeight force a layout flush, and the scroll path writes
-    // transforms right before asking for them. The box only changes when the
+    // scrollHeight/clientHeight force a layout flush; the box only changes when the
     // document or the viewport does, so it is cached briefly.
     const scrollBoxCache = new WeakMap()
 
@@ -4462,14 +4457,20 @@ window.__ModuleLoader__.load({
       return next
     }
 
-    // Jank meter: one summary per scroll burst, posted only when the burst really
-    // stuttered. Smooth scrolling stays silent, so the log stays readable.
+    // The scroll meter writes to the Host log, which is noise unless someone is
+    // investigating. Enable it with localStorage['dsh-ide:perf'] = '1'.
+    const PERF_PROBE = (() => {
+      try {
+        return typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('dsh-ide:perf') === '1'
+      } catch {
+        return false
+      }
+    })()
+
     const scrollBurst = { frames: 0, started: 0, last: 0, worst: 0, work: 0, render: 0, plain: false, lines: 0, timer: 0, chat: 0 }
 
-    // Long tasks are main-thread blocks; the start time lets a task be matched
-    // against our own window steps.
     const longTaskLog = []
-    if (typeof PerformanceObserver === 'function') {
+    if (PERF_PROBE && typeof PerformanceObserver === 'function') {
       try {
         const watcher = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
@@ -4479,55 +4480,17 @@ window.__ModuleLoader__.load({
         })
         watcher.observe({ entryTypes: ['longtask'] })
       } catch {
-        /* entry type unsupported: the field stays empty */
-      }
-    }
-
-    // Long animation frames split a stall into script / style+layout / render.
-    const loafLog = []
-    if (typeof PerformanceObserver === 'function') {
-      try {
-        const loaf = new PerformanceObserver((list) => {
-          for (const entry of list.getEntries()) {
-            const end = entry.startTime + entry.duration
-            let scriptMs = 0
-            const names = []
-            for (const script of entry.scripts || []) {
-              scriptMs += script.duration || 0
-              if (names.length < 3) names.push((script.sourceFunctionName || script.invoker || '?') + ':' + Math.round(script.duration || 0))
-            }
-            loafLog.push({
-              d: Math.round(entry.duration),
-              render: entry.renderStart ? Math.round(end - entry.renderStart) : 0,
-              styleLayout: entry.styleAndLayoutStart ? Math.round(end - entry.styleAndLayoutStart) : 0,
-              scriptMs: Math.round(scriptMs),
-              names: names.join('|'),
-            })
-            if (loafLog.length > 30) loafLog.shift()
-          }
-        })
-        loaf.observe({ entryTypes: ['long-animation-frame'] })
-      } catch {
-        /* older Chrome: the field stays empty */
+        /* entry type unsupported */
       }
     }
 
     const windowUpdates = []
 
     function noteWindowUpdate() {
+      if (!PERF_PROBE) return
       windowUpdates.push(nowMs())
       if (windowUpdates.length > 2000) windowUpdates.shift()
     }
-
-    // The scroll meter writes to the Host log, which is noise unless someone is
-    // actually investigating. Enable it with localStorage['dsh-ide:perf'] = '1'.
-    const PERF_PROBE = (() => {
-      try {
-        return typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('dsh-ide:perf') === '1'
-      } catch {
-        return false
-      }
-    })()
 
     function noteScrollRender(ms) {
       if (!PERF_PROBE) return
@@ -4535,6 +4498,7 @@ window.__ModuleLoader__.load({
     }
 
     function flushScrollBurst() {
+      if (!PERF_PROBE) return
       const frames = scrollBurst.frames
       const span = scrollBurst.last - scrollBurst.started
       const worst = scrollBurst.worst
@@ -4542,21 +4506,11 @@ window.__ModuleLoader__.load({
       const render = scrollBurst.render
       const lines = scrollBurst.lines
       const tasks = longTaskLog.splice(0, longTaskLog.length)
-      const loaves = loafLog.splice(0, loafLog.length)
-      const burstStart = scrollBurst.started
       scrollBurst.frames = 0
       scrollBurst.worst = 0
       scrollBurst.work = 0
       scrollBurst.render = 0
       if (frames < 12 || span < 250 || worst < 24) return
-      const offsets = tasks.slice(0, 10).map((task) => {
-        let nearest = Infinity
-        for (const at of windowUpdates) {
-          const delta = Math.abs(task.startAt - at)
-          if (delta < nearest) nearest = delta
-        }
-        return Number.isFinite(nearest) ? Math.round(nearest) : -1
-      })
       try {
         void fetch(API + '/log', {
           method: 'POST',
@@ -4570,17 +4524,10 @@ window.__ModuleLoader__.load({
               avgGapMs: Math.round(span / frames),
               windowWorstMs: Number(work.toFixed(2)),
               layerRenderWorstMs: Number(render.toFixed(2)),
-              profiler: Boolean(React.Profiler),
               longTasks: tasks.map((task) => task.ms).join(',') || '',
-              longTaskAtMs: tasks.slice(0, 10).map((task) => Math.max(0, Math.round(task.startAt - burstStart))).join(','),
-              taskToWindowMs: offsets.join(','),
               windowSteps: windowUpdates.length,
               chatMutations: chatMutationCount - scrollBurst.chat,
               plain: Boolean(scrollBurst.plain),
-              loaf: loaves
-                .slice(0, 6)
-                .map((entry) => entry.d + ':r' + entry.render + '/l' + entry.styleLayout + '/s' + entry.scriptMs + '[' + entry.names + ']')
-                .join(';'),
               lines: lines,
             }),
             at: new Date().toISOString(),
@@ -4591,10 +4538,27 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // A burst summary only tells us the stall happened while scrolling. This one
-    // samples two and a half seconds of idle frames once per session: the same
-    // ~93ms tasks appearing with nothing on screen moving would mean they belong to
-    // the app, not to the editor.
+    function noteScrollFrame(workMs, lineCount, plain) {
+      if (!PERF_PROBE) return
+      const at = nowMs()
+      if (!scrollBurst.frames) {
+        scrollBurst.started = at
+        scrollBurst.worst = 0
+        scrollBurst.work = 0
+        scrollBurst.chat = chatMutationCount
+        windowUpdates.length = 0
+      } else if (at - scrollBurst.last > scrollBurst.worst) {
+        scrollBurst.worst = at - scrollBurst.last
+      }
+      scrollBurst.last = at
+      scrollBurst.frames += 1
+      scrollBurst.lines = lineCount
+      scrollBurst.plain = Boolean(plain)
+      if (workMs > scrollBurst.work) scrollBurst.work = workMs
+      window.clearTimeout(scrollBurst.timer)
+      scrollBurst.timer = window.setTimeout(flushScrollBurst, 500)
+    }
+
     let idleProbeScheduled = false
 
     function scheduleIdleProbe() {
@@ -4639,61 +4603,24 @@ window.__ModuleLoader__.load({
       }, 5000)
     }
 
-    function noteScrollFrame(workMs, lineCount, plain) {
-      if (!PERF_PROBE) return
-      const at = nowMs()
-      if (!scrollBurst.frames) {
-        scrollBurst.started = at
-        scrollBurst.worst = 0
-        scrollBurst.work = 0
-        scrollBurst.chat = chatMutationCount
-        windowUpdates.length = 0
-      } else if (at - scrollBurst.last > scrollBurst.worst) {
-        scrollBurst.worst = at - scrollBurst.last
-      }
-      scrollBurst.last = at
-      scrollBurst.frames += 1
-      scrollBurst.lines = lineCount
-      scrollBurst.plain = Boolean(plain)
-      if (workMs > scrollBurst.work) scrollBurst.work = workMs
-      window.clearTimeout(scrollBurst.timer)
-      scrollBurst.timer = window.setTimeout(flushScrollBurst, 500)
-    }
-
-    // One rAF per frame for both layers: translate the mounted window by the scroll
-    // offset and, when the offset moved past a line, swap the window itself.
-    //
-    // The translate is written straight from the scroll event (one style write on a
-    // composited layer): waiting for the animation frame would let the painted text
-    // lag a frame behind the caret. Plain mode has no window - the pre itself scrolls.
+    // Both layers follow the textarea's own scroll box: the textarea is the only
+    // scroller, the paint layer and the gutter are scrolled to the same offset.
     function useCodeWindow(targetRef, lineCount, resetKey, probe, plain, layerRef, gutterRef) {
       const [win, setWin] = React.useState(() => lineWindowFor(0, 800, lineCount))
       const winRef = React.useRef(win)
       winRef.current = win
-      // Layout effect: a window swap has to be placed before the browser paints,
-      // otherwise the plain view flashes the top of the file for one frame.
       React.useLayoutEffect(() => {
         const node = targetRef.current
         if (!node) return undefined
         let frame = 0
         const place = () => {
-          const top = winRef.current.start * LINE_PX - node.scrollTop
-          const left = -node.scrollLeft
           const layer = layerRef && layerRef.current
           if (layer) {
-            if (plain) {
-              layer.scrollTop = node.scrollTop
-              layer.scrollLeft = node.scrollLeft
-            } else {
-              // Leaving the plain view leaves a scroll offset behind; a transformed
-              // canvas on top of it would be pushed twice.
-              if (layer.scrollTop) layer.scrollTop = 0
-              if (layer.scrollLeft) layer.scrollLeft = 0
-              layer.style.transform = 'translate3d(' + left + 'px,' + top + 'px,0)'
-            }
+            layer.scrollTop = node.scrollTop
+            layer.scrollLeft = node.scrollLeft
           }
           const gutter = gutterRef && gutterRef.current
-          if (gutter) gutter.style.transform = 'translate3d(0,' + top + 'px,0)'
+          if (gutter) gutter.scrollTop = node.scrollTop
         }
         const apply = () => {
           frame = 0
@@ -4734,18 +4661,17 @@ window.__ModuleLoader__.load({
 
     function LineGutter(props) {
       const lineCount = props.lineCount || 0
-      const canvasRef = React.useRef(null)
-      const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, false, Boolean(props.plain), null, canvasRef)
+      const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, false, Boolean(props.plain), null, props.gutterRef)
       const digits = Math.max(3, String(Math.max(lineCount, 1)).length)
       const rows = []
-      // Same clamp as the paint layer: a stale window from a longer file must not
-      // reach past this one's last line.
+      // The window is state: right after switching to a shorter file it still holds
+      // the previous file's range, so it is clamped before indexing.
       const start = Math.min(win.start, Math.max(0, lineCount))
       const end = Math.min(win.end, lineCount)
       if (!props.plain && lineCount) {
         for (let index = start; index < end; index += 1) {
           rows.push(
-            h('div', { key: index, className: 'dide-gutter-line', style: { top: (index - start) * LINE_PX + 'px' } }, String(index + 1)),
+            h('div', { key: index, className: 'dide-gutter-line', style: { top: index * LINE_PX + 'px' } }, String(index + 1)),
           )
         }
       }
@@ -4753,11 +4679,7 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'dide-gutter', ref: props.gutterRef, style: { width: digits + 1 + 'ch' } },
         rows.length
-          ? h(
-              'div',
-              { className: 'dide-gutter-canvas', ref: canvasRef, style: { height: (end - start) * LINE_PX + 'px' } },
-              rows,
-            )
+          ? h('div', { className: 'dide-gutter-canvas', style: { height: lineCount * LINE_PX + 'px' } }, rows)
           : null,
       )
     }
@@ -4765,38 +4687,21 @@ window.__ModuleLoader__.load({
     function CodeHighlight(props) {
       const doc = props.doc
       const lineCount = doc.rows.length
-      const canvasRef = React.useRef(null)
-      const plain = doc.plainMode
-      const win = useCodeWindow(
-        props.targetRef,
-        lineCount,
-        props.resetKey,
-        true,
-        plain,
-        plain ? props.layerRef : canvasRef,
-        null,
-      )
+      const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, true, doc.plainMode, props.layerRef, null)
       React.useEffect(() => {
         scheduleIdleProbe()
       }, [])
-      if (plain) {
+      if (doc.plainMode) {
         return h('pre', { className: 'dide-hl dide-hl-plain', ref: props.layerRef, 'aria-hidden': 'true' }, doc.text)
       }
       const rows = []
-      // The window is state, so for one render after switching to a shorter file it
-      // still holds the previous file's range - indexing doc.rows with it handed
-      // undefined to the highlighter and threw mid-render.
       const start = Math.min(win.start, Math.max(0, lineCount))
       const end = Math.min(win.end, lineCount)
       for (let index = start; index < end; index += 1) {
         rows.push(
           h(
             'div',
-            {
-              key: index,
-              className: 'dide-hl-line',
-              style: { top: (index - start) * LINE_PX + 'px' },
-            },
+            { key: index, className: 'dide-hl-line', style: { top: index * LINE_PX + 'px' } },
             props.renderLine(doc.rows[index], index),
           ),
         )
@@ -4808,11 +4713,7 @@ window.__ModuleLoader__.load({
           'div',
           {
             className: 'dide-hl-canvas',
-            ref: canvasRef,
-            style: {
-              height: (end - start) * LINE_PX + 'px',
-              width: Math.max(1, doc.longest || 1) + 'ch',
-            },
+            style: { height: lineCount * LINE_PX + 'px', width: Math.max(1, doc.longest || 1) + 'ch' },
           },
           React.Profiler
             ? h(React.Profiler, { id: 'dide-code-layer', onRender: (id, phase, actual) => noteScrollRender(actual) }, rows)
@@ -6401,9 +6302,9 @@ window.__ModuleLoader__.load({
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px}
-/* Same trick as the paint layer: a small box, moved by a transform, anchored to the
-   gutter's content box (padding 8px 8px 8px 12px). */
-.dide-gutter-canvas{position:absolute;top:8px;left:12px;right:8px;will-change:transform;contain:layout style}
+/* The canvas is as tall as the document so the gutter scrolls in step with the
+   textarea; only the rows inside the viewport are mounted. */
+.dide-gutter-canvas{position:relative;contain:layout style}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
@@ -6412,11 +6313,8 @@ window.__ModuleLoader__.load({
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
 .dide-hl-line{position:absolute;left:0;right:0;top:0;height:20px;line-height:20px;white-space:pre}
-/* The window of mounted lines is a small absolutely positioned box, moved by a
-   transform instead of scrolling a document-tall element: a transform is handled by
-   the compositor, a scrollTop write repaints. It is anchored to the pre's content
-   box (padding 8px 12px), which is where the textarea's text starts. */
-.dide-hl-canvas{position:absolute;top:8px;left:12px;will-change:transform;contain:layout style paint}
+/* Same shape as the gutter: document-tall canvas, viewport-tall mounted window. */
+.dide-hl-canvas{position:relative;contain:layout style}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}
