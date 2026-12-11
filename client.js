@@ -4509,6 +4509,39 @@ window.__ModuleLoader__.load({
     // start of every burst so old steps cannot be paired with new tasks.
     const windowUpdates = []
 
+    // Long animation frames split a stall into script / style+layout / render and
+    // name the scripts involved, which a plain longtask entry cannot do.
+    const loafLog = []
+    if (typeof PerformanceObserver === 'function') {
+      try {
+        const loaf = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            const end = entry.startTime + entry.duration
+            const render = entry.renderStart ? Math.round(end - entry.renderStart) : 0
+            const styleLayout = entry.styleAndLayoutStart ? Math.round(end - entry.styleAndLayoutStart) : 0
+            let scriptMs = 0
+            const names = []
+            for (const script of entry.scripts || []) {
+              scriptMs += script.duration || 0
+              const label = script.sourceFunctionName || script.invoker || '?'
+              if (names.length < 3) names.push(label + ':' + Math.round(script.duration || 0))
+            }
+            loafLog.push({
+              d: Math.round(entry.duration),
+              render: render,
+              styleLayout: styleLayout,
+              scriptMs: Math.round(scriptMs),
+              names: names.join('|'),
+            })
+            if (loafLog.length > 30) loafLog.shift()
+          }
+        })
+        loaf.observe({ entryTypes: ['long-animation-frame'] })
+      } catch {
+        /* older Chrome: the field stays empty */
+      }
+    }
+
     function noteWindowUpdate() {
       windowUpdates.push(nowMs())
       if (windowUpdates.length > 2000) windowUpdates.shift()
@@ -4526,6 +4559,7 @@ window.__ModuleLoader__.load({
       const render = scrollBurst.render
       const lines = scrollBurst.lines
       const tasks = longTaskLog.splice(0, longTaskLog.length)
+      const loaves = loafLog.splice(0, loafLog.length)
       const burstStart = scrollBurst.started
       scrollBurst.frames = 0
       scrollBurst.worst = 0
@@ -4563,6 +4597,11 @@ window.__ModuleLoader__.load({
               windowSteps: windowUpdates.length,
               chatMutations: chatMutationCount - scrollBurst.chat,
               plain: Boolean(scrollBurst.plain),
+              // duration:render/styleLayout/script[names] for the worst frames
+              loaf: loaves
+                .slice(0, 6)
+                .map((entry) => entry.d + ':r' + entry.render + '/l' + entry.styleLayout + '/s' + entry.scriptMs + '[' + entry.names + ']')
+                .join(';'),
               lines: lines,
             }),
             at: new Date().toISOString(),
