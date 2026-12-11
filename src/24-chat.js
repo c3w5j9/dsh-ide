@@ -1,9 +1,49 @@
 // @section 24-chat
-// @needs DEFAULT_LEFT, DEFAULT_RIGHT, h, uiStore
+// @needs DEFAULT_LEFT, DEFAULT_RIGHT, React, h, uiStore
+    /* ---------------------------------------------------------------- chat pane */
+
+    // A delivered file card is `<div data-presented-file>` wrapping a button whose
+    // `title` is the path resolved against the session cwd. The app opens its own
+    // preview from that click; in IDE mode the middle pane is the file viewer, so
+    // the click is intercepted in the capture phase before the card's handler runs.
+    const CHAT_CARD_SELECTOR = '[data-presented-file]'
+    const ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/
+
+    function chatCardPath(node) {
+      if (!node) return ''
+      const button = node.tagName === 'BUTTON' ? node : node.querySelector('button')
+      const raw = (button && button.getAttribute('title')) || node.getAttribute('title') || ''
+      if (!raw) return ''
+      if (ABSOLUTE_PATH.test(raw)) return raw
+      // Relative name: resolve against the workspace the IDE has open.
+      const root = uiStore.get().root || ''
+      if (!root) return raw
+      const separator = root.includes('\\') ? '\\' : '/'
+      const rest = raw.replace(/^(?:\.?[\\/])+/, '').replace(/[\\/]+/g, separator)
+      return root.replace(/[\\/]+$/, '') + separator + rest
+    }
+
     function ChatPane({ contentRef, composerRef }) {
+      const paneRef = React.useRef(null)
+      React.useEffect(() => {
+        const node = paneRef.current
+        if (!node) return undefined
+        const onClick = (event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+          const card = event.target && event.target.closest ? event.target.closest(CHAT_CARD_SELECTOR) : null
+          if (!card) return
+          const path = chatCardPath(card)
+          if (!path) return
+          event.preventDefault()
+          event.stopPropagation()
+          void openPathFromSession(path)
+        }
+        node.addEventListener('click', onClick, true)
+        return () => node.removeEventListener('click', onClick, true)
+      }, [])
       return h(
         'div',
-        { className: 'dide-chat' },
+        { className: 'dide-chat', ref: paneRef },
         h('div', { className: 'dide-chat-body', ref: contentRef }),
         h('div', { className: 'dide-chat-foot', ref: composerRef }),
       )
