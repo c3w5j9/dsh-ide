@@ -337,19 +337,28 @@
         syncMinimap(node)
       }
 
+      // Opening a tab or coming back from preview must show the strip at once: the
+      // 280 ms debounce below exists for typing, not for mounting.
+      React.useEffect(() => {
+        if (!tab || tab.mode !== 'edit') return undefined
+        minimapSizeRef.current = null
+        const frame = window.requestAnimationFrame(() => {
+          measureMinimap()
+          if (textareaRef.current) drawMinimap(textareaRef.current)
+        })
+        return () => window.cancelAnimationFrame(frame)
+      }, [tab ? tab.path : '', tab ? tab.mode : ''])
+
       // Redrawing on every keystroke meant re-typesetting up to 8000 glyph runs
       // per character. Wait for the typing to pause instead.
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit') return undefined
-        // The strip height depends on the line count, so the cached geometry is
-        // re-measured here (and only here) rather than in the scroll path.
-        minimapSizeRef.current = null
         const handle = window.setTimeout(() => {
           measureMinimap()
           if (textareaRef.current) drawMinimap(textareaRef.current)
         }, 280)
         return () => window.clearTimeout(handle)
-      }, [tab ? tab.path : '', tab ? tab.mode : '', tab ? tab.text : ''])
+      }, [tab ? tab.text : ''])
 
       // The canvas is sized from its CSS box; after a window resize it keeps the old
       // pixel size until the next scroll, so the map looks stretched.
