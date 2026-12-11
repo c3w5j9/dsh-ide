@@ -319,7 +319,17 @@
       const doc = props.doc
       const lineCount = doc.rows.length
       const canvasRef = React.useRef(null)
-      const win = useCodeWindow(props.targetRef, lineCount, props.resetKey, true, doc.plainMode, canvasRef, null)
+      // Plain mode paints one text node in the pre itself, so the pre is what has to
+      // follow the scroll - passing the (unmounted) canvas here froze the text.
+      const win = useCodeWindow(
+        props.targetRef,
+        lineCount,
+        props.resetKey,
+        true,
+        doc.plainMode,
+        doc.plainMode ? props.layerRef : canvasRef,
+        null,
+      )
       React.useEffect(() => {
         scheduleIdleProbe()
       }, [])
