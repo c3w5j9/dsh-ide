@@ -59,6 +59,83 @@ function makeReq(url, options) {
   return stream
 }
 
+/* -------------------------------------------------------------- docx fixture */
+
+// The Host reads .docx as a ZIP, so the fixture has to be a real archive. Stored
+// (uncompressed) entries keep this writer to a few lines; the reader accepts both
+// stored and deflated entries.
+function crc32(buffer) {
+  if (!crc32.table) {
+    const table = new Int32Array(256)
+    for (let n = 0; n < 256; n += 1) {
+      let c = n
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      table[n] = c
+    }
+    crc32.table = table
+  }
+  let crc = -1
+  for (let index = 0; index < buffer.length; index += 1) crc = (crc >>> 8) ^ crc32.table[(crc ^ buffer[index]) & 0xff]
+  return (crc ^ -1) >>> 0
+}
+
+function zipStore(files) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const file of files) {
+    const name = Buffer.from(file.name, 'utf8')
+    const data = file.data
+    const crc = crc32(data)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, name, data)
+    centrals.push(central, name)
+    offset += 30 + name.length + data.length
+  }
+  const centralBuf = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(files.length, 8)
+  eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([Buffer.concat(locals), centralBuf, eocd])
+}
+
+const DOCX_XML = [
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>',
+  '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>季度报告</w:t></w:r></w:p>',
+  '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>概览</w:t></w:r></w:p>',
+  '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>加粗</w:t></w:r><w:r><w:t xml:space="preserve"> 普通文本</w:t></w:r></w:p>',
+  '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>居中</w:t></w:r></w:p>',
+  '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>要点一</w:t></w:r></w:p>',
+  '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc>',
+  '<w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc></w:tr>',
+  '<w:tr><w:tc><w:p><w:r><w:t>收入</w:t></w:r></w:p></w:tc>',
+  '<w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
+  '<w:p/>',
+  '</w:body></w:document>',
+].join('')
+
+
 async function main() {
   console.log('== dsh-ide host regression ==')
   const mod = await import(pathToFileURL(path.join(__dirname, '..', 'index.js')).href)
@@ -70,6 +147,12 @@ async function main() {
   await fsp.writeFile(path.join(workspace, 'src', 'app.js'), 'const answer = 42\n// needle here\n', 'utf8')
   await fsp.mkdir(path.join(base, 'outside'), { recursive: true })
   await fsp.writeFile(path.join(base, 'outside', 'secret.txt'), 'TOP SECRET\n', 'utf8')
+  await fsp.writeFile(
+    path.join(workspace, 'report.docx'),
+    zipStore([{ name: 'word/document.xml', data: Buffer.from(DOCX_XML, 'utf8') }]),
+  )
+  await fsp.writeFile(path.join(workspace, 'fake.docx'), 'not a zip at all\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'manual.pdf'), '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n', 'utf8')
 
   // A junction inside the workspace that points at a directory outside it.
   const junction = path.join(workspace, 'link-out')
@@ -202,6 +285,50 @@ async function main() {
 
   const rawImage = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'README.md') } })
   check('raw serves bytes with a content type', rawImage.status === 200 && String(rawImage.headers['content-type']).length > 0, rawImage.raw.slice(0, 120))
+
+  // --- documents --------------------------------------------------------
+  const doc = await call('docx', { query: { sid: 'sess-1', path: path.join(workspace, 'report.docx') } })
+  const blocks = doc.body && Array.isArray(doc.body.blocks) ? doc.body.blocks : []
+  const paragraph = (predicate) => blocks.find((block) => block.type === 'p' && predicate(block))
+  check('docx answers with blocks', doc.status === 200 && blocks.length > 0, doc.raw.slice(0, 200))
+  check(
+    'docx keeps the paragraph text',
+    Boolean(paragraph((block) => block.runs.some((run) => run.text.includes('季度报告')))),
+    JSON.stringify(blocks.slice(0, 2)),
+  )
+  check('docx maps the Title style', Boolean(paragraph((block) => block.style === 'Title')), JSON.stringify(blocks[0]))
+  check('docx maps Heading1', Boolean(paragraph((block) => block.style === 'Heading1')))
+  const bold = paragraph((block) => block.runs.some((run) => run.b))
+  check('docx keeps run formatting', Boolean(bold), JSON.stringify(bold && bold.runs))
+  check('docx keeps alignment', Boolean(paragraph((block) => block.align === 'center')))
+  check('docx marks list paragraphs', Boolean(paragraph((block) => block.list)))
+  const table = blocks.find((block) => block.type === 'table')
+  check(
+    'docx returns tables as rows and cells',
+    Boolean(table) && table.rows.length === 2 && table.rows[0].cells.length === 2,
+    JSON.stringify(table && table.rows),
+  )
+  check('docx reports no images for a text-only document', doc.body && doc.body.images === 0, doc.body && String(doc.body.images))
+  check('docx returns a version token', Boolean(doc.body && /^\d+:\d+:\d+$/.test(String(doc.body.version))), doc.body && doc.body.version)
+
+  const notZip = await call('docx', { query: { sid: 'sess-1', path: path.join(workspace, 'fake.docx') } })
+  check('a non-zip .docx is rejected instead of crashing', notZip.status === 400, notZip.raw)
+
+  const docxEscape = await call('docx', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
+  check('docx outside the root is refused', docxEscape.status === 403, docxEscape.raw)
+
+  const pdfRaw = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'manual.pdf') } })
+  check(
+    'raw serves a .pdf as application/pdf',
+    pdfRaw.status === 200 && String(pdfRaw.headers['content-type']) === 'application/pdf',
+    String(pdfRaw.headers && pdfRaw.headers['content-type']),
+  )
+  const docxRaw = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'report.docx') } })
+  check(
+    'raw falls back to octet-stream for unknown types',
+    docxRaw.status === 200 && String(docxRaw.headers['content-type']) === 'application/octet-stream',
+    String(docxRaw.headers && docxRaw.headers['content-type']),
+  )
 
   // --- browse (folder picker) ------------------------------------------
   const browse = await call('browse', { query: { path: base } })

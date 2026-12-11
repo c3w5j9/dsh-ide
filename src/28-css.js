@@ -307,6 +307,27 @@
 .dide-binary svg{width:26px;height:26px;opacity:.6}
 .dide-binary-title{font-size:13px;color:var(--dide-label-2)}
 .dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
+/* PDF: the renderer's own viewer fills the pane; the frame is only a substrate. */
+.dide-pdf{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dide-surface-2)}
+.dide-pdf-frame{flex:1;min-height:0;width:100%;border:none;background:var(--dide-surface-2);color-scheme:light}
+/* Word: read-only rendering of the blocks the Host extracted. */
+.dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
+.dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}
+.dide-docx-block{margin:0 0 10px;white-space:pre-wrap;word-break:break-word}
+.dide-docx-title{margin:0 0 14px;font-size:1.9em;font-weight:700;line-height:1.3}
+.dide-docx-subtitle{margin:-6px 0 16px;font-size:1.05em;color:var(--dide-label-2)}
+.dide-docx-h1{margin:24px 0 10px;font-size:1.55em;font-weight:650;line-height:1.35}
+.dide-docx-h2{margin:20px 0 9px;font-size:1.32em;font-weight:650;line-height:1.35}
+.dide-docx-h3{margin:18px 0 8px;font-size:1.16em;font-weight:650}
+.dide-docx-h4{margin:16px 0 7px;font-size:1.04em;font-weight:650}
+.dide-docx-h5,.dide-docx-h6{margin:14px 0 6px;font-size:1em;font-weight:650;color:var(--dide-label-2)}
+.dide-docx-li{padding-left:18px;text-indent:-12px}
+.dide-docx-bullet{margin-right:6px;color:var(--dide-label-3)}
+.dide-docx-table{border-collapse:collapse;margin:12px 0;font-size:12.5px;line-height:1.6}
+.dide-docx-table td{border:1px solid var(--dide-border);padding:5px 9px;vertical-align:top;min-width:56px}
+.dide-docx-table td > .dide-docx-block:last-child{margin-bottom:0}
+.dide-docx-note{margin:22px 0 0;padding-top:10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
 .dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
 .dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}
 .dide-md h1{font-size:1.55em;border-bottom:1px solid var(--dide-border);padding-bottom:6px}

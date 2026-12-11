@@ -3,7 +3,29 @@
     /* --------------------------------------------------------- external edits */
 
     async function reloadTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
       try {
+        // A PDF or a .docx has no text body to refresh: the version token (and,
+        // for a PDF, the URL the frame points at) is all that moves.
+        if (tab && tab.kind === 'pdf') {
+          const info = await get('stat', { path })
+          patchTab(path, () => ({ version: info.version, url: rawUrl(path, info.version), size: info.size, stale: false }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
+        if (tab && tab.kind === 'docx') {
+          const data = await get('docx', { path })
+          patchTab(path, () => ({
+            version: data.version,
+            size: data.size,
+            blocks: Array.isArray(data.blocks) ? data.blocks : [],
+            images: data.images || 0,
+            truncated: Boolean(data.truncated),
+            stale: false,
+          }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
         const data = await get('file', { path })
         const text = data.binary ? '' : data.text
         patchTab(path, () => ({
@@ -29,7 +51,12 @@
       window.clearInterval(watchTimer)
       watchTimer = window.setInterval(async () => {
         if (document.hidden || !uiStore.get().open) return
-        const tabs = editorStore.get().tabs.filter((tab) => (tab.kind === 'text' || tab.kind === 'markdown') && tab.version)
+        const tabs = editorStore
+          .get()
+          .tabs.filter(
+            (tab) =>
+              tab.version && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'pdf' || tab.kind === 'docx'),
+          )
         if (!tabs.length) return
         let versions
         try {

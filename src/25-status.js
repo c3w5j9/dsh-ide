@@ -188,22 +188,34 @@
       const undo = useStore(undoStore)
       const tab = editor.tabs.find((item) => item.path === editor.active) || null
       const text = tab ? tab.text || '' : ''
-      const info = tab
-        ? {
-            left: [
-              t('status.caret', { line: caret.line, col: caret.col }),
-              t('status.lines', { count: countLines(text) }),
-              t('status.chars', { count: text.length }),
-              caret.sel ? t('status.selected', { value: caret.sel }) : '',
-            ].filter(Boolean),
-            right: [
-              tab.kind === 'image' ? t('status.image') : langName(tab.path),
-              tab.kind === 'image' ? Math.round((tab.size || 0) / 1024) + ' KB' : 'UTF-8',
-              t('status.indent'),
-              build.rev ? 'rev ' + build.rev : '',
-            ].filter(Boolean),
-          }
-        : { left: [t('tab.noFile')], right: build.rev ? ['rev ' + build.rev] : [] }
+      // Only a text tab has a caret and a character count; a document tab
+      // reports what it is and how big it is instead of "共 0 行".
+      const info = !tab
+        ? { left: [t('tab.noFile')], right: build.rev ? ['rev ' + build.rev] : [] }
+        : isTextTab(tab)
+          ? {
+              left: [
+                t('status.caret', { line: caret.line, col: caret.col }),
+                t('status.lines', { count: countLines(text) }),
+                t('status.chars', { count: text.length }),
+                caret.sel ? t('status.selected', { value: caret.sel }) : '',
+              ].filter(Boolean),
+              right: [langName(tab.path), 'UTF-8', t('status.indent'), build.rev ? 'rev ' + build.rev : ''].filter(Boolean),
+            }
+          : {
+              left: [tab.name],
+              right: [
+                tab.kind === 'image'
+                  ? t('status.image')
+                  : tab.kind === 'pdf'
+                    ? 'PDF'
+                    : tab.kind === 'docx'
+                      ? 'DOCX'
+                      : t('status.binary'),
+                Math.round((tab.size || tab.bytes || 0) / 1024) + ' KB',
+                build.rev ? 'rev ' + build.rev : '',
+              ].filter(Boolean),
+            }
       // State that matters at a glance, as coloured chips instead of faint text.
       const badges = tab
         ? [

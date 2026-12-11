@@ -10,6 +10,7 @@
 import { promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
+import { inflateRawSync } from 'node:zlib'
 
 const LOG_PATH = nodePath.join(tmpdir(), 'dsh-ide-client.log')
 const LOG_MAX_BYTES = 512 * 1024
@@ -30,6 +31,13 @@ const MIME_BY_EXT = {
   '.pdf': 'application/pdf',
 }
 const MAX_RAW_BYTES = 24 * 1024 * 1024
+// A .docx is a ZIP with the body in word/document.xml. Both the archive on disk
+// and the inflated XML are capped, so a zip bomb cannot turn a preview click into
+// a few gigabytes of heap.
+const MAX_DOCX_BYTES = 32 * 1024 * 1024
+const MAX_DOCX_XML_BYTES = 24 * 1024 * 1024
+const MAX_DOCX_BLOCKS = 4000
+const MAX_DOCX_TEXT = 2 * 1024 * 1024
 // The request body carries the text plus JSON framing, so a file that reads
 // under MAX_READ_BYTES has to stay writable: the write cap sits one MB higher.
 const MAX_WRITE_BYTES = MAX_READ_BYTES + 1024 * 1024
@@ -466,6 +474,242 @@ async function readFile(file) {
   }
 }
 
+/* -------------------------------------------------------------------- docx */
+
+// Word's own container: a ZIP with the body in word/document.xml. Reading it here
+// keeps a document library out of the bundle - the client receives blocks, not
+// XML, and nothing has to be fetched from the network to preview a file.
+const DOCX_TAG = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/\s*[A-Za-z_][\w.:-]*\s*>|<[A-Za-z_][\w.:-]*(?:\s+[^<>]*?)?\/?>|[^<]+/g
+const DOCX_ATTR = /([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+const DOCX_OFF = new Set(['0', 'false', 'off', 'none', 'null'])
+
+function docxAttrs(tag) {
+  const out = {}
+  DOCX_ATTR.lastIndex = 0
+  let match = DOCX_ATTR.exec(tag)
+  while (match) {
+    out[match[1]] = match[2] !== undefined ? match[2] : match[3]
+    match = DOCX_ATTR.exec(tag)
+  }
+  return out
+}
+
+// A property element without w:val is "on"; w:val="0" is how Word writes "off".
+function docxOn(attrs) {
+  const raw = attrs['w:val'] !== undefined ? attrs['w:val'] : attrs.val
+  return raw === undefined ? true : !DOCX_OFF.has(String(raw).toLowerCase())
+}
+
+function docxVal(attrs) {
+  const raw = attrs['w:val'] !== undefined ? attrs['w:val'] : attrs.val
+  return raw === undefined ? '' : String(raw)
+}
+
+// Minimal ZIP reader: walk the central directory and return one entry's bytes.
+// Only the two methods Word uses are accepted, and the inflated size is bounded.
+function zipEntry(bytes, wanted) {
+  if (bytes.length < 22) throw new HttpError(400, 'docx 文件不完整')
+  const floor = Math.max(0, bytes.length - 0x10000)
+  let eocd = -1
+  for (let at = bytes.length - 22; at >= floor; at -= 1) {
+    if (bytes[at] === 0x50 && bytes[at + 1] === 0x4b && bytes[at + 2] === 0x05 && bytes[at + 3] === 0x06) {
+      eocd = at
+      break
+    }
+  }
+  if (eocd < 0) throw new HttpError(400, '不是有效的 Word 文档（找不到 ZIP 目录）')
+  const count = bytes.readUInt16LE(eocd + 10)
+  let at = bytes.readUInt32LE(eocd + 16)
+  for (let index = 0; index < count; index += 1) {
+    if (at + 46 > bytes.length || bytes.readUInt32LE(at) !== 0x02014b50) break
+    const method = bytes.readUInt16LE(at + 10)
+    const compressed = bytes.readUInt32LE(at + 20)
+    const raw = bytes.readUInt32LE(at + 24)
+    const nameLength = bytes.readUInt16LE(at + 28)
+    const extraLength = bytes.readUInt16LE(at + 30)
+    const commentLength = bytes.readUInt16LE(at + 32)
+    const localAt = bytes.readUInt32LE(at + 42)
+    const name = bytes.toString('utf8', at + 46, at + 46 + nameLength)
+    const next = at + 46 + nameLength + extraLength + commentLength
+    if (name.toLowerCase() === wanted) {
+      if (raw > MAX_DOCX_XML_BYTES) throw new HttpError(400, '文档正文过大（上限 24MB）')
+      if (localAt + 30 > bytes.length || bytes.readUInt32LE(localAt) !== 0x04034b50) {
+        throw new HttpError(400, 'docx 目录损坏')
+      }
+      const start = localAt + 30 + bytes.readUInt16LE(localAt + 26) + bytes.readUInt16LE(localAt + 28)
+      const slice = bytes.subarray(start, Math.min(bytes.length, start + compressed))
+      if (method === 0) return slice
+      if (method === 8) return inflateRawSync(slice, { maxOutputLength: MAX_DOCX_XML_BYTES })
+      throw new HttpError(400, `docx 使用了不支持的压缩方式 ${method}`)
+    }
+    at = next
+  }
+  return null
+}
+
+// document.xml -> a flat block list the renderer can draw without a parser:
+// paragraphs (with heading level, alignment, bullet flag and formatted runs) and
+// tables of cells, which themselves hold blocks.
+function docxBlocks(xml) {
+  const body = { blocks: [] }
+  const containers = [body]
+  const tables = []
+  const rows = []
+  let para = null
+  let run = null
+  let inText = false
+  let images = 0
+  let textSize = 0
+  let truncated = false
+
+  const top = () => containers[containers.length - 1]
+  const emit = (block) => {
+    const target = top()
+    if (target.blocks.length >= MAX_DOCX_BLOCKS) {
+      truncated = true
+      return
+    }
+    target.blocks.push(block)
+  }
+  const closePara = () => {
+    if (!para) return
+    const current = para
+    para = null
+    run = null
+    // Empty paragraphs are Word's spacing device; CSS margins replace them.
+    if (!current.runs.length) return
+    emit({ type: 'p', style: current.style, align: current.align, list: current.list, runs: current.runs })
+  }
+  const closeRun = () => {
+    if (!run) return
+    const current = run
+    run = null
+    if (current.text && para) para.runs.push(current)
+  }
+  const typeText = (chunk) => {
+    if (!chunk) return
+    textSize += chunk.length
+    if (textSize > MAX_DOCX_TEXT) {
+      truncated = true
+      return
+    }
+    if (run) run.text += chunk
+    else if (para) para.runs.push({ text: chunk })
+  }
+
+  for (const token of xml.match(DOCX_TAG) || []) {
+    if (token.charCodeAt(0) !== 60) {
+      if (inText) typeText(token)
+      continue
+    }
+    if (token.startsWith('<!--') || token.startsWith('<?') || token.startsWith('<!')) continue
+    const nameMatch = /^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token)
+    if (!nameMatch) continue
+    const name = nameMatch[1].toLowerCase()
+    const closing = token[1] === '/'
+    const selfClosing = token.endsWith('/>')
+    const attrs = closing ? {} : docxAttrs(token)
+
+    switch (name) {
+      case 'w:p':
+        if (closing) {
+          closePara()
+        } else if (!selfClosing) {
+          closePara()
+          para = { style: null, align: null, list: false, runs: [] }
+        }
+        break
+      case 'w:pstyle':
+        if (para && !closing) para.style = docxVal(attrs)
+        break
+      case 'w:jc':
+        if (para && !closing) para.align = docxVal(attrs)
+        break
+      case 'w:numpr':
+        if (para && !closing) para.list = true
+        break
+      case 'w:r':
+        if (closing) closeRun()
+        else if (!selfClosing) run = { text: '', b: false, i: false, u: false, s: false, sup: false, sub: false }
+        break
+      case 'w:b':
+        if (run && !closing) run.b = docxOn(attrs)
+        break
+      case 'w:i':
+        if (run && !closing) run.i = docxOn(attrs)
+        break
+      case 'w:u':
+        if (run && !closing) run.u = docxOn(attrs)
+        break
+      case 'w:strike':
+        if (run && !closing) run.s = docxOn(attrs)
+        break
+      case 'w:vertalign': {
+        if (!run || closing) break
+        const align = docxVal(attrs).toLowerCase()
+        run.sup = align === 'superscript'
+        run.sub = align === 'subscript'
+        break
+      }
+      case 'w:t':
+        inText = !closing && !selfClosing
+        break
+      case 'w:tab':
+        if (!closing) typeText('\t')
+        break
+      case 'w:br':
+      case 'w:cr':
+        if (!closing) typeText('\n')
+        break
+      case 'w:drawing':
+      case 'w:pict':
+      case 'w:object':
+        if (!closing) images += 1
+        break
+      case 'w:tbl':
+        if (closing) {
+          const table = tables.pop()
+          if (table) emit({ type: 'table', rows: table.rows })
+        } else if (!selfClosing) {
+          closePara()
+          tables.push({ rows: [] })
+        }
+        break
+      case 'w:tr':
+        if (closing) {
+          const row = rows.pop()
+          if (row && tables.length) tables[tables.length - 1].rows.push(row)
+        } else if (!selfClosing) {
+          closePara()
+          rows.push({ cells: [] })
+        }
+        break
+      case 'w:tc':
+        if (closing) {
+          closePara()
+          const cell = containers.pop()
+          const row = rows[rows.length - 1]
+          if (cell && row) row.cells.push(cell)
+        } else if (!selfClosing) {
+          closePara()
+          containers.push({ blocks: [], colspan: 1 })
+        }
+        break
+      case 'w:gridspan': {
+        if (closing) break
+        const cell = containers.length > 1 ? top() : null
+        const span = Number(docxVal(attrs))
+        if (cell && span > 1) cell.colspan = Math.min(span, 64)
+        break
+      }
+      default:
+        break
+    }
+  }
+  closePara()
+  return { blocks: body.blocks, images, truncated }
+}
+
 /* --------------------------------------------------------------- mutations */
 
 let atomicCounter = 0
@@ -786,6 +1030,28 @@ async function handle(ctx, req, res) {
       if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'image too large')
       const bytes = await fsp.readFile(file)
       sendBytes(res, 200, MIME_BY_EXT[nodePath.extname(file).toLowerCase()] || 'application/octet-stream', bytes)
+      return
+    }
+
+    // Word preview: the Host unzips the body and hands back blocks, so a .docx
+    // opens read-only without a document library in the bundle.
+    if (op === 'docx') {
+      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
+      if (stat.size > MAX_DOCX_BYTES) throw new HttpError(400, '文档过大（上限 32MB）')
+      const xml = zipEntry(await fsp.readFile(file), 'word/document.xml')
+      if (!xml) throw new HttpError(400, '不是 .docx：缺少 word/document.xml（.doc 是旧格式，无法解析）')
+      const parsed = docxBlocks(xml.toString('utf8'))
+      send(res, 200, {
+        ok: true,
+        path: file,
+        version: versionOf(stat),
+        size: stat.size,
+        blocks: parsed.blocks,
+        images: parsed.images,
+        truncated: parsed.truncated,
+      })
       return
     }
 

@@ -31,6 +31,9 @@
       rs: '#dea584',
       java: '#b07219',
       txt: '#8b949e',
+      pdf: '#e5484d',
+      docx: '#2b6cb0',
+      doc: '#2b6cb0',
     }
 
     function fileColor(name) {
@@ -94,7 +97,7 @@
     async function openSearchHit(hit, query) {
       await openFile(hit.path)
       const tab = editorStore.get().tabs.find((item) => item.path === hit.path)
-      if (!tab || tab.kind === 'image' || tab.kind === 'binary' || tab.truncated) return
+      if (!tab || !isTextTab(tab) || tab.truncated) return
       if (tab.mode !== 'edit') patchTab(hit.path, () => ({ mode: 'edit' }))
       const text = tab.text || ''
       const lines = text.split('\n')

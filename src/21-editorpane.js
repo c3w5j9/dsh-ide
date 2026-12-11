@@ -432,7 +432,7 @@
       }
 
       const findBar =
-        find.open && tab
+        find.open && isTextTab(tab)
           ? h(
               'div',
               { className: 'dide-find' },
@@ -538,7 +538,18 @@
                   tabDragPath = null
                 },
               },
-              h(Icon, { name: item.kind === 'image' ? 'image' : item.kind === 'markdown' ? 'markdown' : 'file' }),
+              h(Icon, {
+                name:
+                  item.kind === 'image'
+                    ? 'image'
+                    : item.kind === 'markdown'
+                      ? 'markdown'
+                      : item.kind === 'pdf'
+                        ? 'pdf'
+                        : item.kind === 'docx'
+                          ? 'docx'
+                          : 'file',
+              }),
                 h('span', { className: 'dide-tab-name' }, item.name),
                 isDirty(item) ? h('span', { className: 'dide-dirty-dot' }) : null,
                 h(
@@ -559,7 +570,7 @@
           h(
             'div',
             { className: 'dide-tabs-actions' },
-            tab && tab.kind !== 'binary'
+            tab && isTextTab(tab)
               ? h(
                   'button',
                   {
@@ -571,7 +582,7 @@
                   h(Icon, { name: tab.mode === 'edit' ? 'eye' : 'edit' }),
                 )
               : null,
-            tab
+            tab && isTextTab(tab)
               ? h(
                   'button',
                   {
@@ -583,7 +594,7 @@
                   h(Icon, { name: 'search' }),
                 )
               : null,
-            tab && tab.kind !== 'binary' && !tab.truncated
+            tab && isTextTab(tab) && !tab.truncated
               ? h(
                   'button',
                   {
@@ -599,6 +610,8 @@
         ),
         findBar,
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
+        tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
+        tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -611,7 +624,7 @@
         tab && tab.kind !== 'image' && tab.kind === 'markdown' && tab.mode === 'preview'
           ? h('div', { className: 'dide-md' }, renderMarkdown(tab.text))
           : null,
-        tab && tab.kind !== 'image' && !(tab.kind === 'markdown' && tab.mode === 'preview')
+        tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
           ? tab.mode === 'preview'
             ? h(
                 'div',

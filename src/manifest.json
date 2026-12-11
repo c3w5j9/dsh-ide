@@ -1,147 +1,152 @@
 [
   {
     "name": "00-prelude",
-    "lines": 39,
-    "bytes": 1954
+    "lines": 41,
+    "bytes": 1988
   },
   {
     "name": "01-i18n",
-    "lines": 346,
-    "bytes": 19752
+    "lines": 366,
+    "bytes": 21092
   },
   {
     "name": "02-store",
-    "lines": 73,
-    "bytes": 2685
+    "lines": 75,
+    "bytes": 2722
   },
   {
     "name": "03-layout",
-    "lines": 91,
-    "bytes": 3230
+    "lines": 93,
+    "bytes": 3270
   },
   {
     "name": "04-api",
-    "lines": 51,
-    "bytes": 2299
+    "lines": 53,
+    "bytes": 2341
   },
   {
     "name": "05-tree",
-    "lines": 51,
-    "bytes": 1834
+    "lines": 53,
+    "bytes": 1883
   },
   {
     "name": "06-editor",
-    "lines": 173,
-    "bytes": 6571
+    "lines": 245,
+    "bytes": 9357
   },
   {
     "name": "07-search",
-    "lines": 65,
-    "bytes": 2418
+    "lines": 67,
+    "bytes": 2462
   },
   {
     "name": "08-open",
-    "lines": 113,
-    "bytes": 4715
+    "lines": 115,
+    "bytes": 4799
   },
   {
     "name": "09-workspace",
-    "lines": 44,
-    "bytes": 1578
+    "lines": 46,
+    "bytes": 1634
   },
   {
     "name": "10-workspaces",
-    "lines": 285,
-    "bytes": 12873
+    "lines": 287,
+    "bytes": 12974
   },
   {
     "name": "11-fileops",
-    "lines": 147,
-    "bytes": 5987
+    "lines": 156,
+    "bytes": 6408
   },
   {
     "name": "12-quickopen",
-    "lines": 54,
-    "bytes": 1837
+    "lines": 56,
+    "bytes": 1894
   },
   {
     "name": "13-watch",
-    "lines": 47,
-    "bytes": 1791
+    "lines": 76,
+    "bytes": 2958
   },
   {
     "name": "14-keys",
-    "lines": 44,
-    "bytes": 1633
+    "lines": 46,
+    "bytes": 1664
   },
   {
     "name": "15-relayout",
-    "lines": 224,
-    "bytes": 9753
+    "lines": 226,
+    "bytes": 9809
   },
   {
     "name": "17-boundary",
-    "lines": 26,
-    "bytes": 781
+    "lines": 33,
+    "bytes": 1096
   },
   {
     "name": "18-image",
-    "lines": 207,
-    "bytes": 7681
+    "lines": 211,
+    "bytes": 7899
+  },
+  {
+    "name": "18b-docview",
+    "lines": 176,
+    "bytes": 6201
   },
   {
     "name": "19-chip",
-    "lines": 97,
-    "bytes": 3589
+    "lines": 99,
+    "bytes": 3650
   },
   {
     "name": "20-treeview",
-    "lines": 373,
-    "bytes": 13617
+    "lines": 378,
+    "bytes": 13743
   },
   {
     "name": "21-editorpane",
-    "lines": 830,
-    "bytes": 36530
+    "lines": 845,
+    "bytes": 37124
   },
   {
     "name": "22-welcome",
-    "lines": 107,
-    "bytes": 3763
+    "lines": 109,
+    "bytes": 3818
   },
   {
     "name": "23-minimap",
-    "lines": 253,
-    "bytes": 10542
+    "lines": 255,
+    "bytes": 10576
   },
   {
     "name": "24-chat",
-    "lines": 56,
-    "bytes": 2213
+    "lines": 58,
+    "bytes": 2283
   },
   {
     "name": "25-status",
-    "lines": 259,
-    "bytes": 10111
+    "lines": 273,
+    "bytes": 10708
   },
   {
     "name": "26-topbar",
-    "lines": 212,
-    "bytes": 8730
+    "lines": 214,
+    "bytes": 8813
   },
   {
     "name": "27-popups",
-    "lines": 273,
-    "bytes": 9880
+    "lines": 278,
+    "bytes": 10129
   },
   {
     "name": "28-css",
-    "lines": 476,
-    "bytes": 35240
+    "lines": 499,
+    "bytes": 36962
   },
   {
     "name": "29-apply",
-    "lines": 138,
-    "bytes": 5795
+    "lines": 140,
+    "bytes": 5874
   }
 ]

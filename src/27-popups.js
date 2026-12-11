@@ -187,8 +187,11 @@
             return
           }
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-            event.preventDefault()
-            findStore.set({ open: true })
+            // A PDF or a Word tab has no editable text to search.
+            if (isTextTab(activeTab())) {
+              event.preventDefault()
+              findStore.set({ open: true })
+            }
           }
           if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
             event.preventDefault()

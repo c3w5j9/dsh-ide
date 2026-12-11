@@ -23,6 +23,17 @@
 
     const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+    const PDF_EXTS = new Set(['pdf'])
+    const DOCX_EXTS = new Set(['docx'])
+    // Old containers (.doc is OLE, .odt is another XML package): they keep the
+    // "binary" notice instead of pretending to be previewable.
+    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'xls', 'xlsx', 'ppt', 'pptx'])
+
+    // Only these two kinds have a text body: editing, saving, find and the
+    // minimap all hang off this.
+    function isTextTab(tab) {
+      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+    }
 
     async function openFile(path) {
       const state = editorStore.get()
@@ -61,6 +72,61 @@
         }
         return
       }
+      if (PDF_EXTS.has(ext)) {
+        try {
+          // Served by /raw as application/pdf, so Chromium's own viewer does the
+          // page layout: nothing to parse here, and the version token keeps the
+          // frame honest after an external edit.
+          const info = await get('stat', { path })
+          if (info.size > 24 * 1024 * 1024) {
+            setMessage(t('msg.pdfTooLarge', { size: (info.size / 1048576).toFixed(1) }))
+            return
+          }
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'pdf',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: info.version,
+            url: rawUrl(path, info.version),
+            size: info.size,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage('')
+        } catch (error) {
+          setMessage(t('msg.openFailed', { error: error.message }))
+        }
+        return
+      }
+      if (DOCX_EXTS.has(ext)) {
+        try {
+          // The Host unzips word/document.xml and returns blocks; a .docx is a
+          // package, so the renderer gets a document model instead of markup.
+          const data = await get('docx', { path })
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'docx',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: data.version,
+            size: data.size,
+            blocks: Array.isArray(data.blocks) ? data.blocks : [],
+            images: data.images || 0,
+            truncated: Boolean(data.truncated),
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(data.truncated ? t('msg.docxTruncated') : '')
+        } catch (error) {
+          setMessage(t('msg.docxFailed', { name: nameOf(path), error: error.message }))
+        }
+        return
+      }
       try {
         const data = await get('file', { path })
         if (data.binary) {
@@ -76,7 +142,11 @@
             bytes: data.bytes || 0,
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-          setMessage(t('msg.binaryHidden', { name: nameOf(path) }))
+          setMessage(
+            LEGACY_DOC_EXTS.has(ext)
+              ? t('msg.legacyDoc', { name: nameOf(path) })
+              : t('msg.binaryHidden', { name: nameOf(path) }),
+          )
           return
         }
         const tab = {

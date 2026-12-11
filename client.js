@@ -98,6 +98,9 @@ window.__ModuleLoader__.load({
         'image.fitHint': '适应窗口 (双击图片)',
         'image.fit': '适应',
         'image.binary': '二进制文件不可见',
+        'docx.empty': '文档没有可显示的正文',
+        'docx.images': '文档含 {count} 个图片/图形，当前只显示文字与表格',
+        'docx.truncated': '内容过长，已截断显示',
         'banner.stale': '磁盘上的文件已改变（可能是会话里的修改）。',
         'banner.reload': '重新载入',
         'banner.keep': '保留当前内容',
@@ -109,6 +112,7 @@ window.__ModuleLoader__.load({
         'status.chars': '{count} 字符',
         'status.selected': '选中 {value}',
         'status.image': '图片',
+        'status.binary': '二进制',
         'status.indent': '空格: 2',
         'status.busy': '处理中…',
         'status.plain': '纯文本',
@@ -163,6 +167,10 @@ window.__ModuleLoader__.load({
         'msg.saved': '已保存 {name}',
         'msg.truncated': '文件较大，仅读取了前 {loaded}MB（共 {total}MB）',
         'msg.binaryHidden': '二进制文件不可见：{name}',
+        'msg.legacyDoc': '{name} 是旧版二进制格式，无法预览（仅 .docx 可预览）',
+        'msg.pdfTooLarge': 'PDF 过大（{size}MB），超过 24MB 上限',
+        'msg.docxFailed': '无法预览 {name}：{error}',
+        'msg.docxTruncated': '文档很长，只显示了前面一部分',
         'msg.openFailed': '打开失败：{error}',
         'msg.imageFailed': '打开图片失败：{error}',
         'msg.created': '已创建 {name}',
@@ -256,6 +264,9 @@ window.__ModuleLoader__.load({
         'image.fitHint': 'Fit to window (double-click)',
         'image.fit': 'Fit',
         'image.binary': 'Binary file, nothing to show',
+        'docx.empty': 'No body text to show',
+        'docx.images': 'The document has {count} image(s); only text and tables are drawn',
+        'docx.truncated': 'Content truncated for display',
         'banner.stale': 'The file changed on disk (the session may have edited it).',
         'banner.reload': 'Reload',
         'banner.keep': 'Keep my version',
@@ -267,6 +278,7 @@ window.__ModuleLoader__.load({
         'status.chars': '{count} chars',
         'status.selected': 'Sel {value}',
         'status.image': 'Image',
+        'status.binary': 'Binary',
         'status.indent': 'Spaces: 2',
         'status.busy': 'Working…',
         'status.plain': 'Plain text',
@@ -321,6 +333,10 @@ window.__ModuleLoader__.load({
         'msg.saved': 'Saved {name}',
         'msg.truncated': 'Large file: only the first {loaded}MB of {total}MB was read',
         'msg.binaryHidden': 'Cannot show binary file: {name}',
+        'msg.legacyDoc': '{name} uses the old binary format and cannot be previewed (only .docx)',
+        'msg.pdfTooLarge': 'PDF too large ({size}MB); the cap is 24MB',
+        'msg.docxFailed': 'Cannot preview {name}: {error}',
+        'msg.docxTruncated': 'Long document; only the first part is shown',
         'msg.openFailed': 'Open failed: {error}',
         'msg.imageFailed': 'Opening the image failed: {error}',
         'msg.created': 'Created {name}',
@@ -677,6 +693,17 @@ window.__ModuleLoader__.load({
 
     const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+    const PDF_EXTS = new Set(['pdf'])
+    const DOCX_EXTS = new Set(['docx'])
+    // Old containers (.doc is OLE, .odt is another XML package): they keep the
+    // "binary" notice instead of pretending to be previewable.
+    const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'xls', 'xlsx', 'ppt', 'pptx'])
+
+    // Only these two kinds have a text body: editing, saving, find and the
+    // minimap all hang off this.
+    function isTextTab(tab) {
+      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+    }
 
     async function openFile(path) {
       const state = editorStore.get()
@@ -715,6 +742,61 @@ window.__ModuleLoader__.load({
         }
         return
       }
+      if (PDF_EXTS.has(ext)) {
+        try {
+          // Served by /raw as application/pdf, so Chromium's own viewer does the
+          // page layout: nothing to parse here, and the version token keeps the
+          // frame honest after an external edit.
+          const info = await get('stat', { path })
+          if (info.size > 24 * 1024 * 1024) {
+            setMessage(t('msg.pdfTooLarge', { size: (info.size / 1048576).toFixed(1) }))
+            return
+          }
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'pdf',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: info.version,
+            url: rawUrl(path, info.version),
+            size: info.size,
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage('')
+        } catch (error) {
+          setMessage(t('msg.openFailed', { error: error.message }))
+        }
+        return
+      }
+      if (DOCX_EXTS.has(ext)) {
+        try {
+          // The Host unzips word/document.xml and returns blocks; a .docx is a
+          // package, so the renderer gets a document model instead of markup.
+          const data = await get('docx', { path })
+          const tab = {
+            path,
+            name: nameOf(path),
+            ext: ext,
+            kind: 'docx',
+            text: '',
+            saved: '',
+            mode: 'preview',
+            version: data.version,
+            size: data.size,
+            blocks: Array.isArray(data.blocks) ? data.blocks : [],
+            images: data.images || 0,
+            truncated: Boolean(data.truncated),
+          }
+          editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
+          setMessage(data.truncated ? t('msg.docxTruncated') : '')
+        } catch (error) {
+          setMessage(t('msg.docxFailed', { name: nameOf(path), error: error.message }))
+        }
+        return
+      }
       try {
         const data = await get('file', { path })
         if (data.binary) {
@@ -730,7 +812,11 @@ window.__ModuleLoader__.load({
             bytes: data.bytes || 0,
           }
           editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
-          setMessage(t('msg.binaryHidden', { name: nameOf(path) }))
+          setMessage(
+            LEGACY_DOC_EXTS.has(ext)
+              ? t('msg.legacyDoc', { name: nameOf(path) })
+              : t('msg.binaryHidden', { name: nameOf(path) }),
+          )
           return
         }
         const tab = {
@@ -1545,7 +1631,29 @@ window.__ModuleLoader__.load({
     /* --------------------------------------------------------- external edits */
 
     async function reloadTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
       try {
+        // A PDF or a .docx has no text body to refresh: the version token (and,
+        // for a PDF, the URL the frame points at) is all that moves.
+        if (tab && tab.kind === 'pdf') {
+          const info = await get('stat', { path })
+          patchTab(path, () => ({ version: info.version, url: rawUrl(path, info.version), size: info.size, stale: false }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
+        if (tab && tab.kind === 'docx') {
+          const data = await get('docx', { path })
+          patchTab(path, () => ({
+            version: data.version,
+            size: data.size,
+            blocks: Array.isArray(data.blocks) ? data.blocks : [],
+            images: data.images || 0,
+            truncated: Boolean(data.truncated),
+            stale: false,
+          }))
+          setMessage(t('msg.reloaded', { name: nameOf(path) }))
+          return
+        }
         const data = await get('file', { path })
         const text = data.binary ? '' : data.text
         patchTab(path, () => ({
@@ -1571,7 +1679,12 @@ window.__ModuleLoader__.load({
       window.clearInterval(watchTimer)
       watchTimer = window.setInterval(async () => {
         if (document.hidden || !uiStore.get().open) return
-        const tabs = editorStore.get().tabs.filter((tab) => (tab.kind === 'text' || tab.kind === 'markdown') && tab.version)
+        const tabs = editorStore
+          .get()
+          .tabs.filter(
+            (tab) =>
+              tab.version && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'pdf' || tab.kind === 'docx'),
+          )
         if (!tabs.length) return
         let versions
         try {
@@ -2027,6 +2140,8 @@ window.__ModuleLoader__.load({
         edit: 'M4 20h4l10-10-4-4L4 16zM14 6l4 4',
         image: 'M4 5h16v14H4zM4 15l4.5-4.5 3.5 3.5 3-3L20 15M9 9.5a1 1 0 100-2 1 1 0 000 2',
         markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
+        pdf: 'M6 3h8l4 4v14H6zM14 3v5h4M8.5 17v-5h1.2a1.3 1.3 0 010 2.6H8.5M12.5 17v-5h1a1.7 1.7 0 010 5z',
+        docx: 'M6 3h8l4 4v14H6zM14 3v5h4M8 12.5h8M8 15.5h8M8 18.5h5',
       }
       return h(
         'svg',
@@ -2095,6 +2210,180 @@ window.__ModuleLoader__.load({
     // The entry button has to look exactly like the app's own header chips, so
     // its colour, radius, height and font come from a live reference element
     // (the 创造模式 chip first, then the "更多操作" button) instead of a guess.
+    /* ------------------------------------------------------------- documents */
+
+    // PDF goes straight to the renderer's own viewer: /raw already answers with
+    // application/pdf, so paging, zoom and search are Chromium's, not ours.
+    function PdfView(props) {
+      const tab = props.tab
+      return h(
+        'div',
+        { className: 'dide-pdf' },
+        h('iframe', {
+          // Remount on a new version: an <iframe> keeps showing the old bytes if
+          // only the query string changes.
+          key: tab.url,
+          className: 'dide-pdf-frame',
+          src: tab.url + '#view=FitH&navpanes=0',
+          title: tab.name,
+        }),
+      )
+    }
+
+    // Word: the Host has already turned word/document.xml into blocks, so what is
+    // left is drawing them. Read-only by design - saving a .docx would mean
+    // rebuilding the whole package.
+    function docxLevel(style) {
+      const key = String(style || '')
+        .toLowerCase()
+        .replace(/[\s_-]/g, '')
+      if (!key) return 0
+      if (key === 'title') return -1
+      if (key === 'subtitle') return 7
+      const heading = /^heading([1-9])$/.exec(key)
+      return heading ? Number(heading[1]) : 0
+    }
+
+    // Word carries list membership in the style definition (List Bullet / List
+    // Number) or inline in numPr; numbering.xml would be needed for real sequence
+    // numbers, so ordered items are counted here instead.
+    function docxListKind(block) {
+      const key = String(block.style || '')
+        .toLowerCase()
+        .replace(/[\s_-]/g, '')
+      if (key.startsWith('listnumber')) return 'number'
+      if (key.startsWith('list')) return 'bullet'
+      return block.list ? 'bullet' : ''
+    }
+
+    function docxRun(run, key) {
+      const style = {}
+      if (run.b) style.fontWeight = 700
+      if (run.i) style.fontStyle = 'italic'
+      const trim = []
+      if (run.u) trim.push('underline')
+      if (run.s) trim.push('line-through')
+      if (trim.length) style.textDecoration = trim.join(' ')
+      if (run.sup) style.verticalAlign = 'super'
+      if (run.sub) style.verticalAlign = 'sub'
+      return h('span', { key: key, style: Object.keys(style).length ? style : undefined }, run.text)
+    }
+
+    function DocxParagraph(props) {
+      const block = props.block
+      const level = docxLevel(block.style)
+      const align =
+        block.align === 'center'
+          ? 'center'
+          : block.align === 'right' || block.align === 'end'
+            ? 'right'
+            : block.align === 'both' || block.align === 'justify'
+              ? 'justify'
+              : undefined
+      const runs = []
+      const marker = props.marker || ''
+      if (marker) runs.push(h('span', { key: 'bullet', className: 'dide-docx-bullet' }, marker))
+      const list = block.runs || []
+      for (let index = 0; index < list.length; index += 1) runs.push(docxRun(list[index], 'r' + index))
+      let tag = 'p'
+      let className = 'dide-docx-block'
+      if (level === -1) {
+        tag = 'h1'
+        className += ' dide-docx-title'
+      } else if (level === 7) {
+        tag = 'p'
+        className += ' dide-docx-subtitle'
+      } else if (level > 0) {
+        tag = 'h' + Math.min(level, 6)
+        className += ' dide-docx-h' + Math.min(level, 6)
+      }
+      if (marker) className += ' dide-docx-li'
+      return h(tag, { className: className, style: align ? { textAlign: align } : undefined }, runs)
+    }
+
+    function DocxTable(props) {
+      const rows = props.block.rows || []
+      return h(
+        'table',
+        { className: 'dide-docx-table' },
+        h(
+          'tbody',
+          null,
+          rows.map((row, rowIndex) =>
+            h(
+              'tr',
+              { key: rowIndex },
+              (row.cells || []).map((cell, cellIndex) =>
+                h(
+                  'td',
+                  { key: cellIndex, colSpan: cell.colspan || 1 },
+                  (() => {
+                    const cellBlocks = cell.blocks || []
+                    const markers = docxMarkers(cellBlocks)
+                    return cellBlocks.map((block, blockIndex) =>
+                      renderDocxBlock(block, rowIndex + '-' + cellIndex + '-' + blockIndex, markers[blockIndex]),
+                    )
+                  })(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+
+    // List markers for a run of blocks: ordered items count up, anything that is
+    // neither a bullet nor a number resets the counter.
+    function docxMarkers(blocks) {
+      const markers = []
+      let counter = 0
+      for (const block of blocks) {
+        const kind = block && block.type === 'p' ? docxListKind(block) : ''
+        if (kind === 'number') {
+          counter += 1
+          markers.push(counter + '.')
+          continue
+        }
+        if (kind !== 'bullet') counter = 0
+        markers.push(kind === 'bullet' ? '•' : '')
+      }
+      return markers
+    }
+
+    function renderDocxBlock(block, key, marker) {
+      if (!block) return null
+      if (block.type === 'table') return h(DocxTable, { key: key, block: block })
+      return h(DocxParagraph, { key: key, block: block, marker: marker })
+    }
+
+    function DocxView(props) {
+      const tab = props.tab
+      const blocks = tab.blocks || []
+      if (!blocks.length) {
+        return h(
+          'div',
+          { className: 'dide-binary' },
+          h(Icon, { name: 'docx' }),
+          h('div', { className: 'dide-binary-title' }, t('docx.empty')),
+          h('div', { className: 'dide-binary-sub' }, `${tab.name} · ${((tab.size || 0) / 1024).toFixed(1)} KB`),
+        )
+      }
+      const markers = docxMarkers(blocks)
+      return h(
+        'div',
+        { className: 'dide-docx' },
+        h(
+          'div',
+          { className: 'dide-docx-page' },
+          blocks.map((block, index) => renderDocxBlock(block, index, markers[index])),
+          tab.images
+            ? h('div', { className: 'dide-docx-note' }, t('docx.images', { count: tab.images }))
+            : null,
+          tab.truncated ? h('div', { className: 'dide-docx-note' }, t('docx.truncated')) : null,
+        ),
+      )
+    }
+
     function readChipStyle() {
       const candidates = ['[class*="headerActions"] > *', '[class*="headerMenuButton"]']
       for (const selector of candidates) {
@@ -2223,6 +2512,9 @@ window.__ModuleLoader__.load({
       rs: '#dea584',
       java: '#b07219',
       txt: '#8b949e',
+      pdf: '#e5484d',
+      docx: '#2b6cb0',
+      doc: '#2b6cb0',
     }
 
     function fileColor(name) {
@@ -2286,7 +2578,7 @@ window.__ModuleLoader__.load({
     async function openSearchHit(hit, query) {
       await openFile(hit.path)
       const tab = editorStore.get().tabs.find((item) => item.path === hit.path)
-      if (!tab || tab.kind === 'image' || tab.kind === 'binary' || tab.truncated) return
+      if (!tab || !isTextTab(tab) || tab.truncated) return
       if (tab.mode !== 'edit') patchTab(hit.path, () => ({ mode: 'edit' }))
       const text = tab.text || ''
       const lines = text.split('\n')
@@ -2997,7 +3289,7 @@ window.__ModuleLoader__.load({
       }
 
       const findBar =
-        find.open && tab
+        find.open && isTextTab(tab)
           ? h(
               'div',
               { className: 'dide-find' },
@@ -3103,7 +3395,18 @@ window.__ModuleLoader__.load({
                   tabDragPath = null
                 },
               },
-              h(Icon, { name: item.kind === 'image' ? 'image' : item.kind === 'markdown' ? 'markdown' : 'file' }),
+              h(Icon, {
+                name:
+                  item.kind === 'image'
+                    ? 'image'
+                    : item.kind === 'markdown'
+                      ? 'markdown'
+                      : item.kind === 'pdf'
+                        ? 'pdf'
+                        : item.kind === 'docx'
+                          ? 'docx'
+                          : 'file',
+              }),
                 h('span', { className: 'dide-tab-name' }, item.name),
                 isDirty(item) ? h('span', { className: 'dide-dirty-dot' }) : null,
                 h(
@@ -3124,7 +3427,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dide-tabs-actions' },
-            tab && tab.kind !== 'binary'
+            tab && isTextTab(tab)
               ? h(
                   'button',
                   {
@@ -3136,7 +3439,7 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: tab.mode === 'edit' ? 'eye' : 'edit' }),
                 )
               : null,
-            tab
+            tab && isTextTab(tab)
               ? h(
                   'button',
                   {
@@ -3148,7 +3451,7 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: 'search' }),
                 )
               : null,
-            tab && tab.kind !== 'binary' && !tab.truncated
+            tab && isTextTab(tab) && !tab.truncated
               ? h(
                   'button',
                   {
@@ -3164,6 +3467,8 @@ window.__ModuleLoader__.load({
         ),
         findBar,
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
+        tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
+        tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -3176,7 +3481,7 @@ window.__ModuleLoader__.load({
         tab && tab.kind !== 'image' && tab.kind === 'markdown' && tab.mode === 'preview'
           ? h('div', { className: 'dide-md' }, renderMarkdown(tab.text))
           : null,
-        tab && tab.kind !== 'image' && !(tab.kind === 'markdown' && tab.mode === 'preview')
+        tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
           ? tab.mode === 'preview'
             ? h(
                 'div',
@@ -3999,22 +4304,34 @@ window.__ModuleLoader__.load({
       const undo = useStore(undoStore)
       const tab = editor.tabs.find((item) => item.path === editor.active) || null
       const text = tab ? tab.text || '' : ''
-      const info = tab
-        ? {
-            left: [
-              t('status.caret', { line: caret.line, col: caret.col }),
-              t('status.lines', { count: countLines(text) }),
-              t('status.chars', { count: text.length }),
-              caret.sel ? t('status.selected', { value: caret.sel }) : '',
-            ].filter(Boolean),
-            right: [
-              tab.kind === 'image' ? t('status.image') : langName(tab.path),
-              tab.kind === 'image' ? Math.round((tab.size || 0) / 1024) + ' KB' : 'UTF-8',
-              t('status.indent'),
-              build.rev ? 'rev ' + build.rev : '',
-            ].filter(Boolean),
-          }
-        : { left: [t('tab.noFile')], right: build.rev ? ['rev ' + build.rev] : [] }
+      // Only a text tab has a caret and a character count; a document tab
+      // reports what it is and how big it is instead of "共 0 行".
+      const info = !tab
+        ? { left: [t('tab.noFile')], right: build.rev ? ['rev ' + build.rev] : [] }
+        : isTextTab(tab)
+          ? {
+              left: [
+                t('status.caret', { line: caret.line, col: caret.col }),
+                t('status.lines', { count: countLines(text) }),
+                t('status.chars', { count: text.length }),
+                caret.sel ? t('status.selected', { value: caret.sel }) : '',
+              ].filter(Boolean),
+              right: [langName(tab.path), 'UTF-8', t('status.indent'), build.rev ? 'rev ' + build.rev : ''].filter(Boolean),
+            }
+          : {
+              left: [tab.name],
+              right: [
+                tab.kind === 'image'
+                  ? t('status.image')
+                  : tab.kind === 'pdf'
+                    ? 'PDF'
+                    : tab.kind === 'docx'
+                      ? 'DOCX'
+                      : t('status.binary'),
+                Math.round((tab.size || tab.bytes || 0) / 1024) + ' KB',
+                build.rev ? 'rev ' + build.rev : '',
+              ].filter(Boolean),
+            }
       // State that matters at a glance, as coloured chips instead of faint text.
       const badges = tab
         ? [
@@ -4469,8 +4786,11 @@ window.__ModuleLoader__.load({
             return
           }
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-            event.preventDefault()
-            findStore.set({ open: true })
+            // A PDF or a Word tab has no editable text to search.
+            if (isTextTab(activeTab())) {
+              event.preventDefault()
+              findStore.set({ open: true })
+            }
           }
           if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
             event.preventDefault()
@@ -4862,6 +5182,27 @@ window.__ModuleLoader__.load({
 .dide-binary svg{width:26px;height:26px;opacity:.6}
 .dide-binary-title{font-size:13px;color:var(--dide-label-2)}
 .dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
+/* PDF: the renderer's own viewer fills the pane; the frame is only a substrate. */
+.dide-pdf{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dide-surface-2)}
+.dide-pdf-frame{flex:1;min-height:0;width:100%;border:none;background:var(--dide-surface-2);color-scheme:light}
+/* Word: read-only rendering of the blocks the Host extracted. */
+.dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
+.dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}
+.dide-docx-block{margin:0 0 10px;white-space:pre-wrap;word-break:break-word}
+.dide-docx-title{margin:0 0 14px;font-size:1.9em;font-weight:700;line-height:1.3}
+.dide-docx-subtitle{margin:-6px 0 16px;font-size:1.05em;color:var(--dide-label-2)}
+.dide-docx-h1{margin:24px 0 10px;font-size:1.55em;font-weight:650;line-height:1.35}
+.dide-docx-h2{margin:20px 0 9px;font-size:1.32em;font-weight:650;line-height:1.35}
+.dide-docx-h3{margin:18px 0 8px;font-size:1.16em;font-weight:650}
+.dide-docx-h4{margin:16px 0 7px;font-size:1.04em;font-weight:650}
+.dide-docx-h5,.dide-docx-h6{margin:14px 0 6px;font-size:1em;font-weight:650;color:var(--dide-label-2)}
+.dide-docx-li{padding-left:18px;text-indent:-12px}
+.dide-docx-bullet{margin-right:6px;color:var(--dide-label-3)}
+.dide-docx-table{border-collapse:collapse;margin:12px 0;font-size:12.5px;line-height:1.6}
+.dide-docx-table td{border:1px solid var(--dide-border);padding:5px 9px;vertical-align:top;min-width:56px}
+.dide-docx-table td > .dide-docx-block:last-child{margin-bottom:0}
+.dide-docx-note{margin:22px 0 0;padding-top:10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
 .dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
 .dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}
 .dide-md h1{font-size:1.55em;border-bottom:1px solid var(--dide-border);padding-bottom:6px}

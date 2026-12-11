@@ -1,5 +1,35 @@
 # 版本变更
 
+## 0.7.0 · 2026-12-11
+
+新增两类文档预览。**Host 半新增 `/docx` 端点，需要重启 DSH 才生效**；客户端改完点「重载」即可。
+
+### PDF（内联查看）
+
+- `.pdf` 走 `/raw`（`application/pdf`，上限 24MB），用 `<iframe>` 交给浏览器自带阅读器：翻页、缩放、缩略图、文档内搜索都是它的，插件不解析 PDF 字节。
+- 标签用独立的 PDF 图标；状态栏显示 `文件名 · PDF · 大小`。
+- URL 带版本号并作为 iframe 的 key，磁盘上改动后重新打开会自动换新内容，而不是留着旧字节。
+
+### Word（`.docx` 只读预览）
+
+- 宿主新增 `GET /docx`：手写 ZIP 目录遍历（只接受 stored / deflate，inflate 带 `maxOutputLength` 兜住 zip bomb），取出 `word/document.xml` 后交给一个无依赖的流式解析器，返回块模型给前端。
+- 解析覆盖：段落、`Title`/`Subtitle`/`Heading1-9`、`w:jc` 对齐、`w:numPr` 与 `List Bullet`/`List Number` 样式、粗体/斜体/下划线/删除线/上下标、`w:tab`/`w:br`、表格（含 `gridSpan` 合并列）、单元格内嵌套表格、图片计数。
+- 客户端 `DocxView` 只读渲染；图片只计数不显示、超长文档截断时，文末会给出说明。
+- `.doc`/`.rtf`/`.odt` 仍是二进制提示，文案点明只有 `.docx` 可预览。
+- 上限：docx 文件 32MB、解压出的 XML 24MB、最多 4000 个块 / 2MB 文本，超出标记 `truncated`。
+
+### 标签与状态栏
+
+- 标签图标按类型区分（图片 / Markdown / PDF / Word / 文本）。
+- 非文本标签只留「关闭」：编辑/预览切换、文件内查找、保存按钮在这些标签上隐藏（此前的条件放过了 `binary`，会在空标签上渲染一个空白编辑器）。
+- 状态栏对非文本标签显示「文件名 · 类型 · 大小」，不再出现「共 0 行」。
+- 外部改动监听扩到 PDF / Word：版本变了就重取（PDF 换 URL，Word 重解析），有未保存内容的提示逻辑不变。
+
+### 测试
+
+- Host 回归 75 → 89 项：真实 ZIP 结构、deflate 文档、Title/Heading 映射、加粗/对齐/列表、表格行列、非 ZIP 的 `.docx`、越界路径拒绝、`/raw` 的 `application/pdf` 与 octet-stream 回退。
+- 用 python-docx 生成的真实文档做过端到端核对（标题、样式、加粗斜体下划线、两种列表、3×3 表格、居中、图片计数）。
+
 ## 0.6.0 · 2026-12-10
 
 处理 0.5.0 留下的四条结构性欠账。**Host 半有协议变更（`/remove` 下线），需要重启 DSH**；`client.js` 现在是构建产物。
