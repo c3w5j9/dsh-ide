@@ -393,8 +393,13 @@
       }, [tab && tab.path])
 
       // Everything derived from the file text is computed once per text change, and
-      // cached per file: switching back to an unedited tab reuses its split.
-      const doc = React.useMemo(() => buildDocument(tab), [tab ? tab.text : '', tab ? tab.path : ''])
+      // cached per file: switching back to an unedited tab reuses its split. The
+      // plain toggle is part of the key - without it the memo returned the old
+      // document and the switch did nothing.
+      const doc = React.useMemo(
+        () => buildDocument(tab),
+        [tab ? tab.text : '', tab ? tab.path : '', tab ? Boolean(tab.plain) : false],
+      )
       const lines = doc.rows
       const plainMode = doc.plainMode
       const lineCount = doc.lineCount
