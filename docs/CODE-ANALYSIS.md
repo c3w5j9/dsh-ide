@@ -1664,3 +1664,42 @@ xterm.js 有一条对口的已知缺陷（[#494](https://github.com/xtermjs/xter
 - 其余颜色给一套明亮饱和的值（红 `#ff7b72`、绿 `#7ee787`、蓝 `#82aaff`、青 `#79e0ea`、品红 `#d2a8ff`），保证在深色背景上对比够。
 - `cursor` 从「跟随前景色」改成应用 brand 色：块状光标本身就是一块底色，和文字同色时几乎看不出来。
 - `minimumContrastRatio: 4.5`：xterm 会把低于该比值的颜色自动提亮到可读。这比维护「深色/浅色两套板」省事，也更贴近「清晰明亮」这个诉求本来的意思。
+
+### 27.9 0.20.0：终端样式表独立成节，以及「文本在、规则不在」这类事故
+
+0.19.5 修完编辑器空白之后，终端反而起不来了：抽屉只剩一行没样式的文字，读数永远停在 `正在启动终端…`。三个现象串起来看是一条链，而起点是一个**追加锚点**。
+
+**故障链**
+
+1. 0.19.5 把 14 条 `.dide-term*` 规则追加到 `28-css.js` 末尾，锚点是一段 `.dide-banner-btn{ … }` 的**中途**。于是排版成：
+
+   ```css
+   .dide-banner-btn{padding:2px 8px;…;background:transparent;
+
+   /* ---- terminal drawer ---- */
+   .dide-term{flex:none;…}
+   .dide-term-grip{…}
+   …
+     color:inherit;font-family:inherit;font-size:11.5px;cursor:pointer}
+   ```
+
+2. 按 CSS 语法（css-syntax「consume a declaration」），声明列表里遇到 `{` 属于非法声明，解析器会**把后续的组件值一路吃到一个顶层 `;` 或块结束的 `}`**。这段文本里所有顶层 `;` 都在大括号内部，直到原规则尾巴的 `color:inherit;` 才出现第一个 —— 所以**整块终端规则被当成一条非法声明丢弃**，`.dide-banner-btn` 也在那里闭合。
+3. 结果：`.dide-term` 的 `display:flex` 没了 → `body`（空内容）高度为 0；`spawn()` 里「等盒子有尺寸再 `term.open()`」（27.7 为绕开 xterm#494 加的）因此永远等下去 → `sessions` 是空的 → `note()` 落到 `t('term.starting')`。
+
+**为什么自检没抓住**：当时的核对是「类集合差集」——对产物做 `.dide-term` 文本检索，21 处选择器全在。文本在，规则不在。**对 CSS 做存在性检索，等于没检。**
+
+**这次的收口**
+
+| 层面 | 做法 |
+| --- | --- |
+| 结构 | 样式表按**所有关系**切分：编辑器的 `CSS` 留在 28，终端的 `TERM_CSS` 独立成 `27a-term-css`。`28-css.js` 回到 0.16.3 基线逐字节相同，两张表由两次 `injectXxxCss` 分别安装、分别持有 disposer |
+| 语义 | 抽屉的尺寸来源只有一处：`.dide-term` 的**行内** height（来自 store）+ 父级 flex 列。`body` 的 `flex:1` 与 `min-height:0` 由终端自己的表保证，`min-height:96px` 保证盒子存在。任何一条编辑器的布局规则都影响不到它 |
+| 降级 | 每个 `var(--dide-*)` 带字面兜底：`--dide-*` 是编辑器表定义的，若那张表被还原/改名，终端仍按深色正确排版，而不是全部退回浏览器默认 |
+| 自愈 | 尺寸门限**有界**（60 帧 ≈ 1s）；仍无尺寸则 `term.noBox` → 抽屉用文字说明「容器没有高度，点新建重试」；`ResizeObserver` 观察到尺寸出现时自动重来 |
+| 检测 | `scripts/smoke.cjs` 的 `css structure` 用例改成**语法级**：注释与字符串不透明、括号配平、**声明列表内再出现 `{` 即失败**（正是本次形态），并断言两张表互不越界、编辑器 9 个关键类仍在。负向验证过一次：故意插一条嵌套规则，用例报 `a block opens inside the declaration list of …` 并退出 1 |
+
+顺带记下两条与本次无关、但同一类问题的结论：
+
+- 往模板字符串里塞 CSS 时，**注释里也不要写反引号** —— 它会提前结束模板，报的是 `SyntaxError: Unexpected identifier`，与样式无关却同样难认。
+- 「等一个盒子有尺寸」这类门限，**永远要配一个上限和一句人话**。没有上限的等待会把上游的布局故障伪装成「正在加载」。
+

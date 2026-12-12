@@ -510,41 +510,6 @@
 /* ---- banners with actions ---- */
 .dide-banner-warn{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-state-warn-primary,#e6b450)}
 .dide-banner-btn{padding:2px 8px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
-
-/* ---- terminal drawer (pty + vendored xterm) ---- */
-.dide-term{flex:none;display:flex;flex-direction:column;min-height:0;position:relative;
-  border-top:1px solid var(--dide-border);background:transparent}
-.dide-term-grip{position:absolute;left:0;right:0;top:-3px;height:7px;cursor:row-resize;z-index:2}
-.dide-term-grip:hover{background:var(--dide-hover-2)}
-.dide-term-head{display:flex;align-items:center;gap:8px;height:26px;flex:none;padding:0 8px 0 12px;
-  border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2);font-size:11.5px;
-  color:var(--dide-label-3);overflow:hidden;white-space:nowrap}
-.dide-term-title{color:var(--dide-label-2);font-weight:600;letter-spacing:.02em}
-/* One chip per live terminal: click to switch, × ends that shell only. */
-.dide-term-tabs{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden}
-.dide-term-tab{display:flex;align-items:center;gap:2px;height:19px;padding:0 2px 0 7px;border-radius:5px;
-  border:1px solid transparent;color:var(--dide-label-3);cursor:pointer;max-width:150px}
-.dide-term-tab:hover{background:var(--dide-hover)}
-.dide-term-tab.is-active{border-color:var(--dide-border);background:var(--dide-surface);color:var(--dide-label)}
-.dide-term-tab-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dide-term-tab-close{flex:none;width:14px;height:14px;line-height:12px;padding:0;border:none;border-radius:4px;
-  background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}
-.dide-term-tab-close:hover{background:var(--dide-hover-2);opacity:1}
-.dide-term-note{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dide-label-3)}
-/* Bytes received and the pty grid: a black window with "0K" here means nothing
-   arrived, while "12K" means the renderer is the problem. */
-.dide-term-diag{flex:none;color:var(--dide-label-3);opacity:.75;font-variant-numeric:tabular-nums}
-.dide-term-spacer{margin-left:auto}
-.dide-term-btn{flex:none;height:20px;padding:0 8px;border-radius:5px;border:1px solid transparent;
-  background:transparent;color:var(--dide-label-2);font:inherit;font-size:11.5px;cursor:pointer}
-.dide-term-btn:hover{background:var(--dide-hover);border-color:var(--dide-border)}
-/* xterm measures this box; padding here would make every fit one cell off. */
-.dide-term-body{flex:1;min-height:0;overflow:hidden;position:relative;padding:4px 0 0 6px}
-/* One host per live terminal, stacked: the inactive ones are display:none, so a
-   hidden shell keeps its process without occupying the box. */
-.dide-term-host{position:absolute;inset:4px 0 0 6px}
-.dide-term-host .xterm{height:100%}
-.dide-term-host .xterm-viewport{background:transparent!important;scrollbar-width:thin}
   color:inherit;font-family:inherit;font-size:11.5px;cursor:pointer}
 .dide-banner-btn:hover{background:var(--dide-hover)}
 `

@@ -32,6 +32,9 @@
       // One entry per live terminal: { id, title, phase, detail }.
       sessions: [],
       activeId: null,
+      // True when the drawer's body never got a box to render into. Not a terminal
+      // failure and not something the pty can fix, so it is reported in words.
+      noBox: false,
     })
 
     function persistTermState() {
@@ -330,14 +333,24 @@
       const spawn = React.useCallback(() => {
         // xterm measures its cell from the container when it opens; a box that has
         // no size yet would poison that measurement for good (xterm.js#494). Wait
-        // for a laid-out drawer instead.
-        const attempt = () => {
+        // for a laid-out drawer instead - but never forever: a box that stays empty
+        // means something upstream ate the drawer's layout (a broken stylesheet did
+        // exactly that once), and an eternal "正在启动终端…" would hide it. After a
+        // second the drawer says what it is waiting for, and any later size change
+        // retries on its own.
+        const DEADLINE = 60
+        const attempt = (frames) => {
           const body = bodyRef.current
           if (!body) return
           if (!body.offsetWidth || !body.offsetHeight) {
-            window.requestAnimationFrame(attempt)
+            if (frames >= DEADLINE) {
+              termStore.set({ noBox: true })
+              return
+            }
+            window.requestAnimationFrame(() => attempt(frames + 1))
             return
           }
+          if (termStore.get().noBox) termStore.set({ noBox: false })
           const id = 't' + (++terminalSeq).toString(36)
           const host = document.createElement('div')
           host.className = 'dide-term-host'
@@ -358,7 +371,7 @@
           activate(id)
           void session.start(uiStore.get().root || '')
         }
-        attempt()
+        attempt(0)
       }, [activate])
 
       const closeOne = React.useCallback((id) => {
@@ -425,11 +438,20 @@
         if (!term.open || !body || typeof window.ResizeObserver !== 'function') return undefined
         const observer = new window.ResizeObserver(() => {
           const entry = liveRef.current.get(termStore.get().activeId)
-          if (entry) entry.session.resize()
+          if (entry) {
+            entry.session.resize()
+            return
+          }
+          // No session yet and the box just gained a size: the reason for waiting is
+          // gone, so start the shell without another click.
+          if (termStore.get().noBox && body.offsetWidth && body.offsetHeight) {
+            termStore.set({ noBox: false })
+            spawn()
+          }
         })
         observer.observe(body)
         return () => observer.disconnect()
-      }, [term.open])
+      }, [term.open, spawn])
 
       const active = term.sessions.find((row) => row.id === term.activeId)
 
@@ -456,6 +478,7 @@
 
       const note = () => {
         if (term.loadError) return t('term.failed', { error: String(term.loadError) })
+        if (term.noBox) return t('term.noBox')
         if (!active) return t('term.starting')
         if (active.phase === 'failed') return t('term.failed', { error: String(active.detail || '') })
         if (active.phase === 'exited') return t('term.exited')

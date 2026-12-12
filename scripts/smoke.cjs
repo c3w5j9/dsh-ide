@@ -160,6 +160,146 @@ if (wiringWrong.length) {
   for (const row of wiringWrong) console.log('  missing: ' + row[0])
   process.exit(1)
 }
+
+// --- stylesheet structure ------------------------------------------------
+// Two sheets ship from two files: the editor's (`CSS`, section 28) and the
+// terminal drawer's (`TERM_CSS`, section 27a). They are checked by parsing, not by
+// grepping: a whole block of rules once landed inside `.dide-banner-btn{ … }` and
+// every selector still existed as text while the browser discarded the rules as one
+// invalid declaration. Selector-presence greps pass on that. A brace walk does not.
+function sheetOf(name) {
+  const head = 'const ' + name + ' = `\n'
+  const at = code.indexOf(head)
+  if (at < 0) return null
+  const start = at + head.length
+  const end = code.indexOf('\n`\n', start)
+  return end < 0 ? null : code.slice(start, end)
+}
+
+// Walks the sheet the way a CSS parser does: strings and comments are opaque, and a
+// `{` seen while a declaration list is open means a rule got nested into a rule.
+function scanSheet(label, text) {
+  const problems = []
+  const rules = []
+  let depth = 0
+  let buffer = ''
+  let quote = null
+  let comment = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    const next = text[i + 1]
+    if (comment) {
+      if (ch === '*' && next === '/') {
+        comment = false
+        i += 1
+      }
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      comment = true
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) rules.push(buffer.trim().replace(/\s+/g, ' '))
+      else problems.push(`${label}: a block opens inside the declaration list of "${buffer.trim().split(/[;\n]/).pop().trim()}"`)
+      buffer = ''
+      depth += 1
+      continue
+    }
+    if (ch === '}') {
+      depth -= 1
+      if (depth < 0) {
+        problems.push(`${label}: unmatched "}"`)
+        depth = 0
+      }
+      buffer = ''
+      continue
+    }
+    buffer += ch
+  }
+  if (depth !== 0) problems.push(`${label}: ${depth} unclosed block(s)`)
+  return { rules, problems }
+}
+
+const sheets = [
+  { label: '28-css', text: sheetOf('CSS'), must: [] },
+  {
+    label: '27a-term-css',
+    text: sheetOf('TERM_CSS'),
+    // Every rule the drawer's DOM relies on: header layout, the scrollable body it
+    // measures, and one host per live shell.
+    must: [
+      '.dide-term',
+      '.dide-term-grip',
+      '.dide-term-head',
+      '.dide-term-title',
+      '.dide-term-tabs',
+      '.dide-term-tab',
+      '.dide-term-tab-label',
+      '.dide-term-tab-close',
+      '.dide-term-note',
+      '.dide-term-diag',
+      '.dide-term-spacer',
+      '.dide-term-btn',
+      '.dide-term-body',
+      '.dide-term-host',
+    ],
+  },
+]
+// Names the editor and the previews need to render at all; the terminal rebuild once
+// deleted them because a cleanup anchor matched too much.
+const editorMust = [
+  '.dide-code',
+  '.dide-textarea',
+  '.dide-gutter',
+  '.dide-minimap',
+  '.dide-vscroll',
+  '.dide-image-wrap',
+  '.dide-pdf',
+  '.dide-docx',
+  '.dide-welcome',
+]
+const cssProblems = []
+for (const sheet of sheets) {
+  if (!sheet.text) {
+    cssProblems.push(`${sheet.label}: stylesheet not found in the bundle`)
+    continue
+  }
+  const { rules, problems } = scanSheet(sheet.label, sheet.text)
+  cssProblems.push(...problems)
+  for (const selector of sheet.must) {
+    if (!rules.some((rule) => rule.split(/[,\s>+~]/).includes(selector) || rule.startsWith(selector + '{') || rule.startsWith(selector + ' '))) {
+      cssProblems.push(`${sheet.label}: no top-level rule for ${selector}`)
+    }
+  }
+  if (sheet.label === '28-css') {
+    for (const selector of editorMust) {
+      if (!rules.some((rule) => rule.split(/[,\s>+~:]/).includes(selector))) cssProblems.push(`${sheet.label}: missing ${selector}`)
+    }
+    // Decoupling guard: the terminal drawer's rules live in their own sheet only.
+    if (sheet.text.includes('dide-term')) cssProblems.push(`${sheet.label}: terminal rules leaked back into the editor sheet`)
+  } else {
+    const foreign = rules.filter((rule) => !rule.startsWith('.dide-term'))
+    if (foreign.length) cssProblems.push(`${sheet.label}: unrelated rules in the terminal sheet: ${foreign.slice(0, 3).join(' | ')}`)
+    if (/dide-(code|textarea|gutter|welcome|tree|minimap)/.test(sheet.text)) {
+      cssProblems.push(`${sheet.label}: editor rules leaked into the terminal sheet`)
+    }
+  }
+}
+console.log('css structure  =', sheets.length, 'sheets', cssProblems.length ? 'FAILED' : 'ok')
+if (cssProblems.length) {
+  for (const problem of cssProblems.slice(0, 12)) console.log('  ' + problem)
+  process.exit(1)
+}
 // --- i18n table sanity ---------------------------------------------------
 // Every t('key') the bundle calls has to exist in both languages, and the two
 // tables have to stay key-aligned, otherwise a missing entry renders as a raw

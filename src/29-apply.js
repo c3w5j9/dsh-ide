@@ -16,6 +16,18 @@
           if (typeof disposeCss === 'function') ctx.effect(() => disposeCss)
           report('css-ok')
 
+          // The terminal drawer ships its own sheet from 27a-term-css: editor fixes
+          // and terminal fixes never edit the same file again. A throw here must not
+          // take the whole IDE down with it, and the failure has to be visible in the
+          // probe log, so the stage name is one `report` always keeps.
+          try {
+            const disposeTermCss = injectTermCss(ctx)
+            if (typeof disposeTermCss === 'function') ctx.effect(() => disposeTermCss)
+            report('term-css-ok')
+          } catch (error) {
+            report('term-css-failed', error)
+          }
+
           ctx.slots.inject('shell.overlay', () =>
             ctx.slots.register({ name: 'shell.overlay', id: 'dsh-ide-shell', order: 20 }, guard(IdeShell)),
           )
