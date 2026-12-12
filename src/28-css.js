@@ -257,41 +257,137 @@
 .dide-status-spacer{flex:1}
 .dide-status-sep{color:var(--dide-border-2);user-select:none}
 .dide-status-strong{color:var(--dide-label-2)}
-/* Terminal drawer: this plugin's own pty, rendered by a vendored xterm. The box
-   only sizes it; colours come from the emulator's own theme. */
-.dide-term{flex:none;display:flex;flex-direction:column;min-height:0;position:relative;
-  border-top:1px solid var(--dide-border);background:transparent}
-.dide-term-grip{position:absolute;left:0;right:0;top:-3px;height:7px;cursor:row-resize;z-index:2}
-.dide-term-grip:hover{background:var(--dide-hover-2)}
-.dide-term-head{display:flex;align-items:center;gap:8px;height:26px;flex:none;padding:0 8px 0 12px;
-  border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2);font-size:11.5px;
-  color:var(--dide-label-3);overflow:hidden;white-space:nowrap}
-.dide-term-title{color:var(--dide-label-2);font-weight:600;letter-spacing:.02em}
-/* One chip per live terminal: click to switch, × ends that shell only. */
-.dide-term-tabs{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden}
-.dide-term-tab{display:flex;align-items:center;gap:2px;height:19px;padding:0 2px 0 7px;border-radius:5px;
-  border:1px solid transparent;color:var(--dide-label-3);cursor:pointer;max-width:150px}
-.dide-term-tab:hover{background:var(--dide-hover)}
-.dide-term-tab.is-active{border-color:var(--dide-border);background:var(--dide-surface);color:var(--dide-label)}
-.dide-term-tab-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dide-term-tab-close{flex:none;width:14px;height:14px;line-height:12px;padding:0;border:none;border-radius:4px;
-  background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}
-.dide-term-tab-close:hover{background:var(--dide-hover-2);opacity:1}
-.dide-term-note{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dide-label-3)}
-/* Bytes received and the pty grid: a black window with "0K" here means nothing
-   arrived, while "12K" means the renderer is the problem. */
-.dide-term-diag{flex:none;color:var(--dide-label-3);opacity:.75;font-variant-numeric:tabular-nums}
-.dide-term-spacer{margin-left:auto}
-.dide-term-btn{flex:none;height:20px;padding:0 8px;border-radius:5px;border:1px solid transparent;
-  background:transparent;color:var(--dide-label-2);font:inherit;font-size:11.5px;cursor:pointer}
-.dide-term-btn:hover{background:var(--dide-hover);border-color:var(--dide-border)}
-/* xterm measures this box; padding here would make every fit one cell off. */
-.dide-term-body{flex:1;min-height:0;overflow:hidden;position:relative;padding:4px 0 0 6px}
-/* One host per live terminal, stacked: the inactive ones are display:none, so a
-   hidden shell keeps its process without occupying the box. */
-.dide-term-host{position:absolute;inset:4px 0 0 6px}
-.dide-term-host .xterm{height:100%}
-.dide-term-host .xterm-viewport{background:transparent!important;scrollbar-width:thin}
+.dide-status-msg{color:var(--dide-label-3);overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.dide-undo{flex:none;height:18px;padding:0 7px;border:1px solid var(--dide-border,#3a3a3a);border-radius:5px;background:transparent;color:var(--dide-label-2);font-size:11px;cursor:pointer}
+.dide-undo:hover{background:var(--dide-hover);color:var(--dide-label)}
+/* Transparent on purpose: the minimap and the scrollbar share the editor's own
+   background, so no plate tint and no divider between them - the two strips read
+   as one continuous rail, and only their contents (glyphs, box, thumb) show. */
+.dide-minimap{flex:none;width:56px;order:2;position:relative;overflow:hidden;cursor:pointer;touch-action:none;align-self:flex-start;
+  border-left:1px solid var(--dide-rail-line);
+  background:transparent;
+  transition:border-color .2s ease,opacity .5s ease}
+.dide-minimap.is-dim{opacity:.55}
+.dide-minimap:hover{border-left-color:var(--dide-rail-edge)}
+.dide-minimap-canvas{display:block;width:100%;height:100%;touch-action:none}
+.dide-pane-mid,.dide-edit-wrap{min-width:0;overflow:hidden}
+.dide-pane-mid{overflow:visible}
+.dide-editor{position:relative;overflow:visible}
+/* The scrollbar is a flex sibling of the code column, not an absolute overlay:
+   it owns its 10px column, so the rail hugs the pane divider instead of drawing
+   over it, and it reuses the minimap's palette down to the same pixels. */
+.dide-vscroll{position:relative;flex:none;order:3;align-self:stretch;width:10px;
+  background:transparent;border:none;cursor:pointer;touch-action:none;overflow:hidden;
+  /* Quiet until the content actually moves: fade in on scroll, fade out 2.6s
+     after the last tick so both panes behave the same way. */
+  opacity:0;pointer-events:none;transition:opacity .45s ease}
+.dide-vscroll.is-live{opacity:1;pointer-events:auto}
+.dide-vscroll-thumb{position:absolute;left:1px;right:1px;border-radius:4px;
+  background:var(--dide-rail-fill);border:1px solid var(--dide-rail-edge);
+  transition:background .15s ease,border-color .15s ease,opacity .2s ease}
+.dide-vscroll.is-live .dide-vscroll-thumb,.dide-vscroll:hover .dide-vscroll-thumb{
+  background:var(--dide-rail-fill-live);border-color:var(--dide-rail-edge-live)}
+/* The divider hairline sits on the mid pane's edge, so the scrollbar rail ends
+   where the line begins instead of leaving a 3px gap. */
+.dide-resizer-right .dide-resizer-grip{margin:0 auto 0 0}
+.dide-textarea{scrollbar-width:none}
+.dide-textarea::-webkit-scrollbar{width:0;height:0}
+.dide-image-wrap{flex:1;min-height:0;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;
+  background-image:
+    linear-gradient(45deg,var(--dide-check) 25%,transparent 25%,transparent 75%,var(--dide-check) 75%),
+    linear-gradient(45deg,var(--dide-check) 25%,transparent 25%,transparent 75%,var(--dide-check) 75%);
+  background-size:22px 22px;
+  background-position:var(--pan-x,0px) var(--pan-y,0px),calc(var(--pan-x,0px) + 11px) calc(var(--pan-y,0px) + 11px);
+  background-color:var(--dsw-alias-bg-base,transparent)}
+.dide-image{max-width:100%;max-height:100%;object-fit:contain;image-rendering:auto;user-select:none}
+.dide-image-wrap-zoom{align-items:center;justify-content:center;cursor:grab}
+.dide-image-wrap-zoom:active{cursor:grabbing}
+.dide-zoom-bar{position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:2px;padding:3px 4px;
+  border-radius:8px;border:1px solid var(--dide-border);background:var(--dsw-alias-bg-layer-1);box-shadow:0 4px 14px rgba(0,0,0,.14)}
+.dide-zoom-label{min-width:40px;text-align:center;font-size:11.5px;color:var(--dide-label-2);font-variant-numeric:tabular-nums}
+.dide-zoom-fit{padding:2px 7px;border:none;border-radius:5px;background:transparent;color:var(--dide-label-2);
+  font-family:inherit;font-size:11.5px;cursor:pointer}
+.dide-zoom-fit:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-binary{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  color:var(--dide-label-3);background:var(--dsw-alias-bg-base,transparent)}
+.dide-binary svg{width:26px;height:26px;opacity:.6}
+.dide-binary-title{font-size:13px;color:var(--dide-label-2)}
+.dide-binary-sub{font-size:11.5px;color:var(--dide-label-3)}
+/* PDF: the renderer's own viewer fills the pane. The frame is absolutely
+   positioned so nothing about the parent's layout can shrink it - the viewer
+   measures its viewport from the CSS box at load time and keeps it. */
+.dide-pdf{flex:1 1 auto;min-height:0;min-width:0;position:relative;display:block;background:var(--dide-surface-2)}
+.dide-pdf-frame{position:absolute;inset:0;width:100%;height:100%;border:none;display:block;
+  background:var(--dide-surface-2);color-scheme:light}
+.dide-pdf-bar{z-index:3}
+.dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
+/* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
+/* Word: read-only rendering of the blocks the Host extracted. */
+.dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
+.dide-docx-page{max-width:820px;margin:0 auto;font-size:13.5px;line-height:1.78}
+.dide-docx-block{margin:0 0 10px;white-space:pre-wrap;word-break:break-word}
+.dide-docx-title{margin:0 0 14px;font-size:1.9em;font-weight:700;line-height:1.3}
+.dide-docx-subtitle{margin:-6px 0 16px;font-size:1.05em;color:var(--dide-label-2)}
+.dide-docx-h1{margin:24px 0 10px;font-size:1.55em;font-weight:650;line-height:1.35}
+.dide-docx-h2{margin:20px 0 9px;font-size:1.32em;font-weight:650;line-height:1.35}
+.dide-docx-h3{margin:18px 0 8px;font-size:1.16em;font-weight:650}
+.dide-docx-h4{margin:16px 0 7px;font-size:1.04em;font-weight:650}
+.dide-docx-h5,.dide-docx-h6{margin:14px 0 6px;font-size:1em;font-weight:650;color:var(--dide-label-2)}
+.dide-docx-li{padding-left:18px;text-indent:-12px}
+.dide-docx-bullet{margin-right:6px;color:var(--dide-label-3)}
+.dide-docx-table{border-collapse:collapse;margin:12px 0;font-size:12.5px;line-height:1.6}
+.dide-docx-table td{border:1px solid var(--dide-border);padding:5px 9px;vertical-align:top;min-width:56px}
+.dide-docx-table td > .dide-docx-block:last-child{margin-bottom:0}
+.dide-docx-note{margin:22px 0 0;padding-top:10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
+/* Spreadsheet: sticky row/column headers inside one scroll container, rows
+   virtualised in the renderer. */
+.dide-sheet{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,transparent)}
+.dide-sheet-tabs{flex:none;display:flex;align-items:center;gap:2px;padding:4px 8px;overflow-x:auto;
+  border-bottom:1px solid var(--dide-border);scrollbar-width:none}
+.dide-sheet-tabs::-webkit-scrollbar{height:0}
+.dide-sheet-tab{flex:none;padding:3px 10px;border:1px solid transparent;border-radius:6px;background:transparent;
+  color:var(--dide-label-2);font-family:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.dide-sheet-tab:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-sheet-tab.is-on{border-color:var(--dide-border);background:var(--dide-surface-2);color:var(--dide-label)}
+.dide-sheet-wrap{flex:1;min-height:0;overflow:auto}
+.dide-sheet-table{border-collapse:separate;border-spacing:0;table-layout:fixed;
+  font-size:12.5px;line-height:1;color:var(--dide-label)}
+.dide-sheet-table th,.dide-sheet-table td{height:24px;box-sizing:border-box;padding:0 8px;
+  border-right:1px solid var(--dide-border);border-bottom:1px solid var(--dide-border);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dide-sheet-table thead th{position:sticky;top:0;z-index:2;height:26px;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:500;text-align:center}
+.dide-sheet-table tbody th{position:sticky;left:0;z-index:1;background:var(--dide-surface-2);
+  color:var(--dide-label-3);font-weight:400;text-align:right;font-variant-numeric:tabular-nums}
+.dide-sheet-table .dide-sheet-corner{position:sticky;left:0;top:0;z-index:3;background:var(--dide-surface-2)}
+.dide-sheet-num{font-variant-numeric:tabular-nums}
+.dide-sheet-err{color:#e5484d}
+.dide-sheet-note{flex:none;padding:6px 10px;border-top:1px solid var(--dide-border);
+  font-size:11.5px;color:var(--dide-label-3)}
+.dide-md{flex:1;min-height:0;overflow:auto;padding:10px 20px 40px;font-size:13px;line-height:1.72;color:var(--dide-label)}
+.dide-md h1,.dide-md h2,.dide-md h3,.dide-md h4,.dide-md h5,.dide-md h6{margin:18px 0 8px;line-height:1.3;font-weight:600}
+.dide-md h1{font-size:1.55em;border-bottom:1px solid var(--dide-border);padding-bottom:6px}
+.dide-md h2{font-size:1.3em;border-bottom:1px solid var(--dide-border);padding-bottom:4px}
+.dide-md h3{font-size:1.12em}.dide-md h4{font-size:1em}
+.dide-md p{margin:8px 0}
+.dide-md ul,.dide-md ol{margin:8px 0;padding-left:22px}
+.dide-md li{margin:3px 0}
+.dide-md blockquote{margin:10px 0;padding:2px 12px;border-left:3px solid var(--dide-border-2);color:var(--dide-label-2)}
+.dide-md hr{border:none;border-top:1px solid var(--dide-border);margin:16px 0}
+.dide-md code{padding:1px 5px;border-radius:4px;background:var(--dide-hover);
+  font-family:var(--dide-mono);font-size:.92em}
+.dide-md pre{margin:10px 0;padding:10px 12px;border-radius:6px;overflow:auto;background:var(--dide-surface-2);
+  border:1px solid var(--dide-border);font-family:var(--dide-mono);
+  font-size:11.5px;line-height:1.6;white-space:pre}
+.dide-md pre code{padding:0;background:transparent;font-size:inherit}
+.dide-md a{color:var(--dide-accent);text-decoration:none}
+.dide-md a:hover{text-decoration:underline}
+.dide-md table{border-collapse:collapse;margin:10px 0;font-size:12px}
+.dide-md th,.dide-md td{border:1px solid var(--dide-border);padding:5px 10px;text-align:left}
+.dide-md th{background:var(--dide-surface-2);font-weight:600}
+.dide-empty{padding:12px;color:var(--dide-label-3);font-size:12px}
+/* First screen of a workspace. */
 .dide-welcome{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;justify-content:center;gap:16px;
   padding:36px 44px;color:var(--dide-label-2)}
 .dide-welcome-head{display:flex;flex-direction:column;gap:3px}
@@ -414,6 +510,41 @@
 /* ---- banners with actions ---- */
 .dide-banner-warn{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-state-warn-primary,#e6b450)}
 .dide-banner-btn{padding:2px 8px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
+
+/* ---- terminal drawer (pty + vendored xterm) ---- */
+.dide-term{flex:none;display:flex;flex-direction:column;min-height:0;position:relative;
+  border-top:1px solid var(--dide-border);background:transparent}
+.dide-term-grip{position:absolute;left:0;right:0;top:-3px;height:7px;cursor:row-resize;z-index:2}
+.dide-term-grip:hover{background:var(--dide-hover-2)}
+.dide-term-head{display:flex;align-items:center;gap:8px;height:26px;flex:none;padding:0 8px 0 12px;
+  border-bottom:1px solid var(--dide-border);background:var(--dide-surface-2);font-size:11.5px;
+  color:var(--dide-label-3);overflow:hidden;white-space:nowrap}
+.dide-term-title{color:var(--dide-label-2);font-weight:600;letter-spacing:.02em}
+/* One chip per live terminal: click to switch, × ends that shell only. */
+.dide-term-tabs{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden}
+.dide-term-tab{display:flex;align-items:center;gap:2px;height:19px;padding:0 2px 0 7px;border-radius:5px;
+  border:1px solid transparent;color:var(--dide-label-3);cursor:pointer;max-width:150px}
+.dide-term-tab:hover{background:var(--dide-hover)}
+.dide-term-tab.is-active{border-color:var(--dide-border);background:var(--dide-surface);color:var(--dide-label)}
+.dide-term-tab-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dide-term-tab-close{flex:none;width:14px;height:14px;line-height:12px;padding:0;border:none;border-radius:4px;
+  background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}
+.dide-term-tab-close:hover{background:var(--dide-hover-2);opacity:1}
+.dide-term-note{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dide-label-3)}
+/* Bytes received and the pty grid: a black window with "0K" here means nothing
+   arrived, while "12K" means the renderer is the problem. */
+.dide-term-diag{flex:none;color:var(--dide-label-3);opacity:.75;font-variant-numeric:tabular-nums}
+.dide-term-spacer{margin-left:auto}
+.dide-term-btn{flex:none;height:20px;padding:0 8px;border-radius:5px;border:1px solid transparent;
+  background:transparent;color:var(--dide-label-2);font:inherit;font-size:11.5px;cursor:pointer}
+.dide-term-btn:hover{background:var(--dide-hover);border-color:var(--dide-border)}
+/* xterm measures this box; padding here would make every fit one cell off. */
+.dide-term-body{flex:1;min-height:0;overflow:hidden;position:relative;padding:4px 0 0 6px}
+/* One host per live terminal, stacked: the inactive ones are display:none, so a
+   hidden shell keeps its process without occupying the box. */
+.dide-term-host{position:absolute;inset:4px 0 0 6px}
+.dide-term-host .xterm{height:100%}
+.dide-term-host .xterm-viewport{background:transparent!important;scrollbar-width:thin}
   color:inherit;font-family:inherit;font-size:11.5px;cursor:pointer}
 .dide-banner-btn:hover{background:var(--dide-hover)}
 `
