@@ -11,6 +11,7 @@ import { promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
 import { inflateRawSync } from 'node:zlib'
+import { fileURLToPath } from 'node:url'
 
 const LOG_PATH = nodePath.join(tmpdir(), 'dsh-ide-client.log')
 const LOG_MAX_BYTES = 512 * 1024
@@ -1519,8 +1520,89 @@ function currentClientRev(ctx) {
   }
 }
 
-async function handle(ctx, req, res) {
-  if (fenced(req)) {
+// ---------------------------------------------------------------- terminals
+//
+// One real pty per drawer, owned by this Host half and spoken to over two plain
+// HTTP calls: `pty-read` returns base64 output after a byte offset; everything else is
+// a small POST. The pty itself comes from the app's own subprocess service
+// (`ctx.subprocess.spawnTerminal`), so the shell, environment and cleanup follow
+// the same rules as every other spawned process rather than a private copy of
+// node-pty.
+const PTYS = new Map()
+let ptySerial = 0
+
+function terminalService(ctx) {
+  const service = ctx && typeof ctx.get === 'function' ? ctx.get('subprocess') : null
+  return service && typeof service.spawnTerminal === 'function' ? service : null
+}
+
+// pwsh first: the environment default is Windows PowerShell 5.1, and this is the
+// one place the IDE gets to choose.
+async function terminalArgv(service) {
+  const candidates = process.platform === 'win32'
+    ? [['pwsh', ['-NoLogo']], ['powershell', ['-NoLogo']], ['cmd.exe', []]]
+    : [[process.env.SHELL || '/bin/bash', ['-i']], ['bash', ['-i']], ['/bin/sh', []]]
+  for (const [name, args] of candidates) {
+    try {
+      const path = await service.resolveExecutable(name)
+      return { argv: [path, ...args], name: nodePath.basename(path) }
+    } catch {
+      /* not installed; try the next one */
+    }
+  }
+  throw new HttpError(501, 'no shell found for this platform')
+}
+
+async function openPty(ctx, body) {
+  const service = terminalService(ctx)
+  if (!service) throw new HttpError(501, 'this build has no terminal-capable subprocess service')
+  const cwd = await canonicalTarget(text(body.cwd) || process.cwd())
+  const cols = Math.max(20, Math.min(500, Number(body.cols) || 80))
+  const rows = Math.max(5, Math.min(200, Number(body.rows) || 24))
+  const shell = await terminalArgv(service)
+  const handle = await service.spawnTerminal({
+    argv: shell.argv,
+    cwd,
+    cols,
+    rows,
+    terminalType: 'xterm-256color',
+    graceMs: 3000,
+  })
+  const id = 'p' + (++ptySerial).toString(36)
+  const entry = { id, handle, chunks: [], offset: 0, base: 0, closed: false }
+  PTYS.set(id, entry)
+  handle.output.on('data', (chunk) => {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+    entry.chunks.push(bytes)
+    entry.offset += bytes.length
+    // One reader keeps up trivially; a stuck one must not grow this without bound.
+    while (entry.offset - entry.base > 4 * 1024 * 1024 && entry.chunks.length > 1) {
+      entry.base += entry.chunks.shift().length
+    }
+  })
+  const finish = () => {
+    entry.closed = true
+  }
+  handle.done.then(finish, finish)
+  return { id, shell: shell.name, pid: handle.pid }
+}
+
+function ptyById(id) {
+  const entry = PTYS.get(text(id))
+  if (!entry) throw new HttpError(404, 'unknown terminal')
+  return entry
+}
+
+async function closePty(id) {
+  const entry = PTYS.get(text(id))
+  if (!entry) return { closed: true }
+  PTYS.delete(entry.id)
+  entry.closed = true
+  await entry.handle.terminate().catch(() => {})
+  return { closed: true }
+}
+
+async function handle(ctx, req, res) {  if (fenced(req)) {
     send(res, 403, { ok: false, error: 'cross-site request rejected' })
     return
   }
@@ -1547,6 +1629,69 @@ async function handle(ctx, req, res) {
       const sessionId = text(params.get('sessionId') || params.get('sid'))
       const cwd = sessionCwd(ctx, sessionId)
       send(res, 200, { ok: true, cwd: cwd || process.cwd(), sessionId, resolved: Boolean(cwd) })
+      return
+    }
+
+    // ---- terminal drawer: one pty, two verbs, one event stream -----------
+    if (op === 'pty-open') {
+      if (req.method !== 'POST') throw new HttpError(405, 'POST only')
+      const body = await readBody(req).catch(() => ({}))
+      const scope = await resolveScope(ctx, { ...query, ...body })
+      const dir = await canonicalTarget(text(body.cwd) || scope.root)
+      if (!within(scope.root, dir)) throw new HttpError(403, 'outside workspace')
+      send(res, 200, { ok: true, ...(await openPty(ctx, { ...body, cwd: dir })) })
+      return
+    }
+
+    if (op === 'pty-input') {
+      if (req.method !== 'POST') throw new HttpError(405, 'POST only')
+      const body = await readBody(req).catch(() => ({}))
+      const entry = ptyById(body.id)
+      const data = typeof body.data === 'string' ? body.data : ''
+      if (data) await entry.handle.write(data).catch(() => {})
+      send(res, 200, { ok: true })
+      return
+    }
+
+    if (op === 'pty-resize') {
+      if (req.method !== 'POST') throw new HttpError(405, 'POST only')
+      const body = await readBody(req).catch(() => ({}))
+      const entry = ptyById(body.id)
+      const cols = Math.max(20, Math.min(500, Number(body.cols) || 80))
+      const rows = Math.max(5, Math.min(200, Number(body.rows) || 24))
+      await entry.handle.resize(cols, rows).catch(() => {})
+      send(res, 200, { ok: true, cols, rows })
+      return
+    }
+
+    if (op === 'pty-close') {
+      if (req.method !== 'POST') throw new HttpError(405, 'POST only')
+      const body = await readBody(req).catch(() => ({}))
+      send(res, 200, { ok: true, ...(await closePty(body.id)) })
+      return
+    }
+
+    // Output after a byte offset. Ordinary request, no streaming semantics: the
+    // drawer polls this while it is visible and stops when it is hidden.
+    if (op === 'pty-read') {
+      const entry = ptyById(params.get('id'))
+      const requested = Number(params.get('offset')) || 0
+      const from = Math.max(entry.base, requested)
+      let seen = entry.base
+      const parts = []
+      for (const chunk of entry.chunks) {
+        const chunkEnd = seen + chunk.length
+        if (chunkEnd > from) parts.push(chunk.subarray(Math.max(0, from - seen)))
+        seen = chunkEnd
+      }
+      send(res, 200, {
+        ok: true,
+        data: Buffer.concat(parts).toString('base64'),
+        offset: entry.offset,
+        // A caller that fell behind the retained window restarts from its base.
+        lost: requested < entry.base,
+        closed: entry.closed,
+      })
       return
     }
 
@@ -1840,8 +1985,37 @@ export function apply(ctx) {
       path: '/dsh-ide/fs',
       handler: (req, res) => handle(ctx, req, res),
     }
+    // Vendored xterm (MIT, see vendor/xterm/LICENSE) is served from this package
+    // rather than from the app: the drawer renders its own terminal, so it needs a
+    // copy of the emulator that no other plugin owns.
+    const assets = {
+      kind: 'prefix',
+      path: '/dsh-ide/assets',
+      handler: async (req, res) => {
+        const name = nodePath.basename(new URL(req.url ?? '/', 'http://127.0.0.1').pathname)
+        const allowed = {
+          'xterm.js': 'text/javascript; charset=utf-8',
+          'xterm.css': 'text/css; charset=utf-8',
+          'addon-fit.js': 'text/javascript; charset=utf-8',
+        }
+        const type = allowed[name]
+        if (!type) {
+          send(res, 404, { ok: false, error: 'unknown asset' })
+          return
+        }
+        const file = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), 'vendor', 'xterm', name)
+        try {
+          const bytes = await fsp.readFile(file)
+          res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' })
+          res.end(bytes)
+        } catch {
+          send(res, 404, { ok: false, error: 'asset missing on disk' })
+        }
+      },
+    }
     try {
       disposers.push(webServer.register(route))
+      disposers.push(webServer.register(assets))
     } catch (error) {
       ctx.logger?.warn?.(
         `dsh-ide: route registration failed: ${error instanceof Error ? error.message : String(error)}`,

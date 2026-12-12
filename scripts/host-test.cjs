@@ -33,6 +33,10 @@ function makeRes() {
       state.status = status
       state.headers = headers || null
     },
+    // The terminal stream is an event stream: it writes without ending.
+    write(chunk) {
+      if (chunk !== undefined && chunk !== null) state.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+    },
     end(body) {
       if (body !== undefined && body !== null) state.chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(String(body)))
     },
@@ -218,6 +222,36 @@ async function main() {
   // known-root set is cached for a second, and a fresh workspace used to answer
   // "403 outside workspace" until that cache expired.
   const registryRows = [{ id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' }]
+  // A fake terminal provider: spawnTerminal hands back a handle whose output is a
+  // real stream, so the pty routes can be driven end to end without touching the
+  // machine's shells.
+  const ptyLog = { specs: [], writes: [], resizes: [], terminated: 0, lastOutput: null }
+  function makeFakePty() {
+    const output = new Readable({ read() {} })
+    ptyLog.lastOutput = output
+    const done = new Promise(() => {})
+    return {
+      output,
+      handle: {
+        pid: 4242,
+        output,
+        done,
+        write: async (data) => {
+          ptyLog.writes.push(data)
+        },
+        resize: async (cols, rows) => {
+          ptyLog.resizes.push([cols, rows])
+        },
+        inspectForeground: async () => undefined,
+        inspectActivity: async () => ({ state: 'idle', revision: 0 }),
+        signalForeground: async () => 0,
+        terminate: async () => {
+          ptyLog.terminated += 1
+          output.push(null)
+        },
+      },
+    }
+  }
   const services = {
     sessions: {
       get: (id) => (id === 'sess-1' ? { header: { cwd: workspace } } : undefined),
@@ -225,6 +259,13 @@ async function main() {
     },
     workspaceRegistry: {
       list: () => registryRows,
+    },
+    subprocess: {
+      resolveExecutable: async (name) => 'C:\\fake\\' + name + '.exe',
+      spawnTerminal: async (spec) => {
+        ptyLog.specs.push(spec)
+        return makeFakePty().handle
+      },
     },
   }
 
@@ -248,23 +289,43 @@ async function main() {
     logger: { warn() {}, info() {} },
   }
 
+  // The Host registers more than one prefix (file ops and the vendored terminal
+  // assets), so the harness keeps them all and dispatches by longest prefix, the
+  // way the real web server does.
+  const routes = []
   const webServer = {
     register(definition) {
-      route = definition
+      routes.push(definition)
       return () => {
-        route = null
+        const at = routes.indexOf(definition)
+        if (at >= 0) routes.splice(at, 1)
       }
     },
   }
   services.webServer = webServer
   mod.apply(ctx)
-  check('route registered on /dsh-ide/fs', Boolean(route) && route.path === '/dsh-ide/fs')
+  check('route registered on /dsh-ide/fs', routes.some((row) => row.path === '/dsh-ide/fs'))
+  check('terminal assets are served from /dsh-ide/assets', routes.some((row) => row.path === '/dsh-ide/assets'))
+
+  const dispatch = (url) => {
+    const hit = routes
+      .filter((row) => url.startsWith(row.path))
+      .sort((left, right) => right.path.length - left.path.length)[0]
+    return hit || null
+  }
 
   const call = async (op, options) => {
     const opts = options || {}
     const query = new URLSearchParams(opts.query || {}).toString()
+    const url = '/dsh-ide/fs/' + op + (query ? '?' + query : '')
     const res = makeRes()
-    await route.handler(makeReq('/dsh-ide/fs/' + op + (query ? '?' + query : ''), opts), res)
+    const hit = dispatch(url)
+    if (!hit) {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'no route' }))
+    } else {
+      await hit.handler(makeReq(url, opts), res)
+    }
     return { status: res.state.status, body: res.json(), raw: res.text(), headers: res.state.headers }
   }
   const post = (op, body, headers) => call(op, { method: 'POST', body, headers })
@@ -677,6 +738,63 @@ async function main() {
   check('foreign origin is rejected', crossOrigin.status === 403, crossOrigin.raw)
   const sameOrigin = await call('ping', { headers: { origin: 'http://127.0.0.1:57559', host: '127.0.0.1:57559' } })
   check('loopback same-origin request is accepted', sameOrigin.status === 200, sameOrigin.raw)
+
+  // --- terminal drawer --------------------------------------------------
+  // A fake provider stands in for spawnTerminal, so the whole pty path runs here
+  // (allocate, stream, input, resize, close) without starting a real shell.
+  const ptyGet = await call('pty-open', { query: { sid: 'sess-1' } })
+  check('pty-open refuses GET', ptyGet.status === 405, ptyGet.raw)
+  const ptyOutside = await post('pty-open', { sid: 'sess-1', cwd: path.join(base, 'outside') })
+  check('pty-open refuses a directory outside the workspace', ptyOutside.status === 403 || ptyOutside.status === 404, ptyOutside.raw)
+
+  const ptyOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace, cols: 90, rows: 30 })
+  check(
+    'pty-open allocates a terminal in the workspace',
+    ptyOpen.status === 200 && Boolean(ptyOpen.body.id) && ptyLog.specs.length === 1 && ptyLog.specs[0].cwd === workspace,
+    ptyOpen.raw,
+  )
+  check(
+    'the terminal spec carries a shell and the requested size',
+    Boolean(ptyLog.specs[0]) && ptyLog.specs[0].cols === 90 && ptyLog.specs[0].rows === 30
+      && Array.isArray(ptyLog.specs[0].argv) && /pwsh/i.test(String(ptyLog.specs[0].argv[0])),
+    JSON.stringify(ptyLog.specs[0] && ptyLog.specs[0].argv),
+  )
+
+  const ptyId = ptyOpen.body && ptyOpen.body.id
+  // Output produced before the first read has to survive, and the offset has to
+  // advance so the second read returns nothing new.
+  ptyLog.lastOutput.push(Buffer.from('hello-pty'))
+  // The stream delivers on the next tick; let it land before reading.
+  await new Promise((resolve) => setImmediate(resolve))
+  const firstRead = await call('pty-read', { query: { id: ptyId, offset: 0 } })
+  check(
+    'pty-read returns output after an offset',
+    firstRead.status === 200 && firstRead.body.data === Buffer.from('hello-pty').toString('base64'),
+    firstRead.raw,
+  )
+  const secondRead = await call('pty-read', { query: { id: ptyId, offset: firstRead.body.offset } })
+  check(
+    'pty-read advances its offset',
+    secondRead.status === 200 && secondRead.body.data === '' && secondRead.body.offset === firstRead.body.offset,
+    secondRead.raw,
+  )
+
+  const inputRes = await post('pty-input', { id: ptyId, data: 'Get-Date\n' })
+  check('pty-input writes to the terminal', inputRes.status === 200 && ptyLog.writes.join('') === 'Get-Date\n', ptyLog.writes.join(''))
+  const resizeRes = await post('pty-resize', { id: ptyId, cols: 120, rows: 40 })
+  check(
+    'pty-resize forwards the new grid',
+    resizeRes.status === 200 && ptyLog.resizes.length === 1 && ptyLog.resizes[0][0] === 120 && ptyLog.resizes[0][1] === 40,
+    JSON.stringify(ptyLog.resizes),
+  )
+  const closeRes = await post('pty-close', { id: ptyId })
+  check('pty-close terminates the terminal', closeRes.status === 200 && ptyLog.terminated === 1, closeRes.raw)
+  const afterClose = await post('pty-input', { id: ptyId, data: 'x' })
+  check('a closed terminal is gone', afterClose.status === 404, afterClose.raw)
+  const ptyUnknown = await post('pty-input', { id: 'nope', data: 'x' })
+  check('pty-input refuses an unknown terminal', ptyUnknown.status === 404, ptyUnknown.raw)
+  const ptyReadUnknown = await call('pty-read', { query: { id: 'nope' } })
+  check('pty-read refuses an unknown terminal', ptyReadUnknown.status === 404, ptyReadUnknown.raw)
 
   // --- contract: the two halves agree on the op table --------------------
   // A renamed endpoint fails silently in the browser (a 404 the UI reports as a

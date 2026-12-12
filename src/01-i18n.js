@@ -1,5 +1,5 @@
 // @section 01-i18n
-// @needs 
+// @needs clientCtx
     /* ------------------------------------------------------------------ i18n */
 
     // Copy ships inline instead of being fetched: the bundle has no JSON import
@@ -96,6 +96,20 @@
         'keys.find': '文件内查找',
         'keys.reload': '重载客户端',
         'keys.tab': '两格缩进',
+        'keys.terminal': '开关编辑器下面的终端',
+        // Terminal drawer: this plugin's own pty, rendered by a vendored xterm.
+        'term.title': '终端',
+        'term.hint': '显示/隐藏编辑器下面的终端（Ctrl+J）',
+        'term.starting': '正在启动终端…',
+        'term.failed': '终端出错：{error}',
+        'term.resizeHint': '上下拖动调整终端高度',
+        'term.new': '新建',
+        'term.newHint': '再开一个终端，原来那个继续跑',
+        'term.untitled': '终端',
+        'term.exited': '已退出',
+        'term.closeOne': '关闭这个终端',
+        'term.close': '隐藏',
+        'term.closeHint': '关闭这个终端并收起抽屉（Ctrl+J）',
         'picker.title': '选择文件夹',
         'picker.loading': '读取中…',
         'picker.empty': '没有子文件夹',
@@ -278,6 +292,19 @@
         'keys.find': 'Find in file',
         'keys.reload': 'Reload client',
         'keys.tab': 'Two-space indent',
+        'keys.terminal': 'Toggle the terminal under the editor',
+        'term.title': 'Terminal',
+        'term.hint': 'Show or hide the terminal under the editor (Ctrl+J)',
+        'term.starting': 'Starting the terminal…',
+        'term.failed': 'Terminal error: {error}',
+        'term.resizeHint': 'Drag to resize the terminal',
+        'term.new': 'New',
+        'term.newHint': 'Start another terminal; the others keep running',
+        'term.untitled': 'Terminal',
+        'term.exited': 'Exited',
+        'term.closeOne': 'Close this terminal',
+        'term.close': 'Hide',
+        'term.closeHint': 'Close this terminal and collapse the drawer (Ctrl+J)',
         'picker.title': 'Pick a folder',
         'picker.loading': 'Loading…',
         'picker.empty': 'No subfolders',
@@ -375,21 +402,49 @@
 
     // The app renders in the document language; anything unknown falls back to
     // Chinese, which is the source language of this table.
-    const LANG = (() => {
+    //
+    // Resolved on use, not at module evaluation. This bundle is declared
+    // `dsh.client.immediately`, so it lands in the boot bootstrap batch, which
+    // runs before the Vite shell - and before the locale plugin stamps
+    // <html lang> from the saved preference. A snapshot taken here therefore
+    // always reads the static "en" of the shipped index.html, which is how a
+    // page reload used to flip the whole IDE to English while the app itself
+    // stayed Chinese. `documentElement.lang` is only the fallback now: the
+    // locale service is the authority, and reading it late also follows a
+    // language switch without another reload.
+    let langCache = { at: 0, value: 'zh' }
+
+    function activeLang() {
+      const now = Date.now()
+      // A render walks dozens of keys; one service lookup per half second is
+      // enough to follow a language switch.
+      if (now - langCache.at < 500) return langCache.value
+      let raw = ''
       try {
-        const tag = String(
-          (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) ||
-            (typeof navigator !== 'undefined' && navigator.language) ||
-            'zh',
-        ).toLowerCase()
-        return tag.startsWith('en') ? 'en' : 'zh'
+        const locale = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('locale') : null
+        const snapshot = locale && typeof locale.getSnapshot === 'function' ? locale.getSnapshot() : null
+        if (snapshot && typeof snapshot.active === 'string') raw = snapshot.active
       } catch {
-        return 'zh'
+        /* locale service not mounted yet: fall through to the document */
       }
-    })()
+      if (!raw) {
+        try {
+          raw = String(
+            (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) ||
+              (typeof navigator !== 'undefined' && navigator.language) ||
+              'zh',
+          )
+        } catch {
+          raw = 'zh'
+        }
+      }
+      const value = String(raw).toLowerCase().startsWith('en') ? 'en' : 'zh'
+      langCache = { at: now, value }
+      return value
+    }
 
     function t(key, vars) {
-      const table = STRINGS[LANG] || STRINGS.zh
+      const table = STRINGS[activeLang()] || STRINGS.zh
       const value = table[key] !== undefined ? table[key] : STRINGS.zh[key]
       if (value === undefined) return key
       if (!vars) return value

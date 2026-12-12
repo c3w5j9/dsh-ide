@@ -268,6 +268,15 @@
       React.useEffect(() => {
         if (!ui.open) return undefined
         const onKey = (event) => {
+          // Ctrl+J opens a system terminal window in the workspace directory. Alt
+          // is accepted as well because a browser tab spends Ctrl+J on its download
+          // page (the desktop window does not).
+          const combo = event.ctrlKey || event.metaKey
+          if (combo && !event.shiftKey && event.key.toLowerCase() === 'j') {
+            event.preventDefault()
+            toggleTerminal()
+            return
+          }
           // Esc used to close the whole mode, which made an accidental keypress
           // look like the IDE "disappeared". Closing is now explicit only.
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -341,6 +350,7 @@
             },
             t('welcome.openWorkspace'),
           ),
+          h(TerminalToggleButton),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
             'button',
@@ -364,7 +374,7 @@
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
           h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(FilePane)),
           h(Resizer, { side: 'left', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(StatusBar)),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(TerminalDrawer), h(StatusBar)),
           h(Resizer, { side: 'right', onGrab: grab }),
           h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(ChatPane, { contentRef, composerRef })),
         ),

@@ -1300,3 +1300,367 @@ sweep 0:0.000  1234:0.000  7777:0.000  59990:0.000
 1. 编辑器预览↔编辑切换的滚动恢复（换容器导致，需重做恢复策略）。
 2. 打字时 `buildDocument` 仍整份重切（结构代价，等虚拟滚动回来一起处理）。
 3. `.xlsx` 白色实心填充在暗色主题下仍按「无填充」处理（视觉取舍）。
+
+## 24. 0.16.4：IDE 语言跟着 `<html lang>` 的快照变英文（2026-12-12）
+
+现象：应用界面是中文，IDE 那层却是英文（顶栏 `Open folder` / `Open workspace` / `Reload`、欢迎页 `Shortcuts`、状态栏 `No file open`）。只有整页刷新之后出现；会话内 HMR 重载 bundle 时反而是中文。因为「刷新一次就变」看起来像设置问题，容易先怀疑 locale 配置，实际配置一直是对的。
+
+### 24.1 根因链
+
+1. `src/01-i18n.js` 原本是 `const LANG = (() => { … document.documentElement.lang … })()`：**模块求值那一刻**取一次，之后不再变。
+2. 本包在 `package.json` 里声明 `"dsh.client": { "immediately": true }`。`dsh-client-modules` 的 `bootInjections()` 把启动拆成内联注册队列 → application 批次预载 → **阻塞 bootstrap 批次** → graph 全局，`immediately` 的包进 blocking bootstrap，也就是跑在 Vite shell 之前。
+3. `dsh-web-frontend/dist/index.html` 里写死 `<html lang="en">`；把它改成 `zh-CN` 的是 `dsh-client-locale` apply 里的 `syncDocumentLanguage(snapshot)`——那是 application 批次的插件，在 bootstrap 之后才 apply。
+4. 于是 `client.js` 求值时读到的永远是静态的 `"en"` → `STARTS_WITH('en')` → `STARTS_WITH` 成立 → 整张表选 `en`。HMR 重载为什么是中文：那时页面早已跑起来，`<html lang>` 已经是 `zh-CN`。
+
+也就是说：不是「语言读错了」，是**在 locale 还没落地时读了一个还没被写的全局**。
+
+### 24.2 修复锚点
+
+`activeLang()` 取代常量，解析顺序：`ctx.get('locale').getSnapshot().active` → `<html lang>` → `navigator.language` → `zh`，结果缓存 500ms（一次渲染要走几十个 key，不必每次都问服务）。`t()` 每次调用都问 `activeLang()`，所以切语言后下一次渲染就换，不再需要 reload。
+
+考虑过但没选的两条：
+
+- 去掉 `immediately`：头部的 IDE 按钮会晚到 application 批次，入口出现时间变差，而且这是拿「加载时序」去绕「读早了」，下一个 immediate 包还会踩同一个坑。
+- 在 `apply()` 里 `locale.subscribe` 后重算：顺序问题解决了，但只解决一次——`apply` 仍然可能早于 locale 落地，还得再加一个轮询兜底。惰性解析没有这个第二段。
+
+### 24.3 测试
+
+`scripts/smoke.cjs` 把 `activeLang()` 连同缓存从**产物**里切出来，用 `new Function` 注入假 world（假 `ctx.get('locale')` + 假 `document`）跑 4 条：
+
+| 输入 | 期望 | 说明 |
+| --- | --- | --- |
+| locale `zh` + `<html lang>` `en` | `zh` | 这次的回归点，旧代码在这里返回 `en` |
+| locale `en` + `<html lang>` `zh-CN` | `en` | 反向也要跟 |
+| 无 locale + `<html lang>` `en` | `en` | 服务没挂上时文档说了算 |
+| 无 locale + `<html lang>` `zh-CN` | `zh` | 中文文档 |
+
+用例从产物切函数而不是从 `src` 切，是为了让「构建有没有把这个改动带进 client.js」也一起被测到。同一段里词条表尾的锚点跟着从 `const LANG` 改成 `let langCache`，否则 zh/en 对齐检查会找不到表尾整段跳过。
+
+### 24.4 仍然开放的
+
+1. 已经渲染出来的文本不会在切语言瞬间重排：`t()` 是被动解析，靠组件下一次渲染生效。要即时全量刷新得订阅 `locale` 并 bump 一个 store，属于可选增强。
+2. 语言只有 `zh` / `en` 两张表，`ja` / `es` / `fr` / `de` / `ru` / `pt` 一律落回 `zh`。这是既有取舍（表是按界面文案手写的），没有跟着这次改。
+
+## 25. 0.17.0：把宿主的终端搬进编辑器下面（2026-12-12）
+
+需求很具体：编辑器区域要有一个终端，宽度跟编辑器一致，不像宿主那样独占右栏。结论是**借用**而不是重建 —— 宿主早就有一个能用的终端，只是被 IDE 的全屏 overlay 盖住了。
+
+### 25.1 为什么是搬 DOM
+
+宿主侧事实（读的是安装目录里的源码，不是猜的）：
+
+1. `sidebar.right.pane.tab` 这个 slot 的 occupant 里有 `@deepseek-ai/dsh-client-ui-sidebar-terminal`，`active: true` —— 终端 UI 一直在挂着，它的快捷键 `terminal.new`（Ctrl+`）在 desktop 上有 priority，**在 IDE 里按也真的会开出来**，只是开在看不见的右栏。
+2. 终端屏幕节点带 `data-sidebar-terminal`，外面那层 tab body 带 `data-sidebar-right-tab` —— 后者才是要搬的单位：xterm 的 `ResizeObserver` 观察的是 body 内部的盒子。
+3. `TerminalBody` 的 `measure()` 第一行是 `if (!visible || !writable || clientWidth === 0) return`，而 `visible` 来自 `tab-info.ts` 的 `active && (float || (expanded && …))`。所以搬完之后宿主必须仍认为这一列是 `expanded`，否则不 fit、不聚焦。
+4. 保活是 `retainTabs(openTabs.filter(kind==='terminal'))` 驱动的：终端属于某个 Sidebar tab，tab 关掉它才会被回收。自己接 `webTerminals` 造一个「无 tab 的终端」，下一次 sync 就会被收走。
+
+第 3 条本来是最强的反对理由，直到注意到：**右栏展开在 overlay 后面，用户看不见**。于是「先展开、再搬走」成立，`visible` 恒为真，fit 与聚焦都正常。这是整个方案能成立的关键一步。
+
+### 25.2 与 15-relayout 的差别
+
+chat 的 reparent 只有一个方向：宿主重渲染 → 旧节点丢弃。终端多一种情况：**用户/智能体换了个终端 tab**，此时旧 body 是活的，应该搬回原位而不是丢掉。判据是占位符还在不在活文档里：
+
+- 占位符 `parentNode` 仍在文档中 → 这是「换 tab」→ `detach()` 搬回；
+- 占位符已经脱离（宿主把整个 tab body 重建了）→ 这是「同一个 tab 的新节点」→ `forget()` 丢弃旧的，下一轮 attach 新的。
+
+搞混的后果不对称：误 detach 会把一个死屏幕放回右栏，误 forget 会丢掉一个活终端的 DOM（React 之后可能对着脱离的节点做 insertBefore）。
+
+第三件事是**跟随**：宿主的 `sidebarRight.active()` 才是「现在哪个终端算数」的答案，抽屉的「新建」、宿主的 Ctrl+`、智能体自己开的终端都会改它。每轮 sweep 先读一次，和记录不一致就把 tabId 换掉；换的过程中旧 body 按上面那条判据搬回或丢弃。没有这一步，抽屉会永远停在第一次打开时那个终端上。
+
+### 25.6 0.17.1：为什么第一次点开是「没找到」
+
+现场：`terminal-missing` 日志里 `wanted=tab3`，而页面上没有任何 `[data-sidebar-terminal]`。也就是说宿主的布局里有这个终端 tab（`active()` 都把它报成当前 tab 了），但**没有它的 DOM**。
+
+查 dockkit 的 tab cell（壳里的 `LJ`）：
+
+```js
+const visible = active && (host==='float' || pane.activeTabId === tab.id) && (host==='float' || layout.expanded)
+const [everShown, setEverShown] = useState(visible)
+if (visible && !everShown) setEverShown(true)
+```
+
+body 是挂在 `everShown` 之后的 —— **一个从没被 reveal 过的 tab 不会渲染 body**，光把列展开也不会有。而 `focus()` 只改 `activeTabId`，`toggleExpanded()` 只改 `expanded`；如果这个 tab 是在别的会话/别的时刻开出来的、随后列又被折叠，两个条件虽然能被我们补齐，`everShown` 却在那个 tab `active` 为假的那些帧里一直没被点亮……
+
+真正可靠的动作是「再开一次」：`openTabIn` 走宿主的 placeTab，它**在同一步里展开列并 reveal tab**，`everShown` 一定被点亮。所以 sweep 现在分两段：第一段 2.5s 等记录过的 tab，等不到就自己开一个新的（只开一次，避免刷 tab），再等 2.5s；仍失败才落 `missing`，并连同现场一起写日志。
+
+另外把「记录过的 id」那条放宽了：id 的来源只有终端服务与「已经含终端的 body」，所以它一定是终端 tab，body 里的段落还在加载（`LazyTerminalBody` 的 chunk）时**先把 body 搬走**才是对的 —— chunk 到货后会渲染在抽屉里。要求 body 里必须有终端的那条，只保留给无记录时的兜底查找，那才是会把文件/指南 tab 停错地方的风险点。
+
+### 25.3 键盘要让路
+
+IDE 的全局快捷键是 capture 阶段的 `window` 监听的。终端一拿到焦点，Ctrl+P / Ctrl+E / Ctrl+F 就会被 IDE 吞掉 —— 这三个在 bash/pwsh 的 readline 里分别是历史、行尾、前移。所以加 `isTerminalTarget(target)`，命中 `[data-dide-term]` 或 `[data-sidebar-terminal]` 就直接放行，只保留 Ctrl+J 这一个抽屉开合。
+
+### 25.4 测试
+
+`scripts/smoke.cjs` 把 `terminalBody()` 从产物里切出来，喂四种假文档：
+
+| 场景 | 期望 |
+| --- | --- |
+| 记录过的 tab id，且 body 里真有终端 | 搬它 |
+| 记录过的 id 指向一个不含终端的 body | 不搬，退回「页面上任意终端」 |
+| 没有记录的 id | 退回「页面上任意终端」 |
+| 页面上没有终端 | `null`（抽屉显示降级提示） |
+
+第二条是真正的护栏：少了那个 `querySelector('[data-sidebar-terminal]')` 判断，用户切到 Files/Guide tab 时，那个 tab body 会被停到编辑器下面。
+
+### 25.5 仍然开放的
+
+1. 抽屉只显示**一个**终端（当前 tab）。多 tab 的切换条没做 —— 宿主的多终端靠右栏自己的 tab 条，而它在 overlay 后面。
+2. 拖拽调整高度时每次都触发 xterm 的 ResizeObserver → 一次会话里会有很多次 `resize` 上报；没做节流，量级上可接受但不算优雅。
+3. 右侧栏如果被用户折叠且宿主不重建 tab body，抽屉要自己 `toggleExpanded()` 展开 —— 这是对宿主布局状态的一次副作用，用户关掉 IDE 后右栏会是展开的。
+
+### 25.7 0.17.1：能看见却打不了字，以及「别动我的右栏」
+
+**打不了字**是三个独立缺陷叠在一起，靠同一个现象出现：
+
+1. **焦点**。xterm 的键盘入口是它自己塞进去的 `.xterm-helper-textarea`。搬 DOM 之前宿主在 tab 变可见时会 `focus()` 它（`useEffect([visible, state.writable])`），搬完这些都不再发生。⇒ 接管成功后显式 focus 一次，并且只在「用户刚打开抽屉/点新建」的那次接管里做（`focusPending`），否则每次 sweep 都会跟编辑器抢焦点。抽屉本体再挂一层 pointerdown 兜底。
+2. **只读**。`TerminalView.write()` 的第一行就是 `if (!state.writable) return` —— 不是「没反应」，是**被静默丢弃**。智能体开的终端默认由智能体持有控制权，人类侧是只读。宿主的 UI 为此提供「接管」按钮，对应的实现就是 `model.connect()`。控制器按 `(sessionId, key)` 缓存视图，而 key 就是 tab id，所以在抽屉里 `webTerminals.view(sessionId, tabId, …)` 拿到的**是同一个 model**（`contentId` 只在创建时读，这次是缓存命中），调 `connect()` 即可，不需要第二个 pty、也不会产生第二个 mount。
+3. **尺寸**。xterm 只从自己的 ResizeObserver 里 fit，而 `measure()` 在 `visible` 为假时提前 return。所以「把 body 搬进抽屉」不保证 fit 会跑：宿主那边的 `tab.visible` 可能还是假。⇒ 搬完后给抽屉高度做一次 1px 的来回抖动，逼观察器再跑一次；宽度对不对由 `xterm=` 那行探针确认。
+
+**右栏状态**是借用方案必然的副作用：要 `expanded`（fit 与 pointer 事件的前提）、要 reveal 那个 tab（dockkit 的 `everShown` 才会点亮）。这两步改的是宿主的布局，而用户离开 IDE 时看到的是「右栏自己展开了」。⇒ 打开抽屉前快照 `{expanded, activeTabId}`，关闭时按「先 detach、再 restore」的顺序还原。顺序不能反：先折叠会让宿主卸载 tab body，那时搬回去就没有家可回了。`attempt` 变化（新建/重试）不算关闭，快照保留。
+
+探针是这次唯一新增的可观测性：`terminal-attach` 每次接管写一行 `body= WxH xterm= WxH textarea= yes/no inert= status= writable= phase=`。有这行，「xterm 没盒子」「盒子里没焦点」「终端是只读」「宿主那边还认为它不可见（inert）」四种情况不必再猜。
+
+### 25.8 0.17.2：搬错节点 —— 标题 chip 与 tab body 同属性
+
+0.17.1 的探针一行就结案：
+
+```
+body=1055x189 xterm=none textarea=no inert=false status=no writable=true phase=connected
+```
+
+`writable=true phase=connected` 说明终端活着、model 也接上了；`xterm=none textarea=no` 说明搬进抽屉的那个节点里根本没有终端。两者同时成立只能是「搬错了节点」。
+
+查 `SidebarRight.tsx` 的 `TabSlot`：同一个 `data-sidebar-right-tab` 属性被写了两遍——
+
+```tsx
+seat === 'sidebar.right.pane.tab.title'
+  ? <span data-sidebar-right-tab={tab.id} …>{content}</span>     // 标题 chip
+  : <div  data-sidebar-right-tab={tab.id} …>{content}</div>      // body
+```
+
+chip 在 tab 条里，文档序在前；`document.querySelector('[data-sidebar-right-tab="tab3"]')` 命中的就是它。0.17.1 为了让「懒加载 chunk 还没到」的情况先搬后等，把「body 里必须已经含终端」这道检查去掉了 —— 于是 chip 通过检查，被停进抽屉，看起来就是 `>` 加一行 `powershell`。
+
+修法是两道：选择器收严成 `div[data-sidebar-right-tab]`（chip 是 span），并且恢复「必须已含 `[data-sidebar-terminal]`」；`adopt()` 里再复查一次，防止两者之间又有重建。
+
+同一条日志还解释了那个白色浮动窗口：列折叠时 `openTabIn` 的 placement 会把新 tab 放进浮动面板，而浮动层（`--dsh-dockkit-float-layer` 默认 60）与 `.dide-root` 同层，DOM 靠后就能盖住 IDE。0.17.1 的「等不到就再开一个」于是每次都可能再弹一个窗。现在改成先 `dock(paneId)` 收编浮动面板，只有在列确实展开时才允许再开一次。
+
+教训：这类「借宿主 DOM」的代码，选择器必须绑到**结构**（元素类型 + 内容），不能只绑一个共享属性；而探针那一行必须把「有 model」和「有 DOM」分开报 —— 只报「连上了」会把搬错节点误判成连接问题。
+
+### 25.9 0.17.3：退出 IDE 要还原宿主右栏
+
+副作用清单很短：为了让 tab 渲染，我们改了两样宿主状态——`expanded` 和它所在 pane 的 `activeTabId`。这两样必须在离开 IDE 时还回去，而且**还的时机**比还什么更麻烦。
+
+原来的还原挂在两处副作用清理里，都不可靠：
+
+- 抽屉关闭时（`open` 变 false）会跑，但**退出 IDE 时 `open` 还是 true**，那条 `if (!termStore.open) restoreSidebar()` 直接跳过；
+- 「卸载时还原」的 effect 会跑，但和 detach 的先后只靠声明顺序保证，而先折叠会让宿主卸载 tab body —— React 随后会去删一个已经不在其父节点里的子元素（`NotFoundError`），整个右栏可能整棵树崩掉。
+
+改成由 `closeIde()` 驱动：`leaveTerminalArea()` 先同步 detach（归还 body），再 `restoreSidebar()`（收起列、回到原 tab），最后才 `uiStore.set({open:false})` 撤 overlay。卸载路径保留同样的顺序做兜底，两条路径都还原一次也无害（`sidebarRestore` 用过即置 null）。
+
+`terminal-restore` 探针写 `was=<expanded>/<tabId> did=…`，用来回答「到底还原了什么」——这种跨系统的状态还原，没有一行现场记录就只能靠肉眼比对布局。
+
+### 25.10 0.17.4：快照本身可能是污染过的
+
+0.17.3 的还原逻辑是对的，但没有效果，日志一行就看得出来：
+
+```
+terminal-restore  was=true/tab13  did=none
+```
+
+`was=` 是打开抽屉那一刻的宿主状态。它已经是「展开 + 停在终端 tab」——早期没还原的版本留下的，而宿主把布局持久化了。于是「还原到快照」忠实地还原了污染：什么都不做，看起来就像没修。
+
+结论：**对可持久化的宿主状态，"还原快照" 只在快照干净时成立**。这里真正想要的不变量不是「回到之前」，而是「不留下终端面板」。所以规则改成两条并加了一条顺序：
+
+1. 先把 tab 回填到快照那个（如果它还活着且不是当前 tab）；
+2. 再看此刻列里露出的是什么：只要露出的是终端，就收起；此前我们展开的（`was=false`）也收起；
+3. 回填成了 Files/Guide 时列保持展开不动 —— 这种情况下用户看不出差别，也就不该动他。
+
+顺序不能倒：先收起会让「回填 tab」失去意义（收起的列没有可见 tab），而先回填正好能让「终端不在前台」这一条件成立，从而避免多余的折叠。
+
+`did` 现在输出步骤列表（`refocus+collapsed-terminal` 等）。这类跨系统还原没有现场记录就只能靠肉眼比对布局，日志字段必须能直接回答「改了哪一步、为什么」。
+
+### 25.11 0.17.5：抽屉里的终端是 5.1，不是 7
+
+宿主选 shell 的顺序是显式的：
+
+```ts
+let path = this.shellPath                                   // ① tab 参数里给的
+if (path === undefined) {
+  const shells = await remote.shells(sessionId)
+  path = shells.find(s => s.path === preferredShell())?.path ?? shells[0]?.path
+}
+```
+
+`shells[0]` 是「环境默认外壳」排在第一位的那个 —— Windows 上就是 `powershell.exe`（5.1）。`pwsh` 在 `shellCandidates` 默认列表里（`['zsh','bash','fish','pwsh','powershell','cmd']`），所以它出现在菜单里，但**新终端不会自动用它**。
+
+抽屉的需求很具体：它自己开的终端要是 7，且**不能**改浏览器级的 `dsh.terminal.shell`（那是正常模式 guide 里 shell 菜单的选择，改了就是跨模式影响，和 0.17.x 这条主线的"互不影响"冲突）。所以走的是 ①：`launchShells` 拿一次菜单，挑 `pwsh`，然后 `openTabIn(sessionId,'terminal',{ params: { shellPath } })`。
+
+两个细节值得记下来：
+
+1. **不能取第一项**。宿主把默认 shell 排在最前面，取 `shells[0]` 正是 5.1 的来源；`pickDrawerShell()` 按 `path` 的 basename 找 `pwsh`，与位置、大小写、`.exe` 无关（`shell cases` 五条钉住这点）。
+2. **升级只做一次**。栏里可能已经躺着一个 5.1 的 tab（之前的会话留下的）。`state.info.shell` 能读出它的外壳，判断为 `powershell` 就按 pwsh 开一个新的并让抽屉跟过去；`drawerShellUpgraded` 保证不刷 tab。旧 tab 不动 —— 它可能是用户正常模式里在用的那个。
+
+### 25.12 0.17.6：为了读一个字段，把整列打掉了
+
+0.17.5 想让「已经开着的 5.1 终端」升级成 pwsh，判断依据是 `state.info.shell`，于是对任意 tab 调了：
+
+```js
+webTerminals.view(sessionId, tabId, '')     // 想拿 model.state.info.shell
+```
+
+`view()` 的语义是「拿这个 tab 的 model，没有就创建」——而创建需要 `contentId`，我传的是空串。于是宿主侧凭空多了一个 `contentId === ''` 的终端登记，随后这个 session 的右栏 surface 消失：seat 里 `surface === undefined` 就 `return null`，`[data-sidebar-right-panel]` 从 DOM 里整个没了。census 里 `sessions=1 panels=0 bodies=0` 就是这个状态。
+
+同一轮还有第二个错误：把 `launchShells` 放在打开终端之前 await，等于让「打开」等一次宿主往返 —— 那个窗口期里列可能还没有 surface。
+
+教训两条：
+
+1. **只读的意图不能用会写入的 API**。`view()` 名字像查询，实际是「get-or-create」；查一个 tab 的外壳，只能走不创建的路径（这里是标题 chip：`info.title` 对用户终端就是 `shell.name`）。
+2. **失败路径不能有副作用**。「等不到 body 就再开一个」在没有 panel 的页面上会连开四个终端；补一道 `hostPanelMounted()` 判断，没有面板就只报现场。
+
+`terminal-missing` 的三个前缀现在能区分三种失败：`no-panel`（列没渲染）、`no-body`（列在但没 body，通常要 dock 浮窗）、`open-failed`（连 open 都被拒）。
+
+### 25.13 0.17.7：卡在 loading 的终端，与最后一处 get-or-create
+
+现象：抽屉里显示「正在读取终端环境…」，一直不动。探针一行说明它和上一个故障不是同一件事：
+
+```
+body=1055x191 xterm=none textarea=no status=yes writable=false phase=loading
+```
+
+`status=yes` 是 `TerminalBody` 的状态行（`idle | loading` 都渲染成「正在读取终端环境…」），`xterm=none` 说明屏幕还没建。`phase=loading` 属于 `mount()` 里的那一段：
+
+```ts
+this.patch({ phase: 'loading' })
+const [environment, available] = await Promise.all([this.remote.environment(...), ...])
+```
+
+也就是说宿主的终端 RPC 没回来。这属于 **Host 进程内**的状态，浏览器重载清不掉 —— 只能重启 DSH。上一版 0.17.5 那个「用空 contentId 创建 view」的幽灵登记，是把它推进这个状态的嫌疑。
+
+代码侧这一轮只做减法：
+
+1. **删掉自动升级（5.1 → pwsh）**。它靠「再开一个终端」实现，一旦新终端半创建，用户看到的就是冻结画面。换 shell 改成显式动作（`新建`）。
+2. **删掉 `terminalModelState()` 和探针里的 model 读取** —— 工程里最后一处 `webTerminals.view()`。`view()` 是 get-or-create，只要还有一处传错 key 的地方，就可能再种一个幽灵。删完之后，代码里没有任何创建 view 的调用，探针纯 DMA 只读。
+3. `新建` 允许 `await launchShells`：手势可以等一次往返，抽屉的自动打开路径不能等（0.17.5 的教训）。
+
+教训：**探针只能读 DOM**。为了在日志里多打一个 `writable`，去调一个 get-or-create 的 API，等于用一个副作用换一个观测值 —— 而这个副作用能打断用户正在用的东西。
+
+## 26. 0.18.0：终端改为系统窗口，放弃借用宿主
+
+### 26.1 为什么停手
+
+0.17.0 到 0.17.8 是同一个思路的九次尝试：把宿主右栏那个终端 tab 的 DOM 搬进 IDE。每次都修好了当时的症状，下一次又冒出新的：
+
+| 版本 | 症状 | 真因 |
+| --- | --- | --- |
+| 0.17.0 | 只在会话内 HMR 时中文、整页刷新变英文 | （同批的 i18n bug，见 §24） |
+| 0.17.1 | 「没找到宿主的右侧终端」 | `everShown`：从没可见过的 tab 不挂 body |
+| 0.17.2 | 抽屉里是标题文字、旁边多出一个白色浮动窗 | `data-sidebar-right-tab` 同时挂在标题 chip 与 body 上；列折叠时 `openTabIn` 会浮窗 |
+| 0.17.3 | 退出 IDE 后右栏仍展开 | 还原挂在「抽屉关闭」上，退出 IDE 时 `open` 还是 true |
+| 0.17.4 | 还原了但没用 | 快照本身是污染状态（`was=true/tab13`） |
+| 0.17.5 | 整列消失（`panels=0`） | 用空 contentId 调 `view()`，凭空创建 view |
+| 0.17.6 | 同上 | 同一处调用的另一条路径 |
+| 0.17.7 | 卡在「正在读取终端环境…」 | `mount()` 卡在 `remote.environment`，或 view 已被 abort |
+| 0.17.8 | 布局被压扁 | 让出右列后宿主的呈现逻辑与 overlay 打架 |
+
+九次里有七次是「宿主内部状态机」而不是我们的逻辑错误。**结论：这个 borrow 方式没有稳定的契约**——它依赖 dock 的 `everShown`、`tab.visible`、`inert`、浮窗摆放、controller 的 view 生命周期，全部是内部实现。
+
+### 26.2 换成什么
+
+`终端` 按钮 / `Ctrl+J` → `POST /dsh-ide/fs/terminal { cwd }` → 宿主 `openSystemTerminal()`：
+
+```js
+wt.exe -d <dir>                                   // 有 Windows Terminal
+cmd /c start "" pwsh|powershell -NoExit -Command "Set-Location -LiteralPath '<dir>'"
+cmd /k cd /d <dir>                                // 兜底
+```
+
+- 只 `spawn` 一次然后 `unref()`，没有 pty、没有 screen emulation、没有子进程生命周期要管。
+- 安全边界沿用原有那套：`POST` only、`fenced()` 同源、`resolveScope()` 定根、`canonicalTarget()` + `within()` 限界。测试只跑守卫（GET→405、工作区外→403），因为一条通过的请求会真的在测试机上弹一个窗口。
+
+### 26.3 代价与边界
+
+终端是独立窗口，不再嵌在编辑器下面。想「嵌进去」只有一条正路：自己实现 pty（ConPTY/`node-pty`）+ 终端渲染（xterm），并把 Host 侧的会话、尺寸、重连都做一遍。那是独立项目的体量，不该长在这个插件里 —— 这也是这次停手的判断依据：**能借就借，借不到就换形态，不要靠猜宿主内部状态去拼**。
+
+## 27. 0.19.0：自己的 pty + vendored xterm，终端回到编辑器下面
+
+### 27.1 三个部件，一个都不借
+
+| 部件 | 来源 | 为什么 |
+| --- | --- | --- |
+| pty | `ctx.get("subprocess").spawnTerminal(spec)` | DSH 已经有 node-pty 封装（`dsh-subprocess-local`），连 ConPTY 的 .node 预编译都在。用它比自己 require node-pty 更对：环境清洗、`graceMs`、整会话退出都按同一套规则走 |
+| 传输 | 4 个 POST + 1 条 SSE | 插件只拿到 HTTP 路由，没有 WebSocket。SSE 单向推字节正好够用；base64 保证二进制安全 |
+| 渲染 | vendored xterm 5.5 + addon-fit | 应用把 xterm 打进自己的 chunk，没有可复用的静态模块表项；`vendor/xterm/` 一份 UMD（MIT）最省事，Host 从 `/dsh-ide/assets/*` 直接回文件 |
+
+### 27.2 三个容易踩的点
+
+1. **订阅前要有 backlog。** `pty-open` 返回后客户端才连 SSE，中间这段输出（shell banner、第一个提示符）必须留住，否则抽屉打开是空屏。实现上 `output.on('data')` 直接进 `entry.backlog`，流一建立先重放再等新数据。
+2. **`FitAddon` 是行列的唯一来源。** 客户端不自己算格子：`fit.fit()` 之后读 `term.cols/rows` 开局，之后 `term.onResize` 把新格子上报给 `pty-resize`。抽屉拖动时不重开 pty，只发 resize。
+3. **输入要合并。** 一个按键走一次 POST，按住方向键会把 Host 打满；16ms 一次 flush 之后，每帧最多一个请求。
+
+### 27.3 关抽屉 = 杀 shell
+
+`pty-close` 走 `handle.terminate()`，这是有意的：抽屉关掉后没人能再看到那个 shell，留着只是占一个进程。代价是历史不保留；要保留得另做「后台保活 + 重连回放」，不在这一版范围内。
+
+### 27.4 测试
+
+Host 侧新增 6 条，用假的 `spawnTerminal` 把整条链路跑通：分配（`cwd` 来自 scope、`cols/rows` 生效、`argv` 里是 pwsh）→ backlog 重放成 base64 事件 → 输入落到 `write` → 改尺寸落到 `resize` → 关闭落 `terminate` → 关闭后再用是 404。**不在测试机上起真实 shell**，所以 CI 里也能跑。
+
+前端侧 `term wiring = 5`：五个 op 名字必须和 Host 对得上（`pty-open` / `pty-input` / `pty-resize` / `pty-close` / `pty-stream`）。名字对不上时抽屉只会静默空屏，这条静态检查比肉眼快。
+
+### 27.5 0.19.1：配色跟主题走，以及「新建」不杀旧终端
+
+**配色。** 0.19.0 里 xterm 的主题是写死的深色十六色，和界面（跟着 `--dsw-alias-*` 走的浅/深两套）对不上。改法是读**渲染表面**上的 token，而不是再维护一份调色板：
+
+```js
+background = token('--dsw-alias-bg-base') || token('--dide-surface') || styles.backgroundColor
+foreground = token('--dsw-alias-label-primary') || token('--dide-label') || styles.color
+```
+
+宿主自己的终端也只这么做（`terminal-theme.ts` 的 `update(background, foreground)`），ANSI 十六色交回 xterm 默认值 —— 多维护一份色板等于多一处会漂移的状态。主题切换由 2.5s 轮询兜住（应用本身也是轮询 `readTheme`，没有主题变更事件）。
+
+**多终端。** 关键约束是「xterm 一旦 `open()` 就拥有那个宿主节点」，所以每个会话一个专用 div，非活动的 `display:none`：
+
+- 「新建」= 追加会话，旧会话的 pty 与 xterm 原样保留；
+- 切 chip = 把目标 `display:''`、其余 `display:none`，然后 refit（隐藏时 `fit.fit()` 会抛，因为盒子没有尺寸）；
+- chip 上的 `×` = 只结束那一个（`pty-close` + dispose + 移除节点）；
+- 「隐藏」= 整个抽屉 `display:none`，组件不卸载，pty 全部保活；
+- 退出 IDE = 组件卸载 → cleanup 里统一 dispose。
+
+顺带一个顺序问题：第一个终端不能在组件挂载时就 spawn —— 那时抽屉是隐藏的（`display:none`），盒子尺寸为 0，xterm 的字符测量会失败。改成「xterm 资产加载完成 + 抽屉第一次打开」才创建。
+
+### 27.6 0.19.2：SSE 换成轮询，颜色交给浏览器解析
+
+**黑屏。** `pty-open` 是普通 POST，它的返回能到抽屉（否则 chip 不会出现），但 SSE 那条流一个字节都没到。这不能再用「代码写错了」解释：`res.write('data: …')` 的语法没问题，问题在于**一条永不结束的响应**要穿过中间层（网关、压缩、超时）才能到浏览器，而这是整条链路里最脆的一环。
+
+换成 `pty-read?id&offset`：普通请求、立刻返回、有明确的 JSON 形状（`{ data, offset, closed }`）。宿主按字节维护一个窗口（`chunks[] + base + offset`），客户端 60ms 拉一次。代价是往返频率，收益是**整条链路上没有任何特殊语义**。这类「看不见的对端」问题上，先去掉不确定的机制，再谈优化。
+
+**颜色。** `getPropertyValue('--token')` 返回的是**声明值**，不是计算值：如果 token 写的是 `var(--other)` 或 `color-mix(...)`，拿到的就是那串文本。xterm 的解析器只认 `#rgb` / `rgb()` / 具名色，其它一律忽略 —— 于是背景回退成它自己的黑。正确做法是让浏览器算：插入一个探针元素，把 token 写成它的 `background` / `color`，读 `getComputedStyle` 的 `backgroundColor` / `color`，再删掉探针。这就是浏览器里唯一可靠的「解析一个 token 的颜色」的办法。
+
+**诊断。** 抬头加了一个纯 DOM 的读数（不走 React，避免 16 次/秒的重渲染）：`12.3K 96x32`。`0K` 与「有数字但黑屏」把「数据没来」和「渲染/焦点坏了」分开 —— 这次两个原因同时存在，没有这个读数就只能靠猜。
+
+### 27.7 0.19.3：按上游的已知缺陷修渲染
+
+读数 `0.1K 81x10` 把范围缩小了：ConPTY 的初始化序列加上 `PS ...>` 提示符正好约 100 字节，所以数据到了、pty 活着、格子也算对了 —— 唯独画不出来。
+
+xterm.js 有一条对口的已知缺陷（[#494](https://github.com/xtermjs/xterm.js/issues/494)）：**对一个没在显示的终端做 resize，会把 CharMeasure 污染成 0，viewport 进入无效状态**，之后再显示也恢复不了。而本插件的默认形态正好踩它：抽屉可以隐藏，非活动终端也是 `display:none`，隐藏时的 ResizeObserver 回调会拿着 0 尺寸去 `fit()`。
+
+三处收口：
+
+1. `measure()` 先看 `offsetWidth/offsetHeight`，为 0 直接返回 —— **隐藏时不 fit**；
+2. `spawn()` 在抽屉尚未布局时用 rAF 等待，保证 `term.open()` 进的是有尺寸的盒子（同一条污染路径的入口）；
+3. 显示时 `refit()` = rAF → `fit()` → `term.refresh(0, rows-1)`，上游建议的「改尺寸后重画」。
+
+顺带把抽屉写死的 `#0f1115` 去掉，改成 `transparent`：终端的背景已经由主题（应用 token）给出，外层再压一层颜色只会掩盖它 —— 这也是「颜色跟界面统一」上一版没做到的原因之一。
+
+参考：每个会话独立的 DOM 元素 + 集中的主题/输入/尺寸协议（[awslabs/cli-agent-orchestrator](https://github.com/awslabs/cli-agent-orchestrator/blob/main/web/src/components/terminal/xtermSession.ts)），以及 xterm + node-pty 的标准接法（[xterm.js](https://github.com/xtermjs/xterm.js)、[实现笔记](https://munderdiffl.in/blog/building-a-terminal-ui-xterm-node-pty/)）。整体形状没问题，栽在「隐藏时 fit」这一条上。
+
+### 27.8 0.19.4：那层黄色不是我们的前景色
+
+现象是「终端读起来发暗、带黄」。先分清来源：我们只设了 `background` / `foreground` / `cursor` / `brightBlack`，其余的 ANSI 十六色在 0.19.2 之后仍是 **xterm 的默认值**；而 Windows PowerShell 的 FileSystem provider 给目录用的就是 ANSI `yellow`（琥珀色）。也就是说，黄色来自**输出内容**，不是主题。
+
+处理方式是明确接管整套色板，而不是继续只覆盖几个键：
+
+- `yellow` → `#d9dde6`（中性浅灰），`brightYellow` → `#eef1f6`。任何「要黄色」的输出读起来就是普通文字 —— 这是用户要的「不要黄色」最直接的做法，也不用去改 PowerShell 的 provider 配色。
+- 其余颜色给一套明亮饱和的值（红 `#ff7b72`、绿 `#7ee787`、蓝 `#82aaff`、青 `#79e0ea`、品红 `#d2a8ff`），保证在深色背景上对比够。
+- `cursor` 从「跟随前景色」改成应用 brand 色：块状光标本身就是一块底色，和文字同色时几乎看不出来。
+- `minimumContrastRatio: 4.5`：xterm 会把低于该比值的颜色自动提亮到可读。这比维护「深色/浅色两套板」省事，也更贴近「清晰明亮」这个诉求本来的意思。

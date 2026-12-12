@@ -15,6 +15,7 @@
         ['Ctrl+Shift+I', t('keys.toggle')],
         ['Ctrl+S', t('keys.save')],
         ['Ctrl+F', t('keys.find')],
+        ['Ctrl+J', t('keys.terminal')],
         ['Ctrl+Alt+R', t('keys.reload')],
         ['Tab', t('keys.tab')],
       ]
