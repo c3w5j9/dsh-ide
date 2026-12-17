@@ -60,10 +60,20 @@
     // probe per tick (instead of one `stat` per tab) keeps the cost flat as tabs
     // accumulate, and a hidden page skips the tick entirely.
     let watchTimer = 0
+    let watchBusy = false
+    let watchAbort = null
+    let watchRun = 0
     function startFileWatch() {
       window.clearInterval(watchTimer)
+      if (watchAbort) {
+        watchAbort.abort()
+        watchAbort = null
+      }
+      watchRun += 1
+      const run = watchRun
+      watchBusy = false
       watchTimer = window.setInterval(async () => {
-        if (document.hidden || !uiStore.get().open) return
+        if (watchBusy || run !== watchRun || document.hidden || !uiStore.get().open) return
         const tabs = editorStore
           .get()
           .tabs.filter(
@@ -76,32 +86,66 @@
                 tab.kind === 'sheet'),
           )
         if (!tabs.length) return
-        let versions
+        watchBusy = true
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        watchAbort = controller
         try {
-          // The Host caps one stats call at 64 paths; a page with more tabs used
-          // to leave everything past the cap unwatched for good. Batches of 60
-          // keep a little room around that ceiling.
-          versions = {}
-          for (let index = 0; index < tabs.length; index += 60) {
-            const batch = tabs.slice(index, index + 60)
-            const data = await postTo('stats', { paths: batch.map((tab) => tab.path) })
-            Object.assign(versions, data.versions || {})
+          let versions
+          try {
+            // The Host caps one stats call at 64 paths; a page with more tabs used
+            // to leave everything past the cap unwatched for good. Batches of 60
+            // keep a little room around that ceiling.
+            versions = {}
+            for (let index = 0; index < tabs.length; index += 60) {
+              const batch = tabs.slice(index, index + 60)
+              const data = await postTo(
+                'stats',
+                { paths: batch.map((tab) => tab.path) },
+                controller ? { signal: controller.signal } : undefined,
+              )
+              Object.assign(versions, data.versions || {})
+            }
+          } catch (error) {
+            /* scope moved, aborted or the host restarted: the next tick retries */
+            return
           }
-        } catch {
-          /* scope moved or the host restarted: the next tick retries */
-          return
-        }
-        for (const tab of tabs) {
-          const next = versions ? versions[tab.path] : null
-          // null means the file is gone (or no longer reachable): that is an
-          // external change too, so the tab must stop pretending it is fine.
-          if (!next) {
-            if (!tab.stale) patchTab(tab.path, () => ({ stale: true }))
-            continue
+          if (run !== watchRun) return
+          const current = editorStore.get()
+          const activePath = current.active
+          const changed = []
+          for (const tab of tabs) {
+            const live = current.tabs.find((item) => item.path === tab.path)
+            if (!live) continue
+            const next = versions[live.path]
+            // null means the file is gone (or no longer reachable): that is an
+            // external change too, so the tab must stop pretending it is fine.
+            if (!next) {
+              if (!live.stale) patchTab(live.path, () => ({ stale: true }))
+              continue
+            }
+            if (next === live.version) continue
+            if (isDirty(live)) {
+              patchTab(live.path, () => ({ stale: true }))
+              continue
+            }
+            changed.push(live.path)
           }
-          if (next === tab.version) continue
-          if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
-          else await reloadTab(tab.path)
+          if (!changed.length) return
+          // The active document is refreshed first, then at most two at a time
+          // so a batch of changed previews cannot pile long parses together.
+          changed.sort((left, right) => Number(right === activePath) - Number(left === activePath))
+          let next = 0
+          if (activePath && changed[0] === activePath) {
+            await reloadTab(activePath)
+            next = 1
+          }
+          for (let index = next; index < changed.length; index += 2) {
+            if (run !== watchRun) return
+            await Promise.all(changed.slice(index, index + 2).map((path) => reloadTab(path)))
+          }
+        } finally {
+          if (watchAbort === controller) watchAbort = null
+          if (run === watchRun) watchBusy = false
         }
       }, 4000)
     }

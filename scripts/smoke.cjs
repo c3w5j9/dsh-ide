@@ -300,6 +300,26 @@ if (cssProblems.length) {
   for (const problem of cssProblems.slice(0, 12)) console.log('  ' + problem)
   process.exit(1)
 }
+
+// --- interaction smoothness guards --------------------------------------
+// These are cheap structural guards for the paths that made IDE mode stutter:
+// offscreen line painting, whole-shell re-renders on resize, minimap rows that
+// cannot be seen, and rebuilding the full document on every single-line edit.
+const mainCss = sheets[0].text || ''
+const perfGuards = [
+  ['editor rows use a buffered visible window', /\.dide-hl-move\{/.test(mainCss) && /EDITOR_WINDOW_OVERSCAN/.test(code) && /totalWindowLines/.test(code)],
+  ['highlight overlay is not a second scroller', /\.dide-code > \.dide-hl\{overflow:hidden\}/.test(mainCss)],
+  ['stores support primitive selectors', /function useStore\(store, select\)/.test(code)],
+  ['heavy panes are memoised', /React\.memo\(EditorPane\)/.test(code) && /React\.memo\(FilePane\)/.test(code) && /React\.memo\(ChatPane\)/.test(code)],
+  ['minimap only paints visible rows', /function minimapPaintRows/.test(code) && /minimapPaintRows\(all\.length, height, ROW\)/.test(code)],
+  ['single-line edits reuse document tables', /function setEditHint/.test(code) && /editHints\.get\(path\)/.test(code)],
+]
+const perfWrong = perfGuards.filter((row) => !row[1])
+console.log('perf guards    =', perfGuards.length, perfWrong.length ? 'FAILED' : 'ok')
+if (perfWrong.length) {
+  for (const row of perfWrong) console.log('  missing: ' + row[0])
+  process.exit(1)
+}
 // --- i18n table sanity ---------------------------------------------------
 // Every t('key') the bundle calls has to exist in both languages, and the two
 // tables have to stay key-aligned, otherwise a missing entry renders as a raw

@@ -71,15 +71,22 @@
 
     function QuickOpen() {
       const palette = useStore(paletteStore)
-      if (!palette.open) return null
+      const open = palette.open
+      // Keyboard navigation and hover only change `active`; ranking the whole
+      // file index again on each of those made a large repository janky. Keep
+      // the ranking tied to the query and file list only.
+      const ranked = React.useMemo(() => {
+        if (!open) return []
+        const query = palette.query.trim()
+        if (!query) return palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
+        return palette.files
+          .map((file) => ({ file, score: fuzzyRank(file, query) }))
+          .filter((item) => item.score >= 0)
+          .sort((left, right) => left.score - right.score)
+          .slice(0, 40)
+      }, [open, palette.query, palette.files])
+      if (!open) return null
       const query = palette.query.trim()
-      const ranked = query
-        ? palette.files
-            .map((file) => ({ file, score: fuzzyRank(file, query) }))
-            .filter((item) => item.score >= 0)
-            .sort((left, right) => left.score - right.score)
-            .slice(0, 40)
-        : palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
       const active = Math.min(Math.max(palette.active, 0), Math.max(0, ranked.length - 1))
       return h(
         'div',
@@ -164,8 +171,22 @@
       setMessage(t('msg.locateFailed', { path }))
     }
 
+    const MemoRootPath = React.memo(RootPath)
+    const MemoChatPane = React.memo(ChatPane)
+    const MemoFilePane = React.memo(FilePane)
+    const MemoEditorPane = React.memo(EditorPane)
+    const MemoTerminalDrawer = React.memo(TerminalDrawer)
+    const MemoStatusBar = React.memo(StatusBar)
+    const MemoTerminalToggleButton = React.memo(TerminalToggleButton)
+
     function IdeShell() {
-      const ui = useStore(uiStore)
+      // Only the fields that actually shape the shell. A message/busy update or
+      // a search-store write must not re-render every pane; each pane subscribes
+      // to its own primitive slice.
+      const open = useStore(uiStore, (s) => s.open)
+      const sessionId = useStore(uiStore, (s) => s.sessionId)
+      const storeLeft = useStore(uiStore, (s) => s.left)
+      const storeRight = useStore(uiStore, (s) => s.right)
       const contentRef = React.useRef(null)
       const composerRef = React.useRef(null)
       const refsRef = React.useRef({})
@@ -177,13 +198,13 @@
       const measuredRef = React.useRef(0)
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
-      useChatRelocation(ui.open, ui.sessionId, refsRef)
+      useChatRelocation(open, sessionId, refsRef)
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
 
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const node = mainRef.current
         if (!node) return undefined
         const apply = () => {
@@ -203,10 +224,10 @@
           if (observer) observer.disconnect()
           window.removeEventListener('resize', apply)
         }
-      }, [ui.open])
+      }, [open])
 
-      const left = Number(ui.left) || DEFAULT_LEFT
-      const right = Number(ui.right) || DEFAULT_RIGHT
+      const left = Number(storeLeft) || DEFAULT_LEFT
+      const right = Number(storeRight) || DEFAULT_RIGHT
       const compact = !manual && wantsCompact(mainWidth, left, right)
       const sizes = compact ? compactWidths(mainWidth) : null
       const paneLeft = sizes ? sizes.left : left
@@ -222,21 +243,41 @@
       }
 
       React.useEffect(() => {
-        // getComputedStyle forces a style recalc; the theme changes far less often
-        // than every 1.5s, and this timer used to tick right through scrolling.
-        const timer = window.setInterval(() => {
-          if (document.hidden) return
+        // readTheme() forces a computed-style read, so do it when the theme
+        // actually changes (attributes on the document) and keep only a slow
+        // fallback for CSS-variable-only theme switches.
+        let last = theme
+        const sync = () => {
+          if (typeof document !== 'undefined' && document.hidden) return
           const next = readTheme()
-          setTheme((prev) => (prev === next ? prev : next))
-        }, 3000)
-        return () => window.clearInterval(timer)
+          if (next === last) return
+          last = next
+          setTheme(next)
+        }
+        const timer = window.setInterval(sync, 15000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) sync()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        let observer = null
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          observer = new MutationObserver(sync)
+          const filter = ['class', 'style', 'data-theme', 'data-color-scheme', 'data-mode']
+          observer.observe(document.documentElement, { attributes: true, attributeFilter: filter })
+          if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: filter })
+        }
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+          if (observer) observer.disconnect()
+        }
       }, [])
 
       // The diff tab lives outside our panes, so this one listens on the document.
       // Its file-name button must keep opening the switch menu; what is taken over
       // is the header's "open file" tool, plus Ctrl/Cmd+click on the name itself.
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const onClick = (event) => {
           if (event.button !== 0) return
           const target = event.target
@@ -253,20 +294,20 @@
         }
         document.addEventListener('click', onClick, true)
         return () => document.removeEventListener('click', onClick, true)
-      }, [ui.open])
+      }, [open])
 
       React.useEffect(() => {
-        if (!ui.open || !DEBUG) return undefined
+        if (!open || !DEBUG) return undefined
         const timer = window.setTimeout(measureLayout, 1500)
         const probeTimer = window.setTimeout(probeStyles, 2200)
         return () => {
           window.clearTimeout(timer)
           window.clearTimeout(probeTimer)
         }
-      }, [ui.open])
+      }, [open])
 
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const onKey = (event) => {
           // Ctrl+J opens a system terminal window in the workspace directory. Alt
           // is accepted as well because a browser tab spends Ctrl+J on its download
@@ -317,9 +358,9 @@
           window.removeEventListener('keydown', onKey, true)
           window.removeEventListener('beforeunload', saveIdeState)
         }
-      }, [ui.open])
+      }, [open])
 
-      if (!ui.open) return null
+      if (!open) return null
 
       return h(
         'div',
@@ -328,7 +369,7 @@
           'div',
           { className: 'dide-topbar' },
           h('span', { className: 'dide-brand' }, 'IDE'),
-          h(RootPath),
+          h(MemoRootPath),
           h(
             'button',
             {
@@ -350,7 +391,7 @@
             },
             t('welcome.openWorkspace'),
           ),
-          h(TerminalToggleButton),
+          h(MemoTerminalToggleButton),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
             'button',
@@ -372,11 +413,11 @@
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(FilePane)),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(MemoFilePane)),
           h(Resizer, { side: 'left', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(TerminalDrawer), h(StatusBar)),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(MemoEditorPane), h(MemoTerminalDrawer), h(MemoStatusBar)),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(ChatPane, { contentRef, composerRef })),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(MemoChatPane, { contentRef, composerRef })),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),

@@ -13,6 +13,7 @@
   },
   "files": [
     "index.js",
+    "search-worker.js",
     "client.js",
     "src",
     "cordis.patch.yml",

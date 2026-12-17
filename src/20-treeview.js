@@ -47,10 +47,35 @@
       return FILE_COLORS[ext] || 'var(--dide-label-3)'
     }
 
-    // Rows take the tree snapshot and a precomputed `active` flag as props so they
-    // can be memoised: editorStore changes on every keystroke, and each row used to
-    // subscribe to it and re-render the whole tree per character.
-    function TreeRowInner({ entry, depth, tree, active, activePath }) {
+    // Stable numeric ids make a reference slice selectable through the primitive
+    // selector in useStore: unchanged arrays keep their id, replaced arrays get a
+    // new one. This lets one folder load or one active-path change wake only the
+    // rows whose own slice changed instead of invalidating the whole memoised tree.
+    const sliceIds = new WeakMap()
+    let sliceSerial = 0
+    function sliceId(value) {
+      if (!value || typeof value !== 'object') return 0
+      let id = sliceIds.get(value)
+      if (!id) {
+        sliceSerial += 1
+        id = sliceSerial
+        sliceIds.set(value, id)
+      }
+      return id
+    }
+
+    // Each row subscribes only to its own expanded/loading/children identity and
+    // whether it is the active file. Passing the whole tree snapshot and the
+    // global activePath through every row made every treeStore.set invalidate
+    // all visible rows (one expand writes loading + entries + expanded).
+    function TreeRowInner({ entry, depth }) {
+      useStore(treeStore, (s) => (
+        sliceId(s.entries[entry.path]) * 4 +
+        (s.expanded[entry.path] ? 1 : 0) +
+        (s.loading[entry.path] ? 2 : 0)
+      ))
+      const active = useStore(editorStore, (s) => s.active === entry.path)
+      const tree = treeStore.get()
       const expanded = Boolean(tree.expanded[entry.path])
       const loading = Boolean(tree.loading[entry.path])
       const children = tree.entries[entry.path]
@@ -97,9 +122,6 @@
                   key: child.path,
                   entry: child,
                   depth: depth + 1,
-                  tree: tree,
-                  activePath: activePath,
-                  active: child.path === activePath,
                 }),
               ),
             )
@@ -197,17 +219,25 @@
     }
 
     function SearchResults() {
-      const search = useStore(searchStore)
-      const root = useStore(uiStore).root
-      const query = search.query.trim()
+      const query = useStore(searchStore, (s) => s.query)
+      const mode = useStore(searchStore, (s) => s.mode)
+      const scanning = useStore(searchStore, (s) => s.scanning)
+      const scanned = useStore(searchStore, (s) => s.scanned)
+      const timedOut = useStore(searchStore, (s) => s.timedOut)
+      // Results are replaced (never mutated) on each scan; sliceId keeps
+      // treeRatio drags from re-rendering the hit list.
+      useStore(searchStore, (s) => sliceId(s.results))
+      const results = searchStore.get().results
+      const root = useStore(uiStore, (s) => s.root)
+      const trimmed = query.trim()
       // An empty box means "show me the tree again": no overlay at all.
-      if (!query) return null
-      if (search.mode === 'name') {
+      if (!trimmed) return null
+      if (mode === 'name') {
         // Filename hits are files, not lines: render a file list, no line numbers.
         // Dedupe by path so an older host that answers with content rows still
         // renders one row per file.
         const seen = new Set()
-        const files = search.results.filter((hit) => {
+        const files = results.filter((hit) => {
           if (seen.has(hit.path)) return false
           seen.add(hit.path)
           return true
@@ -218,10 +248,10 @@
           h(
             'div',
             { className: 'dide-search-meta' },
-            (search.scanning
+            (scanning
               ? t('search.placeholderName')
-              : t('search.metaFiles', { files: files.length, scanned: search.scanned })) +
-              (search.timedOut ? ' · ' + t('search.timedOut') : ''),
+              : t('search.metaFiles', { files: files.length, scanned })) +
+              (timedOut ? ' · ' + t('search.timedOut') : ''),
           ),
           h(
             'div',
@@ -240,7 +270,7 @@
       }
       // Content hits stay grouped by file with line numbers.
       const groups = new Map()
-      for (const hit of search.results) {
+      for (const hit of results) {
         const list = groups.get(hit.path) || []
         list.push(hit)
         groups.set(hit.path, list)
@@ -263,7 +293,7 @@
                 key: path + ':' + hit.line + ':' + (hit.text || '').length,
                 className: 'dide-hit',
                 title: path + ':' + hit.line,
-                onClick: () => void openSearchHit(hit, search.query),
+                onClick: () => void openSearchHit(hit, query),
               },
               h('span', { className: 'dide-hit-line' }, ':' + hit.line),
               h('div', { className: 'dide-hit-text' }, (hit.text || '').trim().slice(0, 160)),
@@ -277,30 +307,101 @@
         h(
           'div',
           { className: 'dide-search-meta' },
-          search.scanning
+          scanning
             ? t('search.contentLabel')
-            : t('search.metaHits', { hits: search.results.length, groups: groups.size, scanned: search.scanned }),
+            : t('search.metaHits', { hits: results.length, groups: groups.size, scanned }),
         ),
         h('div', { className: 'dide-results-scroll' }, rows),
       )
     }
 
+    // Kept outside FilePane so typing a query or toggling a filter re-renders
+    // only this small control strip, not the tree header/layout around it.
+    function SearchControls() {
+      const query = useStore(searchStore, (s) => s.query)
+      const mode = useStore(searchStore, (s) => s.mode)
+      const caseSensitive = useStore(searchStore, (s) => s.caseSensitive)
+      const regex = useStore(searchStore, (s) => s.regex)
+      return h(
+        'div',
+        { className: 'dide-search-bottom' },
+        h(
+          'div',
+          { className: 'dide-search-filters' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (mode === 'name' ? ' is-on' : ''),
+              title: t('search.nameOnly'),
+              onClick: () => setSearchOption({ mode: mode === 'name' ? 'content' : 'name' }),
+            },
+            t('search.nameLabel'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (caseSensitive ? ' is-on' : ''),
+              title: t('search.case'),
+              onClick: () => setSearchOption({ caseSensitive: !caseSensitive }),
+            },
+            'Aa',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (regex ? ' is-on' : ''),
+              title: t('search.regex'),
+              onClick: () => setSearchOption({ regex: !regex }),
+            },
+            '.*',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-search-box' },
+          h(Icon, { name: 'search' }),
+          h('input', {
+            className: 'dide-search-input',
+            placeholder: mode === 'name' ? t('search.placeholderName') : t('search.placeholderContent'),
+            value: query,
+            onChange: (event) => void runSearch(event.target.value),
+          }),
+        ),
+      )
+    }
+    const MemoSearchControls = React.memo(SearchControls)
+    const MemoSearchResults = React.memo(SearchResults)
+
+    // Root rows subscribe to child-slice updates themselves. FilePane does not
+    // subscribe to the tree contents, so search input and splitter drags cannot
+    // re-render the tree.
+    function TreeRows({ root }) {
+      useStore(treeStore, (s) => (root ? sliceId(s.entries[root]) : 0))
+      const entries = root ? treeStore.get().entries[root] : null
+      if (!entries) {
+        return h('div', { className: 'dide-empty' }, root ? t('tree.loading') : t('tree.openSessionFirst'))
+      }
+      return entries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+    }
+    const MemoTreeRows = React.memo(TreeRows)
+
     function FilePane() {
-      const ui = useStore(uiStore)
-      const tree = useStore(treeStore)
-      const search = useStore(searchStore)
-      const activePath = useStore(editorStore).active
+      const root = useStore(uiStore, (s) => s.root)
+      const treeHidden = useStore(treeStore, (s) => s.hidden)
+      const showing = useStore(searchStore, (s) => Boolean(s.query.trim()))
+      const treeRatio = useStore(searchStore, (s) => s.treeRatio)
       const treeRef = React.useRef(null)
       const bodyRef = React.useRef(null)
-      const showing = Boolean(search.query.trim())
-      const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
         'div',
         { className: 'dide-files' },
         h(
           'div',
           { className: 'dide-files-head' },
-          h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : t('common.untitledRoot')),
+          h('span', { className: 'dide-files-title', title: root || '' }, root ? nameOf(root) || root : t('common.untitledRoot')),
           h(
             'button',
             {
@@ -308,7 +409,7 @@
               className: 'dide-icon-btn',
               title: t('tree.newEntryHint'),
               onClick: (event) => {
-                const dir = ui.root
+                const dir = root
                 if (!dir) return
                 const box = event.currentTarget.getBoundingClientRect()
                 openMenu(Math.round(box.left), Math.round(box.bottom + 4), [
@@ -323,8 +424,8 @@
             'button',
             {
               type: 'button',
-              className: 'dide-icon-btn' + (tree.hidden ? ' dide-icon-btn-on' : ''),
-              title: tree.hidden ? t('tree.hideHidden') : t('tree.showHidden'),
+              className: 'dide-icon-btn' + (treeHidden ? ' dide-icon-btn-on' : ''),
+              title: treeHidden ? t('tree.hideHidden') : t('tree.showHidden'),
               onClick: () => {
                 treeStore.set((s) => ({ hidden: !s.hidden, entries: {} }))
                 void refreshTree()
@@ -345,26 +446,11 @@
             'div',
             {
               className: 'dide-tree-wrap',
-              style: showing ? { flex: search.treeRatio + ' 1 0' } : undefined,
+              style: showing ? { flex: treeRatio + ' 1 0' } : undefined,
             },
-            h(
-              'div',
-              { className: 'dide-tree', ref: treeRef },
-              rootEntries
-                ? rootEntries.map((entry) =>
-                    h(TreeRow, {
-                      key: entry.path,
-                      entry: entry,
-                      depth: 0,
-                      tree: tree,
-                      activePath: activePath,
-                      active: entry.path === activePath,
-                    }),
-                  )
-                : h('div', { className: 'dide-empty' }, ui.root ? t('tree.loading') : t('tree.openSessionFirst')),
-            ),
+            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root })),
             // Same overlay scrollbar as the editor: one component, one palette.
-            h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
+            h(VScroll, { targetRef: treeRef, flag: root || '' }),
           ),
           showing
             ? h('div', {
@@ -376,62 +462,14 @@
           showing
             ? h(
                 'div',
-                { className: 'dide-results-pane', style: { flex: 1 - search.treeRatio + ' 1 0' } },
-                h(SearchResults),
+                { className: 'dide-results-pane', style: { flex: 1 - treeRatio + ' 1 0' } },
+                h(MemoSearchResults),
               )
             : null,
         ),
         // Search lives at the bottom edge of the column: the tree keeps the full
         // height, and clearing the box simply uncovers it again.
-        h(
-          'div',
-          { className: 'dide-search-bottom' },
-          h(
-            'div',
-            { className: 'dide-search-filters' },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
-                title: t('search.nameOnly'),
-                onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
-              },
-              t('search.nameLabel'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
-                title: t('search.case'),
-                onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
-              },
-              'Aa',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
-                title: t('search.regex'),
-                onClick: () => setSearchOption({ regex: !search.regex }),
-              },
-              '.*',
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dide-search-box' },
-            h(Icon, { name: 'search' }),
-            h('input', {
-              className: 'dide-search-input',
-              placeholder: search.mode === 'name' ? t('search.placeholderName') : t('search.placeholderContent'),
-              value: search.query,
-              onChange: (event) => void runSearch(event.target.value),
-            }),
-          ),
-        ),
+        h(MemoSearchControls),
       )
     }
 

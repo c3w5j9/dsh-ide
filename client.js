@@ -511,10 +511,39 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function useStore(store) {
+    // `select` is optional. Components that only care about one primitive slice
+    // (the tree root, the status message, the search overlay flag) pass a
+    // selector so unrelated writes - especially a divider drag updating left /
+    // right on every frame - do not re-render their whole subtree.
+    function useStore(store, select) {
       const [, force] = React.useReducer((x) => x + 1, 0)
-      React.useEffect(() => store.subscribe(force), [store])
-      return store.get()
+      const selectRef = React.useRef(select)
+      selectRef.current = select
+      const snapshotRef = React.useRef(undefined)
+      const hasSnapshot = React.useRef(false)
+      const read = () => {
+        const pick = selectRef.current
+        return pick ? pick(store.get()) : store.get()
+      }
+      if (!hasSnapshot.current) {
+        snapshotRef.current = read()
+        hasSnapshot.current = true
+      }
+      React.useEffect(() => {
+        snapshotRef.current = read()
+        return store.subscribe(() => {
+          const next = read()
+          if (selectRef.current) {
+            if (Object.is(next, snapshotRef.current)) return
+            snapshotRef.current = next
+            force()
+            return
+          }
+          snapshotRef.current = next
+          force()
+        })
+      }, [store])
+      return read()
     }
 
     // The bundle revision this page actually loaded. Shown in the status bar so
@@ -638,9 +667,20 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // The lowercase copy is only needed until the document text changes. A
+    // query edit used to copy the entire file again (5-7 ms on a 1.7 MB tab)
+    // even though the haystack was identical.
+    let findLowerCache = { text: null, lower: '' }
+    function lowerForFind(text) {
+      if (findLowerCache.text === text) return findLowerCache.lower
+      const lower = text.toLowerCase()
+      findLowerCache = { text, lower }
+      return lower
+    }
+
     function findMatches(text, query, caseSensitive) {
       if (!query) return []
-      const haystack = caseSensitive ? text : text.toLowerCase()
+      const haystack = caseSensitive ? text : lowerForFind(text)
       const needle = caseSensitive ? query : query.toLowerCase()
       const hits = []
       let from = 0
@@ -701,23 +741,29 @@ window.__ModuleLoader__.load({
       return `${API}/raw?${query.toString()}`
     }
 
-    async function get(op, params) {
+    async function get(op, params, options) {
       const query = new URLSearchParams()
       for (const [key, value] of Object.entries({ ...scopeFields(), ...(params || {}) })) {
         if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
       }
-      const response = await fetch(`${API}/${op}?${query.toString()}`, { credentials: 'same-origin' })
+      const signal = options && options.signal
+      const response = await fetch(`${API}/${op}?${query.toString()}`, {
+        credentials: 'same-origin',
+        ...(signal ? { signal } : {}),
+      })
       const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`)
       return data
     }
 
-    async function postTo(op, payload) {
+    async function postTo(op, payload, options) {
+      const signal = options && options.signal
       const response = await fetch(`${API}/${op}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ ...scopeFields(), ...(payload || {}) }),
+        ...(signal ? { signal } : {}),
       })
       const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!response.ok || data.ok === false) {
@@ -737,23 +783,69 @@ window.__ModuleLoader__.load({
       uiStore.set({ message })
     }
 
-    async function loadDir(dir, force) {
-      const state = treeStore.get()
-      if (!force && state.entries[dir]) return
-      treeStore.set((s) => ({ loading: { ...s.loading, [dir]: true } }))
-      try {
-        const data = await get('tree', {
-          path: dir,
-          hidden: treeStore.get().hidden ? '1' : '',
-        })
-        treeStore.set((s) => ({
-          entries: { ...s.entries, [dir]: data.entries },
-          loading: { ...s.loading, [dir]: false },
-        }))
-      } catch (error) {
-        treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
-        setMessage(t('msg.dirFailed', { error: error.message }))
+    // A generation invalidates every in-flight tree response on refresh/root
+    // switch; dirRequests dedupes concurrent loads of the same directory and
+    // lets a forced reload cancel (and supersede) an older one.
+    let treeGeneration = 0
+    const dirRequests = new Map()
+    const DIR_LOAD_CONCURRENCY = 4
+
+    async function runLimited(items, limit, worker) {
+      let next = 0
+      const width = Math.min(Math.max(1, limit || 1), items.length)
+      const runners = []
+      for (let index = 0; index < width; index += 1) {
+        runners.push((async () => {
+          while (next < items.length) {
+            const item = items[next]
+            next += 1
+            await worker(item)
+          }
+        })())
       }
+      await Promise.all(runners)
+    }
+
+    function loadDir(dir, force) {
+      const state = treeStore.get()
+      if (!force && state.entries[dir]) return Promise.resolve()
+      const root = uiStore.get().root || ''
+      const hidden = Boolean(state.hidden)
+      const key = root + '\0' + (hidden ? '1' : '0') + '\0' + dir
+      const generation = treeGeneration
+      const current = dirRequests.get(key)
+      if (current && !force && current.generation === generation) return current.promise
+      if (current && current.controller) current.controller.abort()
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const record = { generation, root, controller }
+      const promise = (async () => {
+        treeStore.set((s) => ({ loading: { ...s.loading, [dir]: true } }))
+        try {
+          const data = await get(
+            'tree',
+            { path: dir, hidden },
+            controller ? { signal: controller.signal } : undefined,
+          )
+          if (generation !== treeGeneration || dirRequests.get(key) !== record || (uiStore.get().root || '') !== root) return
+          treeStore.set((s) => ({
+            entries: { ...s.entries, [dir]: data.entries },
+            loading: { ...s.loading, [dir]: false },
+          }))
+        } catch (error) {
+          if (generation !== treeGeneration || dirRequests.get(key) !== record || (uiStore.get().root || '') !== root) return
+          treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
+          if (!error || error.name !== 'AbortError') setMessage(t('msg.dirFailed', { error: error.message }))
+        } finally {
+          if (dirRequests.get(key) === record) dirRequests.delete(key)
+        }
+      })()
+      record.promise = promise
+      dirRequests.set(key, record)
+      return promise
+    }
+
+    async function loadDirs(dirs, force, limit) {
+      await runLimited(dirs || [], limit || DIR_LOAD_CONCURRENCY, (dir) => loadDir(dir, Boolean(force)))
     }
 
     // Every directory between the workspace root and `path`, root first. The tree
@@ -797,10 +889,17 @@ window.__ModuleLoader__.load({
       if (!root) return
       const base = keepExpanded && typeof keepExpanded === 'object' ? keepExpanded : treeStore.get().expanded
       const expanded = { ...base, [root]: true }
+      treeGeneration += 1
+      const generation = treeGeneration
+      for (const request of dirRequests.values()) {
+        if (request.controller) request.controller.abort()
+      }
+      dirRequests.clear()
       treeStore.set({ entries: {}, loading: {}, expanded })
       await loadDir(root, true)
+      if (generation !== treeGeneration) return
       const extra = Object.keys(expanded).filter((dir) => dir !== root)
-      if (extra.length) await Promise.all(extra.map((dir) => loadDir(dir, true)))
+      if (extra.length) await loadDirs(extra, true, DIR_LOAD_CONCURRENCY)
     }
 
     /* ---------------------------------------------------------------- editor */
@@ -876,6 +975,16 @@ window.__ModuleLoader__.load({
     // length (a → b) left the old lines painted until the size changed.
     let documentSerial = 0
     const documentIds = new WeakMap()
+    // The textarea tells us where the caret landed after an input event; using
+    // that position avoids diffing the whole file character by character (which
+    // was slower than splitting it). Consumed by the next buildDocument call and
+    // only trusted when the suffix after the edited line still matches.
+    const editHints = new Map()
+    function setEditHint(path, text, caret) {
+      editHints.set(path, { text, caret })
+      if (editHints.size > 16) editHints.delete(editHints.keys().next().value)
+    }
+
     function docId(doc) {
       if (!doc) return 0
       if (!documentIds.has(doc)) {
@@ -890,6 +999,76 @@ window.__ModuleLoader__.load({
       const path = tab ? tab.path : ''
       const cached = documentCache.get(path)
       if (cached && cached.text === text) return cached.doc
+      const hint = editHints.get(path)
+      if (hint) editHints.delete(path)
+
+      // Typing inside one logical line is by far the common edit. With the caret
+      // from the input event we can rebuild just that line and shift the starts
+      // after it, instead of splitting and re-scanning the whole file on every
+      // keystroke.
+      if (hint && hint.text === text && cached && cached.doc && cached.text && text) {
+        const oldText = cached.text
+        const oldDoc = cached.doc
+        const caret = Math.max(0, Math.min(text.length, Number(hint.caret) || 0))
+        const lineStart = text.lastIndexOf('\n', caret - 1) + 1
+        let rowIndex = -1
+        let low = 0
+        let high = oldDoc.starts.length - 1
+        while (low <= high) {
+          const mid = (low + high) >> 1
+          if (oldDoc.starts[mid] === lineStart) {
+            rowIndex = mid
+            break
+          }
+          if (oldDoc.starts[mid] < lineStart) low = mid + 1
+          else high = mid - 1
+        }
+        if (rowIndex >= 0 && oldDoc.rows.length && oldDoc.starts.length === oldDoc.rows.length) {
+          const lineEnd = text.indexOf('\n', caret)
+          const newNextStart = lineEnd < 0 ? text.length : lineEnd + 1
+          const oldNextStart = rowIndex + 1 < oldDoc.starts.length ? oldDoc.starts[rowIndex + 1] : oldText.length
+          const sameSuffixLength = text.length - newNextStart === oldText.length - oldNextStart
+          const suffix = text.slice(newNextStart)
+          const prefix = text.slice(0, lineStart)
+          const sameSuffix =
+            sameSuffixLength &&
+            (suffix.length === 0 ? oldNextStart === oldText.length : oldText.endsWith(suffix))
+          // Both sides of the edited line must be unchanged. Checking only the
+          // suffix would accept a multi-line replacement whose caret lands on
+          // its last line, or a stale caret on an unchanged later line.
+          const samePrefix = lineStart === 0 || oldText.startsWith(prefix)
+          // Adding or removing the newline at the end of the last row leaves an
+          // empty suffix on both sides, so compare the row-count shape too.
+          const sameRowShape = (lineEnd >= 0) === (rowIndex + 1 < oldDoc.starts.length)
+          const oldRow = oldDoc.rows[rowIndex]
+          if (sameRowShape && sameSuffix && samePrefix && typeof oldRow === 'string') {
+            const nextRow = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd)
+            // An identical line means the real change is elsewhere (or a stale
+            // caret landed on a later row); let the full rebuild handle it.
+            if (nextRow !== oldRow) {
+              const rows = oldDoc.rows.slice()
+              rows[rowIndex] = nextRow
+              const starts = oldDoc.starts.slice()
+              const shift = text.length - oldText.length
+              for (let index = rowIndex + 1; index < starts.length; index += 1) starts[index] += shift
+              let longest = oldDoc.longest
+              if (nextRow.length > longest || oldRow.length === longest) {
+                longest = 0
+                for (let index = 0; index < rows.length; index += 1) {
+                  if (rows[index].length > longest) longest = rows[index].length
+                }
+              }
+              const lineCount = rows.length
+              const plainMode = text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)
+              if (!plainMode) {
+                const doc = { text, rows, starts, plainMode: false, longest, lineCount }
+                documentCache.set(path, { text, doc })
+                return doc
+              }
+            }
+          }
+        }
+      }
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide
@@ -1216,6 +1395,16 @@ window.__ModuleLoader__.load({
 
     let searchToken = 0
     let searchTimer = 0
+    let searchAbort = null
+
+    function cancelSearchRequest() {
+      window.clearTimeout(searchTimer)
+      searchTimer = 0
+      if (searchAbort) {
+        searchAbort.abort()
+        searchAbort = null
+      }
+    }
 
     function setSearchOption(patch) {
       searchStore.set(patch)
@@ -1245,7 +1434,7 @@ window.__ModuleLoader__.load({
     async function runSearch(query) {
       searchStore.set({ query })
       const token = ++searchToken
-      window.clearTimeout(searchTimer)
+      cancelSearchRequest()
       if (query.trim().length < 2) {
         searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
         return
@@ -1254,26 +1443,34 @@ window.__ModuleLoader__.load({
       // One scan per pause instead of one per keystroke: the host walks the tree
       // per request, and typing a word used to queue that walk eight times.
       searchTimer = window.setTimeout(() => {
-        void scanTree(query, token)
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        searchAbort = controller
+        void scanTree(query, token, controller)
       }, 220)
     }
 
-    async function scanTree(query, token) {
+    async function scanTree(query, token, controller) {
       const options = searchStore.get()
       try {
-        const data = await get('search', {
-          q: query,
-          limit: 80,
-          mode: options.mode === 'name' ? 'name' : '',
-          case: options.caseSensitive ? '1' : '',
-          regex: options.regex ? '1' : '',
-        })
+        const data = await get(
+          'search',
+          {
+            q: query,
+            limit: 80,
+            mode: options.mode === 'name' ? 'name' : '',
+            case: options.caseSensitive ? '1' : '',
+            regex: options.regex ? '1' : '',
+          },
+          controller ? { signal: controller.signal } : undefined,
+        )
         if (token !== searchToken) return
         searchStore.set({ results: data.results, scanning: false, scanned: data.scanned, timedOut: Boolean(data.timedOut) })
       } catch (error) {
-        if (token !== searchToken) return
+        if (token !== searchToken || (error && error.name === 'AbortError')) return
         searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
         setMessage(t('msg.searchFailed', { error: error.message }))
+      } finally {
+        if (controller && searchAbort === controller) searchAbort = null
       }
     }
 
@@ -1318,17 +1515,49 @@ window.__ModuleLoader__.load({
     // Reopen the remembered tabs from disk (paths only), then restore their view
     // mode and the tab that was active.
     async function restoreTabs(saved) {
-      const items = Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []
-      for (const item of items) {
-        if (!item || typeof item.path !== 'string') continue
+      const seen = new Set()
+      const items = (Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []).filter((item) => {
+        if (!item || typeof item.path !== 'string' || seen.has(item.path)) return false
+        seen.add(item.path)
+        return true
+      })
+      if (!items.length) return
+      const activePath =
+        saved && typeof saved.active === 'string' && items.some((item) => item.path === saved.active)
+          ? saved.active
+          : null
+      const first = items.find((item) => item.path === activePath) || items[0]
+      const openOne = async (item) => {
         await openFile(item.path)
         const tab = editorStore.get().tabs.find((entry) => entry.path === item.path)
         if (tab && (item.mode === 'preview' || item.mode === 'edit') && tab.mode !== item.mode) {
           patchTab(item.path, () => ({ mode: item.mode }))
         }
       }
-      if (saved && saved.active && editorStore.get().tabs.some((tab) => tab.path === saved.active)) {
-        editorStore.set({ active: saved.active })
+      // The active document opens alone first so the first paint is useful even
+      // when there are a dozen remembered tabs. The rest follow in small batches
+      // and never steal focus from the tab the user deliberately activated.
+      await openOne(first)
+      if (activePath && editorStore.get().active === first.path) editorStore.set({ active: activePath })
+      const rest = items.filter((item) => item !== first)
+      for (let index = 0; index < rest.length; index += 3) {
+        await Promise.all(
+          rest.slice(index, index + 3).map(async (item) => {
+            await openOne(item)
+            if (!activePath) return
+            const state = editorStore.get()
+            if (state.active === item.path && state.tabs.some((tab) => tab.path === activePath)) {
+              editorStore.set({ active: activePath })
+            }
+          }),
+        )
+      }
+      // Preserve the old sequential-restore outcome when there was no saved
+      // active tab: the last successfully reopened one becomes active.
+      if (!activePath) {
+        const opened = new Set(editorStore.get().tabs.map((tab) => tab.path))
+        const fallback = [...items].reverse().find((item) => opened.has(item.path))
+        if (fallback && editorStore.get().active !== fallback.path) editorStore.set({ active: fallback.path })
       }
     }
 
@@ -1734,7 +1963,7 @@ window.__ModuleLoader__.load({
       const expanded = { ...treeStore.get().expanded }
       for (const dir of dirs) expanded[dir.path] = true
       treeStore.set({ expanded })
-      await Promise.all(dirs.map((dir) => loadDir(dir.path, false)))
+      await loadDirs(dirs.map((dir) => dir.path), false, 4)
     }
 
     /* --------------------------------------------------------------- file ops */
@@ -2019,10 +2248,20 @@ window.__ModuleLoader__.load({
     // probe per tick (instead of one `stat` per tab) keeps the cost flat as tabs
     // accumulate, and a hidden page skips the tick entirely.
     let watchTimer = 0
+    let watchBusy = false
+    let watchAbort = null
+    let watchRun = 0
     function startFileWatch() {
       window.clearInterval(watchTimer)
+      if (watchAbort) {
+        watchAbort.abort()
+        watchAbort = null
+      }
+      watchRun += 1
+      const run = watchRun
+      watchBusy = false
       watchTimer = window.setInterval(async () => {
-        if (document.hidden || !uiStore.get().open) return
+        if (watchBusy || run !== watchRun || document.hidden || !uiStore.get().open) return
         const tabs = editorStore
           .get()
           .tabs.filter(
@@ -2035,32 +2274,66 @@ window.__ModuleLoader__.load({
                 tab.kind === 'sheet'),
           )
         if (!tabs.length) return
-        let versions
+        watchBusy = true
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        watchAbort = controller
         try {
-          // The Host caps one stats call at 64 paths; a page with more tabs used
-          // to leave everything past the cap unwatched for good. Batches of 60
-          // keep a little room around that ceiling.
-          versions = {}
-          for (let index = 0; index < tabs.length; index += 60) {
-            const batch = tabs.slice(index, index + 60)
-            const data = await postTo('stats', { paths: batch.map((tab) => tab.path) })
-            Object.assign(versions, data.versions || {})
+          let versions
+          try {
+            // The Host caps one stats call at 64 paths; a page with more tabs used
+            // to leave everything past the cap unwatched for good. Batches of 60
+            // keep a little room around that ceiling.
+            versions = {}
+            for (let index = 0; index < tabs.length; index += 60) {
+              const batch = tabs.slice(index, index + 60)
+              const data = await postTo(
+                'stats',
+                { paths: batch.map((tab) => tab.path) },
+                controller ? { signal: controller.signal } : undefined,
+              )
+              Object.assign(versions, data.versions || {})
+            }
+          } catch (error) {
+            /* scope moved, aborted or the host restarted: the next tick retries */
+            return
           }
-        } catch {
-          /* scope moved or the host restarted: the next tick retries */
-          return
-        }
-        for (const tab of tabs) {
-          const next = versions ? versions[tab.path] : null
-          // null means the file is gone (or no longer reachable): that is an
-          // external change too, so the tab must stop pretending it is fine.
-          if (!next) {
-            if (!tab.stale) patchTab(tab.path, () => ({ stale: true }))
-            continue
+          if (run !== watchRun) return
+          const current = editorStore.get()
+          const activePath = current.active
+          const changed = []
+          for (const tab of tabs) {
+            const live = current.tabs.find((item) => item.path === tab.path)
+            if (!live) continue
+            const next = versions[live.path]
+            // null means the file is gone (or no longer reachable): that is an
+            // external change too, so the tab must stop pretending it is fine.
+            if (!next) {
+              if (!live.stale) patchTab(live.path, () => ({ stale: true }))
+              continue
+            }
+            if (next === live.version) continue
+            if (isDirty(live)) {
+              patchTab(live.path, () => ({ stale: true }))
+              continue
+            }
+            changed.push(live.path)
           }
-          if (next === tab.version) continue
-          if (isDirty(tab)) patchTab(tab.path, () => ({ stale: true }))
-          else await reloadTab(tab.path)
+          if (!changed.length) return
+          // The active document is refreshed first, then at most two at a time
+          // so a batch of changed previews cannot pile long parses together.
+          changed.sort((left, right) => Number(right === activePath) - Number(left === activePath))
+          let next = 0
+          if (activePath && changed[0] === activePath) {
+            await reloadTab(activePath)
+            next = 1
+          }
+          for (let index = next; index < changed.length; index += 2) {
+            if (run !== watchRun) return
+            await Promise.all(changed.slice(index, index + 2).map((path) => reloadTab(path)))
+          }
+        } finally {
+          if (watchAbort === controller) watchAbort = null
+          if (run === watchRun) watchBusy = false
         }
       }, 4000)
     }
@@ -2128,11 +2401,6 @@ window.__ModuleLoader__.load({
     const CHAT_SELECTOR = '[data-conversation-content][data-conversation-session]'
     const COMPOSER_SELECTOR = '[data-composer-seat]'
 
-    // Counted for the scroll jank probe: mutations inside the session pane mean the
-    // app is re-rendering the conversation, which competes with scrolling for the
-    // main thread.
-    let chatMutationCount = 0
-
     // Two app nodes are streamed into the right pane: the transcript region and,
     // separately, the composer seat. They must not overlap: pinning the composer
     // over the scroller covered streaming answers and blocked the wheel.
@@ -2157,23 +2425,60 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         let stopped = false
         const moved = new Map()
+        // Every deferred bottom pass is owned by this effect so closing or
+        // switching sessions cannot leave stale timers scanning a node that now
+        // belongs to the app again.
+        const timers = new Set()
+        const frames = new Set()
+        let observer = null
+        const discardOwnRecords = () => {
+          if (observer && typeof observer.takeRecords === 'function') observer.takeRecords()
+        }
         // The conversation is meant to sit at the newest message on both sides of
         // the switch. Reparenting resets the scroller, so the bottom is re-applied
         // a few times to survive the layout passes that follow a mount.
         const scrollToBottom = (node) => {
           const apply = () => {
             if (!node || !node.isConnected) return
-            const all = [node, ...node.querySelectorAll('*')]
-            for (const el of all) {
-              // Never touch the composer's own draft scroller.
-              if (el.closest && el.closest('[data-composer-seat]')) continue
+            // Never touch the composer's own draft scroller.
+            if (node.closest && node.closest('[data-composer-seat]')) return
+            const scrollOne = (el) => {
+              if (!el || !el.isConnected) return
+              if (el.closest && el.closest('[data-composer-seat]')) return
               if (el.scrollHeight > el.clientHeight + 2) el.scrollTop = el.scrollHeight
             }
+            let marked = false
+            try {
+              if (node.matches && node.matches('[data-conversation-scroll]')) marked = true
+              const scrollers = node.querySelectorAll ? node.querySelectorAll('[data-conversation-scroll]') : []
+              if (scrollers.length) {
+                marked = true
+                for (const el of scrollers) if (el !== node) scrollOne(el)
+              }
+            } catch {
+              marked = false
+            }
+            scrollOne(node)
+            if (marked) return
+            // Older host without the conversation scroll marker: keep the
+            // original fallback so bottom landing behaviour does not regress.
+            if (!node.querySelectorAll) return
+            for (const el of node.querySelectorAll('*')) scrollOne(el)
           }
           apply()
-          window.requestAnimationFrame(apply)
-          window.setTimeout(apply, 120)
-          window.setTimeout(apply, 420)
+          if (stopped) return
+          const frame = window.requestAnimationFrame(() => {
+            frames.delete(frame)
+            if (!stopped) apply()
+          })
+          frames.add(frame)
+          for (const delay of [120, 420]) {
+            const id = window.setTimeout(() => {
+              timers.delete(id)
+              if (!stopped) apply()
+            }, delay)
+            timers.add(id)
+          }
         }
 
         const slotOf = (target) => {
@@ -2212,7 +2517,7 @@ window.__ModuleLoader__.load({
           slot.appendChild(node)
           moved.set(target.key, { node, placeholder })
           scrollToBottom(node)
-          report('chat-attached', target.key + ' ' + describeEl(node))
+          if (DEBUG) report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }
 
@@ -2233,11 +2538,8 @@ window.__ModuleLoader__.load({
           report('chat-forgot', target.key)
         }
 
-        // layoutBlank reads rects, and a read right after the editor wrote scrollTop
-        // forces a full layout. The timer path therefore only re-measures every few
-        // seconds; anything that actually re-attached the conversation measures now.
         let lastBlank = 0
-        const sweep = (force) => {
+        const sweep = (forceBlank) => {
           let changed = false
           for (const target of RELOCATIONS) {
             const entry = moved.get(target.key)
@@ -2254,8 +2556,11 @@ window.__ModuleLoader__.load({
             }
             if (!moved.has(target.key) && attach(target)) changed = true
           }
+          // Our own move/placeholder edits are childList mutations too. Drop
+          // those records so attaching does not schedule a second sweep.
+          if (changed) discardOwnRecords()
           const now = Date.now()
-          if (force || changed || now - lastBlank > 4000) {
+          if (changed || forceBlank || now - lastBlank > 4000) {
             lastBlank = now
             layoutBlank()
           }
@@ -2269,26 +2574,31 @@ window.__ModuleLoader__.load({
         const layoutBlank = () => {
           const chat = document.querySelector('.dide-chat')
           if (!chat) return
-          const chatHeight = chat.getBoundingClientRect().height
-          if (!chatHeight) return
-          const content = document.querySelector('[data-dsh-ide-moved="content"]')
-          const contentHeight = content ? content.getBoundingClientRect().height : 0
           const sid = resolveSessionId()
-          let blank
-          if (!sid) {
-            blank = contentHeight < chatHeight * 0.55
-          } else {
+          let row = null
+          if (sid) {
             const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
             const source = service && service.list
             const rows = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : null
-            const row = rows && rows.byId ? rows.byId[sid] : null
+            row = rows && rows.byId ? rows.byId[sid] : null
+          }
+          let blank
+          if (row) {
             // The summary is authoritative: an empty session gets the full-pane
             // hero even if its (empty) transcript box happens to fill the body.
-            blank = row ? Boolean(row.blank) : contentHeight < chatHeight * 0.55
+            // Reading it before geometry avoids both forced layout reads.
+            blank = Boolean(row.blank)
+          } else {
+            const chatHeight = chat.getBoundingClientRect().height
+            if (!chatHeight) return
+            const content = document.querySelector('[data-dsh-ide-moved="content"]')
+            const contentHeight = content ? content.getBoundingClientRect().height : 0
+            blank = contentHeight < chatHeight * 0.55
           }
           chat.classList.toggle('dide-chat-blank', blank)
           if (DEBUG && !diagSent && typeof performance !== 'undefined') {
             diagSent = true
+            const content = document.querySelector('[data-dsh-ide-moved="content"]')
             const box = (selector) => {
               const el = document.querySelector(selector)
               if (!el) return null
@@ -2320,56 +2630,54 @@ window.__ModuleLoader__.load({
         sweep(true)
 
         // A transcript streams while it is open and the app remounts it on its
-        // own schedule, so polling every 400 ms left a visible gap. Child-list
-        // mutations now schedule a sweep (debounced, so a burst of streaming
-        // nodes costs one sweep) while a slow timer stays as the fallback for
-        // anything the observer cannot see.
-        let pending = 0
-        let lastSweep = Date.now()
-        const runSweep = (force) => {
+        // own schedule. Only mutations that can introduce or remove the
+        // conversation/composer node itself (the app's mount point is outside
+        // .dide-root) schedule a sweep; ordinary streaming childList churn inside
+        // our pane is ignored. The slow timer stays as the fallback.
+        let pendingFrame = 0
+        let pendingForce = false
+        const schedule = (forceBlank) => {
           if (stopped) return
-          lastSweep = Date.now()
-          sweep(force)
+          if (forceBlank) pendingForce = true
+          if (pendingFrame) return
+          pendingFrame = window.requestAnimationFrame(() => {
+            pendingFrame = 0
+            const force = pendingForce
+            pendingForce = false
+            if (stopped) return
+            sweep(force)
+          })
         }
-        const schedule = () => {
-          if (stopped || pending) return
-          const wait = Math.max(0, 120 - (Date.now() - lastSweep))
-          pending = window.setTimeout(() => {
-            pending = 0
-            runSweep(true)
-          }, wait)
+        const matchesRelocation = (node) => {
+          if (!node || node.nodeType !== 1) return false
+          if (node.matches && (node.matches(CHAT_SELECTOR) || node.matches(COMPOSER_SELECTOR))) return true
+          return Boolean(node.querySelector && node.querySelector(CHAT_SELECTOR + ',' + COMPOSER_SELECTOR))
         }
-
-        let observer = null
         if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
-          // Our own panes churn constantly while the editor scrolls, the tree loads
-          // or the status bar updates. None of that can move the conversation, and
-          // every scheduled sweep costs a forced layout - so those records are
-          // dropped before they schedule anything.
-          const ours = ['.dide-pane-mid', '.dide-pane-left', '.dide-topbar', '.dide-status', '.dide-palette', '.dide-menu']
           const relevant = (records) => {
             for (const record of records) {
-              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
-              if (!node || typeof node.closest !== 'function') return true
-              let inside = false
-              for (const selector of ours) {
-                if (node.closest(selector)) {
-                  inside = true
-                  break
+              if (record.type !== 'childList') continue
+              const target = record.target && record.target.nodeType === 1
+                ? record.target
+                : record.target && record.target.parentElement
+              if (target && typeof target.closest === 'function' && target.closest('.dide-root')) continue
+              const added = record.addedNodes
+              if (added) {
+                for (let index = 0; index < added.length; index += 1) {
+                  if (matchesRelocation(added[index])) return true
                 }
               }
-              if (!inside) return true
+              const removed = record.removedNodes
+              if (removed) {
+                for (let index = 0; index < removed.length; index += 1) {
+                  if (matchesRelocation(removed[index])) return true
+                }
+              }
             }
             return false
           }
           observer = new MutationObserver((records) => {
-            // Counted before filtering: a busy session pane is the other candidate
-            // for the long tasks that show up during scrolling.
-            for (const record of records) {
-              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
-              if (node && typeof node.closest === 'function' && node.closest('.dide-pane-right')) chatMutationCount += 1
-            }
-            if (relevant(records)) schedule()
+            if (!stopped && relevant(records)) schedule(true)
           })
           // Child lists only: attribute and text churn inside a streaming reply
           // happens constantly and never changes what we need to move.
@@ -2377,15 +2685,23 @@ window.__ModuleLoader__.load({
         }
         const timer = window.setInterval(() => {
           if (stopped) return
-          runSweep(false)
+          sweep(false)
         }, 1000)
 
         return () => {
           stopped = true
-          if (pending) window.clearTimeout(pending)
+          if (pendingFrame) {
+            window.cancelAnimationFrame(pendingFrame)
+            pendingFrame = 0
+          }
+          for (const id of timers) window.clearTimeout(id)
+          timers.clear()
+          for (const id of frames) window.cancelAnimationFrame(id)
+          frames.clear()
           if (observer) observer.disconnect()
           window.clearInterval(timer)
           for (const target of RELOCATIONS) detach(target)
+          discardOwnRecords()
         }
       }, [open, sessionId])
     }
@@ -3188,21 +3504,43 @@ window.__ModuleLoader__.load({
       const [chip, setChip] = React.useState(null)
       React.useEffect(() => {
         let timer = 0
+        let lastKey = ''
         const read = () => {
           // A hidden tab has nothing to mirror; polling it was pure waste.
           if (typeof document !== 'undefined' && document.hidden) return
           const next = readChipStyle()
-          setChip((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+          const key = next ? JSON.stringify(next) : ''
+          if (key === lastKey) return
+          lastKey = key
+          setChip(next)
         }
         read()
-        timer = window.setInterval(read, 2500)
-        return () => window.clearInterval(timer)
+        // Theme/style changes arrive through attributes on the document, so a
+        // slow fallback poll is enough; querying the whole DOM + reading computed
+        // style every 2.5s used to land in the middle of scrolling frames.
+        timer = window.setInterval(read, 10000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) read()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        let observer = null
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          observer = new MutationObserver(read)
+          const filter = ['class', 'style', 'lang', 'data-theme', 'data-color-scheme', 'data-mode']
+          observer.observe(document.documentElement, { attributes: true, attributeFilter: filter })
+          if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: filter })
+        }
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+          if (observer) observer.disconnect()
+        }
       }, [])
       return chip
     }
 
     function IdeButton(props) {
-      const open = useStore(uiStore).open
+      const open = useStore(uiStore, (s) => s.open)
       const chip = useChipStyle()
       return h(
         'button',
@@ -3244,14 +3582,15 @@ window.__ModuleLoader__.load({
     // Last-resort entry point: shows a small pill top-right whenever the header
     // seat has not rendered (for example after a host header refactor).
     function IdeLauncher() {
-      const ui = useStore(uiStore)
-      const header = useStore(headerStore)
-      if (ui.open || header.mounted) return null
+      const open = useStore(uiStore, (s) => s.open)
+      const mounted = useStore(headerStore, (s) => s.mounted)
+      if (open || mounted) return null
       return h(IdeButton, { floating: true })
     }
 
     // Coloured dot per file family: the tree gains information without a second
     // icon set.
+
     const FILE_COLORS = {
       py: '#3572a5',
       js: '#e0c53c',
@@ -3299,10 +3638,35 @@ window.__ModuleLoader__.load({
       return FILE_COLORS[ext] || 'var(--dide-label-3)'
     }
 
-    // Rows take the tree snapshot and a precomputed `active` flag as props so they
-    // can be memoised: editorStore changes on every keystroke, and each row used to
-    // subscribe to it and re-render the whole tree per character.
-    function TreeRowInner({ entry, depth, tree, active, activePath }) {
+    // Stable numeric ids make a reference slice selectable through the primitive
+    // selector in useStore: unchanged arrays keep their id, replaced arrays get a
+    // new one. This lets one folder load or one active-path change wake only the
+    // rows whose own slice changed instead of invalidating the whole memoised tree.
+    const sliceIds = new WeakMap()
+    let sliceSerial = 0
+    function sliceId(value) {
+      if (!value || typeof value !== 'object') return 0
+      let id = sliceIds.get(value)
+      if (!id) {
+        sliceSerial += 1
+        id = sliceSerial
+        sliceIds.set(value, id)
+      }
+      return id
+    }
+
+    // Each row subscribes only to its own expanded/loading/children identity and
+    // whether it is the active file. Passing the whole tree snapshot and the
+    // global activePath through every row made every treeStore.set invalidate
+    // all visible rows (one expand writes loading + entries + expanded).
+    function TreeRowInner({ entry, depth }) {
+      useStore(treeStore, (s) => (
+        sliceId(s.entries[entry.path]) * 4 +
+        (s.expanded[entry.path] ? 1 : 0) +
+        (s.loading[entry.path] ? 2 : 0)
+      ))
+      const active = useStore(editorStore, (s) => s.active === entry.path)
+      const tree = treeStore.get()
       const expanded = Boolean(tree.expanded[entry.path])
       const loading = Boolean(tree.loading[entry.path])
       const children = tree.entries[entry.path]
@@ -3349,9 +3713,6 @@ window.__ModuleLoader__.load({
                   key: child.path,
                   entry: child,
                   depth: depth + 1,
-                  tree: tree,
-                  activePath: activePath,
-                  active: child.path === activePath,
                 }),
               ),
             )
@@ -3449,17 +3810,25 @@ window.__ModuleLoader__.load({
     }
 
     function SearchResults() {
-      const search = useStore(searchStore)
-      const root = useStore(uiStore).root
-      const query = search.query.trim()
+      const query = useStore(searchStore, (s) => s.query)
+      const mode = useStore(searchStore, (s) => s.mode)
+      const scanning = useStore(searchStore, (s) => s.scanning)
+      const scanned = useStore(searchStore, (s) => s.scanned)
+      const timedOut = useStore(searchStore, (s) => s.timedOut)
+      // Results are replaced (never mutated) on each scan; sliceId keeps
+      // treeRatio drags from re-rendering the hit list.
+      useStore(searchStore, (s) => sliceId(s.results))
+      const results = searchStore.get().results
+      const root = useStore(uiStore, (s) => s.root)
+      const trimmed = query.trim()
       // An empty box means "show me the tree again": no overlay at all.
-      if (!query) return null
-      if (search.mode === 'name') {
+      if (!trimmed) return null
+      if (mode === 'name') {
         // Filename hits are files, not lines: render a file list, no line numbers.
         // Dedupe by path so an older host that answers with content rows still
         // renders one row per file.
         const seen = new Set()
-        const files = search.results.filter((hit) => {
+        const files = results.filter((hit) => {
           if (seen.has(hit.path)) return false
           seen.add(hit.path)
           return true
@@ -3470,10 +3839,10 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dide-search-meta' },
-            (search.scanning
+            (scanning
               ? t('search.placeholderName')
-              : t('search.metaFiles', { files: files.length, scanned: search.scanned })) +
-              (search.timedOut ? ' · ' + t('search.timedOut') : ''),
+              : t('search.metaFiles', { files: files.length, scanned })) +
+              (timedOut ? ' · ' + t('search.timedOut') : ''),
           ),
           h(
             'div',
@@ -3492,7 +3861,7 @@ window.__ModuleLoader__.load({
       }
       // Content hits stay grouped by file with line numbers.
       const groups = new Map()
-      for (const hit of search.results) {
+      for (const hit of results) {
         const list = groups.get(hit.path) || []
         list.push(hit)
         groups.set(hit.path, list)
@@ -3515,7 +3884,7 @@ window.__ModuleLoader__.load({
                 key: path + ':' + hit.line + ':' + (hit.text || '').length,
                 className: 'dide-hit',
                 title: path + ':' + hit.line,
-                onClick: () => void openSearchHit(hit, search.query),
+                onClick: () => void openSearchHit(hit, query),
               },
               h('span', { className: 'dide-hit-line' }, ':' + hit.line),
               h('div', { className: 'dide-hit-text' }, (hit.text || '').trim().slice(0, 160)),
@@ -3529,30 +3898,101 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-search-meta' },
-          search.scanning
+          scanning
             ? t('search.contentLabel')
-            : t('search.metaHits', { hits: search.results.length, groups: groups.size, scanned: search.scanned }),
+            : t('search.metaHits', { hits: results.length, groups: groups.size, scanned }),
         ),
         h('div', { className: 'dide-results-scroll' }, rows),
       )
     }
 
+    // Kept outside FilePane so typing a query or toggling a filter re-renders
+    // only this small control strip, not the tree header/layout around it.
+    function SearchControls() {
+      const query = useStore(searchStore, (s) => s.query)
+      const mode = useStore(searchStore, (s) => s.mode)
+      const caseSensitive = useStore(searchStore, (s) => s.caseSensitive)
+      const regex = useStore(searchStore, (s) => s.regex)
+      return h(
+        'div',
+        { className: 'dide-search-bottom' },
+        h(
+          'div',
+          { className: 'dide-search-filters' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (mode === 'name' ? ' is-on' : ''),
+              title: t('search.nameOnly'),
+              onClick: () => setSearchOption({ mode: mode === 'name' ? 'content' : 'name' }),
+            },
+            t('search.nameLabel'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (caseSensitive ? ' is-on' : ''),
+              title: t('search.case'),
+              onClick: () => setSearchOption({ caseSensitive: !caseSensitive }),
+            },
+            'Aa',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dide-chip-toggle' + (regex ? ' is-on' : ''),
+              title: t('search.regex'),
+              onClick: () => setSearchOption({ regex: !regex }),
+            },
+            '.*',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dide-search-box' },
+          h(Icon, { name: 'search' }),
+          h('input', {
+            className: 'dide-search-input',
+            placeholder: mode === 'name' ? t('search.placeholderName') : t('search.placeholderContent'),
+            value: query,
+            onChange: (event) => void runSearch(event.target.value),
+          }),
+        ),
+      )
+    }
+    const MemoSearchControls = React.memo(SearchControls)
+    const MemoSearchResults = React.memo(SearchResults)
+
+    // Root rows subscribe to child-slice updates themselves. FilePane does not
+    // subscribe to the tree contents, so search input and splitter drags cannot
+    // re-render the tree.
+    function TreeRows({ root }) {
+      useStore(treeStore, (s) => (root ? sliceId(s.entries[root]) : 0))
+      const entries = root ? treeStore.get().entries[root] : null
+      if (!entries) {
+        return h('div', { className: 'dide-empty' }, root ? t('tree.loading') : t('tree.openSessionFirst'))
+      }
+      return entries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+    }
+    const MemoTreeRows = React.memo(TreeRows)
+
     function FilePane() {
-      const ui = useStore(uiStore)
-      const tree = useStore(treeStore)
-      const search = useStore(searchStore)
-      const activePath = useStore(editorStore).active
+      const root = useStore(uiStore, (s) => s.root)
+      const treeHidden = useStore(treeStore, (s) => s.hidden)
+      const showing = useStore(searchStore, (s) => Boolean(s.query.trim()))
+      const treeRatio = useStore(searchStore, (s) => s.treeRatio)
       const treeRef = React.useRef(null)
       const bodyRef = React.useRef(null)
-      const showing = Boolean(search.query.trim())
-      const rootEntries = ui.root ? tree.entries[ui.root] : null
       return h(
         'div',
         { className: 'dide-files' },
         h(
           'div',
           { className: 'dide-files-head' },
-          h('span', { className: 'dide-files-title', title: ui.root || '' }, ui.root ? nameOf(ui.root) || ui.root : t('common.untitledRoot')),
+          h('span', { className: 'dide-files-title', title: root || '' }, root ? nameOf(root) || root : t('common.untitledRoot')),
           h(
             'button',
             {
@@ -3560,7 +4000,7 @@ window.__ModuleLoader__.load({
               className: 'dide-icon-btn',
               title: t('tree.newEntryHint'),
               onClick: (event) => {
-                const dir = ui.root
+                const dir = root
                 if (!dir) return
                 const box = event.currentTarget.getBoundingClientRect()
                 openMenu(Math.round(box.left), Math.round(box.bottom + 4), [
@@ -3575,8 +4015,8 @@ window.__ModuleLoader__.load({
             'button',
             {
               type: 'button',
-              className: 'dide-icon-btn' + (tree.hidden ? ' dide-icon-btn-on' : ''),
-              title: tree.hidden ? t('tree.hideHidden') : t('tree.showHidden'),
+              className: 'dide-icon-btn' + (treeHidden ? ' dide-icon-btn-on' : ''),
+              title: treeHidden ? t('tree.hideHidden') : t('tree.showHidden'),
               onClick: () => {
                 treeStore.set((s) => ({ hidden: !s.hidden, entries: {} }))
                 void refreshTree()
@@ -3597,26 +4037,11 @@ window.__ModuleLoader__.load({
             'div',
             {
               className: 'dide-tree-wrap',
-              style: showing ? { flex: search.treeRatio + ' 1 0' } : undefined,
+              style: showing ? { flex: treeRatio + ' 1 0' } : undefined,
             },
-            h(
-              'div',
-              { className: 'dide-tree', ref: treeRef },
-              rootEntries
-                ? rootEntries.map((entry) =>
-                    h(TreeRow, {
-                      key: entry.path,
-                      entry: entry,
-                      depth: 0,
-                      tree: tree,
-                      activePath: activePath,
-                      active: entry.path === activePath,
-                    }),
-                  )
-                : h('div', { className: 'dide-empty' }, ui.root ? t('tree.loading') : t('tree.openSessionFirst')),
-            ),
+            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root })),
             // Same overlay scrollbar as the editor: one component, one palette.
-            h(VScroll, { targetRef: treeRef, flag: ui.root || '' }),
+            h(VScroll, { targetRef: treeRef, flag: root || '' }),
           ),
           showing
             ? h('div', {
@@ -3628,66 +4053,19 @@ window.__ModuleLoader__.load({
           showing
             ? h(
                 'div',
-                { className: 'dide-results-pane', style: { flex: 1 - search.treeRatio + ' 1 0' } },
-                h(SearchResults),
+                { className: 'dide-results-pane', style: { flex: 1 - treeRatio + ' 1 0' } },
+                h(MemoSearchResults),
               )
             : null,
         ),
         // Search lives at the bottom edge of the column: the tree keeps the full
         // height, and clearing the box simply uncovers it again.
-        h(
-          'div',
-          { className: 'dide-search-bottom' },
-          h(
-            'div',
-            { className: 'dide-search-filters' },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.mode === 'name' ? ' is-on' : ''),
-                title: t('search.nameOnly'),
-                onClick: () => setSearchOption({ mode: search.mode === 'name' ? 'content' : 'name' }),
-              },
-              t('search.nameLabel'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.caseSensitive ? ' is-on' : ''),
-                title: t('search.case'),
-                onClick: () => setSearchOption({ caseSensitive: !search.caseSensitive }),
-              },
-              'Aa',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dide-chip-toggle' + (search.regex ? ' is-on' : ''),
-                title: t('search.regex'),
-                onClick: () => setSearchOption({ regex: !search.regex }),
-              },
-              '.*',
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dide-search-box' },
-            h(Icon, { name: 'search' }),
-            h('input', {
-              className: 'dide-search-input',
-              placeholder: search.mode === 'name' ? t('search.placeholderName') : t('search.placeholderContent'),
-              value: search.query,
-              onChange: (event) => void runSearch(event.target.value),
-            }),
-          ),
-        ),
+        h(MemoSearchControls),
       )
     }
 
     // Line index of an absolute offset, by binary search over the line starts.
+
     function lineIndexAt(starts, at) {
       let low = 0
       let high = starts.length - 1
@@ -3699,9 +4077,9 @@ window.__ModuleLoader__.load({
       return Math.max(0, low)
     }
 
-    function highlightLine(line) {
-      // Defensive: a render that hands over an undefined line used to throw inside
-      // charAt and take the whole IDE overlay down with it.
+    // Pure tokenizer shared by the React preview and the imperative editor
+    // highlight rows. Returns plain strings and `{ cls, text }` spans.
+    function highlightParts(line) {
       if (typeof line !== 'string') return []
       const parts = []
       const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|#[^\n]*)|(\b\d[\d._]*\b)|([A-Za-z_$][\w$]*)/g
@@ -3721,11 +4099,7 @@ window.__ModuleLoader__.load({
                 : nextChar === '('
                   ? 'fn'
                   : null
-        parts.push(
-          cls
-            ? h('span', { key: 'k' + match.index, className: 'dide-tk-' + cls }, match[0])
-            : match[0],
-        )
+        parts.push(cls ? { cls: cls, text: match[0] } : match[0])
         last = match.index + match[0].length
         match = re.exec(line)
       }
@@ -3733,15 +4107,27 @@ window.__ModuleLoader__.load({
       return parts
     }
 
-    // scrollHeight/clientHeight force a layout flush; the scroll path writes the
-    // layers' scrollTop right before asking for them, so the box is cached briefly.
+    function highlightLine(line) {
+      // Defensive: a render that hands over an undefined line used to throw inside
+      // charAt and take the whole IDE overlay down with it.
+      if (typeof line !== 'string') return []
+      return highlightParts(line).map((part, index) =>
+        typeof part === 'string'
+          ? part
+          : h('span', { key: 'k' + index, className: 'dide-tk-' + part.cls }, part.text),
+      )
+    }
+
+    // scrollHeight/clientHeight force a layout flush. The box only changes when the
+    // document, the pane size or the viewport changes, so those events invalidate
+    // the entry explicitly; frame loops then read the cached numbers instead of
+    // flushing layout on a timer.
     const scrollBoxCache = new WeakMap()
 
     function scrollBox(node) {
-      const at = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
       const cached = scrollBoxCache.get(node)
-      if (cached && at - cached.at < 300) return cached
-      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight, at: at }
+      if (cached) return cached
+      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight }
       scrollBoxCache.set(node, next)
       return next
     }
@@ -3754,6 +4140,7 @@ window.__ModuleLoader__.load({
       const barRef = React.useRef(null)
       const thumbRef = React.useRef(null)
       const dragging = React.useRef(false)
+      const dragBoxRef = React.useRef(null)
 
       React.useEffect(() => {
         const node = target.current
@@ -3763,6 +4150,11 @@ window.__ModuleLoader__.load({
         let frame = 0
         let hide = 0
         let reveal = false
+        let live = false
+        let shownOpacity = ''
+        let lastHeight = -1
+        let lastTop = -1
+        scrollBoxCache.delete(node)
         const paint = () => {
           frame = 0
           const show = reveal
@@ -3772,19 +4164,42 @@ window.__ModuleLoader__.load({
           const box = scrollBox(node)
           const max = box.scrollHeight - box.clientHeight
           if (max < 8) {
-            bar.classList.remove('is-live')
-            thumb.style.opacity = '0'
+            window.clearTimeout(hide)
+            hide = 0
+            if (live) {
+              bar.classList.remove('is-live')
+              live = false
+            }
+            if (shownOpacity !== '0') {
+              thumb.style.opacity = '0'
+              shownOpacity = '0'
+            }
             return
           }
-          thumb.style.opacity = '1'
+          if (shownOpacity !== '1') {
+            thumb.style.opacity = '1'
+            shownOpacity = '1'
+          }
           const height = Math.max(28, (box.clientHeight / Math.max(1, box.scrollHeight)) * box.clientHeight)
           const top = (node.scrollTop / max) * Math.max(0, box.clientHeight - height)
-          thumb.style.height = height + 'px'
-          thumb.style.transform = 'translateY(' + top + 'px)'
+          if (height !== lastHeight) {
+            thumb.style.height = height + 'px'
+            lastHeight = height
+          }
+          if (top !== lastTop) {
+            thumb.style.transform = 'translateY(' + top + 'px)'
+            lastTop = top
+          }
           if (show) {
-            bar.classList.add('is-live')
+            if (!live) {
+              bar.classList.add('is-live')
+              live = true
+            }
             window.clearTimeout(hide)
-            hide = window.setTimeout(() => bar.classList.remove('is-live'), 2600)
+            hide = window.setTimeout(() => {
+              live = false
+              bar.classList.remove('is-live')
+            }, 2600)
           }
         }
         const schedule = (show) => {
@@ -3793,30 +4208,56 @@ window.__ModuleLoader__.load({
         }
         const onScroll = () => schedule(true)
         node.addEventListener('scroll', onScroll, { passive: true })
-        // Nothing to keep in sync while the window is hidden.
-        const tick = window.setInterval(() => {
-          if (typeof document !== 'undefined' && document.hidden) return
-          schedule(false)
-        }, 600)
+        // The old 600ms idle tick forced a layout read twice a second even when
+        // nothing moved. Only real size changes invalidate the cached box now.
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(() => {
+            scrollBoxCache.delete(node)
+            schedule(false)
+          })
+          observer.observe(node)
+        }
         // Measure once without revealing: the bar only shows up while scrolling.
         schedule(false)
         return () => {
           node.removeEventListener('scroll', onScroll)
-          window.clearInterval(tick)
+          if (observer) observer.disconnect()
           if (frame) window.cancelAnimationFrame(frame)
           window.clearTimeout(hide)
+          scrollBoxCache.delete(node)
         }
       }, [target, props.flag])
 
-      const seek = (clientY) => {
+      // Editing or switching tabs changes scrollHeight; drop the cached box so the
+      // next paint measures the new document (no idle poll, no forced layout here).
+      React.useEffect(() => {
+        if (target.current) scrollBoxCache.delete(target.current)
+      }, [target, props.version])
+
+      // Geometry is measured once on pointerdown; pointermove only needs the cached
+      // numbers, not a layout read per event.
+      const measureBar = () => {
         const node = target.current
         const bar = barRef.current
         const thumb = thumbRef.current
-        if (!node || !bar || !thumb) return
-        const box = bar.getBoundingClientRect()
-        const span = Math.max(1, box.height - thumb.offsetHeight)
-        const ratio = Math.min(1, Math.max(0, (clientY - box.top - thumb.offsetHeight / 2) / span))
-        node.scrollTop = ratio * (node.scrollHeight - node.clientHeight)
+        if (!node || !bar || !thumb) return null
+        const rect = bar.getBoundingClientRect()
+        const thumbHeight = thumb.offsetHeight
+        return {
+          top: rect.top,
+          thumbHeight: thumbHeight,
+          span: Math.max(1, rect.height - thumbHeight),
+          scrollable: node.scrollHeight - node.clientHeight,
+        }
+      }
+
+      const seek = (clientY, geometry) => {
+        const node = target.current
+        const box = geometry || measureBar()
+        if (!node || !box) return
+        const ratio = Math.min(1, Math.max(0, (clientY - box.top - box.thumbHeight / 2) / box.span))
+        node.scrollTop = ratio * box.scrollable
       }
 
       return h(
@@ -3826,8 +4267,10 @@ window.__ModuleLoader__.load({
           ref: barRef,
           onPointerDown: (event) => {
             event.preventDefault()
-            seek(event.clientY)
             dragging.current = true
+            const box = measureBar()
+            dragBoxRef.current = box
+            seek(event.clientY, box)
             try {
               event.currentTarget.setPointerCapture(event.pointerId)
             } catch {
@@ -3836,18 +4279,28 @@ window.__ModuleLoader__.load({
           },
           onPointerMove: (event) => {
             if (!dragging.current) return
-            seek(event.clientY)
+            seek(event.clientY, dragBoxRef.current || undefined)
           },
           onPointerUp: () => {
             dragging.current = false
+            dragBoxRef.current = null
           },
           onPointerCancel: () => {
             dragging.current = false
+            dragBoxRef.current = null
           },
         },
         h('div', { className: 'dide-vscroll-thumb', ref: thumbRef }),
       )
     }
+
+    // Editor rows are rendered through a moving window (visible rows plus an
+    // overscan) with equal-height spacers keeping the scroll range identical to
+    // the textarea. This is what makes a 7k+ line highlighted file cheap to
+    // scroll: the DOM holds ~hundreds of rows instead of tens of thousands.
+    const EDITOR_LINE_H = 20
+    const EDITOR_WINDOW_OVERSCAN = 96
+    const EDITOR_WINDOW_INITIAL = 160
 
     function EditorPane() {
       const state = useStore(editorStore)
@@ -3868,6 +4321,19 @@ window.__ModuleLoader__.load({
       const minimapPaintedRef = React.useRef({ canvas: null, key: '' })
       const minimapBoxRef = React.useRef(false)
       const tabsRef = React.useRef(null)
+      const layerScrollRef = React.useRef({ node: null, path: '', doc: null, top: -1, left: -1 })
+      const hlMoveRef = React.useRef(null)
+      const paintLayersRef = React.useRef(null)
+      // Imperative window state for the two paint layers. Keeping this out of
+      // React state lets a scroll/jump event replace the visible rows in the same
+      // frame, with no blank band waiting for a commit.
+      const layerWindowRef = React.useRef({
+        key: '', first: 0, last: 0, top: -1, left: -1, count: -1, doc: null, matchRows: undefined,
+      })
+      const lineNodeCache = React.useRef(null)
+      if (!lineNodeCache.current) lineNodeCache.current = { key: '', nodes: [] }
+      const gutterNodeCache = React.useRef(null)
+      if (!gutterNodeCache.current) gutterNodeCache.current = { key: '', nodes: [] }
 
       // Minimap: each line becomes one thin bar on a canvas (scaled text at 3px
       // turned into mush), plus a viewport box. Click or drag scrolls the file.
@@ -3940,6 +4406,10 @@ window.__ModuleLoader__.load({
         // horizontally so a 2000-char line still fits inside the 56px width.
         const drawn = Math.min(height, Math.max(1, all.length) * ROW)
         const sx = Math.min(1, (width - 4) / Math.max(1, Math.min(longest, 400) * 1.2))
+        // Rows below the strip's own height are clipped by the canvas, so only paint
+        // the ones that can be seen. `longest` above still scans the full 8000-line
+        // window, keeping the horizontal scale identical.
+        const paintLimit = minimapPaintRows(all.length, height, ROW)
         // Re-typesetting thousands of 2px runs on every scroll frame is what made
         // dragging stutter. The glyph layer is built once per (size, file, theme)
         // and only blitted afterwards.
@@ -3955,7 +4425,7 @@ window.__ModuleLoader__.load({
           octx.textBaseline = 'top'
           octx.font = '2px ' + MINIMAP_FONT
           octx.globalAlpha = 0.62
-          for (let index = 0; index < limit; index += 1) {
+          for (let index = 0; index < paintLimit; index += 1) {
             const line = all[index]
             if (!line || !line.trim()) continue
             octx.fillStyle = miniInk(line, dark)
@@ -4064,7 +4534,13 @@ window.__ModuleLoader__.load({
         if (!tab || tab.mode !== 'edit') return undefined
         const onResize = () => {
           minimapSizeRef.current = null
-          if (textareaRef.current) syncMinimap(textareaRef.current)
+          const node = textareaRef.current
+          if (node) {
+            // The viewport box may be drawn before ResizeObserver fires; drop the
+            // stale box here too so the hover box uses the new pane height.
+            scrollBoxCache.delete(node)
+            syncMinimap(node)
+          }
         }
         window.addEventListener('resize', onResize)
         return () => window.removeEventListener('resize', onResize)
@@ -4136,6 +4612,9 @@ window.__ModuleLoader__.load({
         // The paint layer follows through the scroll event this fires.
         node.scrollTop = remembered ? remembered.top : 0
         node.scrollLeft = remembered ? remembered.left : 0
+        // Setting the same offset as last time does not emit a scroll event, so sync
+        // the layers explicitly as well (the event, if any, becomes a cheap no-op).
+        syncScrollLayers(node)
       }, [tab && tab.path])
 
       // Everything derived from the file text is computed once per text change, and
@@ -4169,10 +4648,22 @@ window.__ModuleLoader__.load({
         if (!hit) return
         node.focus()
         node.setSelectionRange(hit.start, hit.end)
-        const lineIndex = tab.text.slice(0, hit.start).split('\n').length - 1
+        // Non-plain documents already carry their line starts: binary search instead
+        // of allocating and splitting the whole prefix on every hit navigation.
+        let lineIndex
+        if (doc.starts && doc.starts.length) {
+          lineIndex = lineIndexAt(doc.starts, hit.start)
+        } else {
+          // plainMode keeps no line-start table; count newlines without allocations.
+          lineIndex = 0
+          const limit = Math.min(hit.start, tab.text.length)
+          for (let index = 0; index < limit; index += 1) {
+            if (tab.text.charCodeAt(index) === 10) lineIndex += 1
+          }
+        }
         const target = Math.max(0, lineIndex * 20 - Math.round(node.clientHeight / 2))
         node.scrollTop = target
-        if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+        syncScrollLayers(node)
       }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
 
       // Hits are bucketed per line once, instead of being filtered for every
@@ -4239,6 +4730,316 @@ window.__ModuleLoader__.load({
         if (cursor < text.length) nodes.push(h('span', { key: 'p' + key++ }, highlighted(text.slice(cursor))))
         return nodes
       }
+
+      // Visible-row window for the two paint layers. The rows are mounted
+      // imperatively so a scroll event can replace the window synchronously,
+      // before the next paint, with no blank band waiting on a React commit.
+      // Equal-height spacers keep scrollHeight identical to the textarea.
+      const editing = Boolean(tab && isTextTab(tab) && tab.mode === 'edit')
+      const totalWindowLines = editing && !plainMode ? Math.min(lineCount, 20000) : 0
+      const winKey = (tab ? tab.path : '') + '|' + (tab ? tab.mode : '')
+      const gutterDigits = String(Math.max(1, totalWindowLines)).length
+      const lastLineCountRef = React.useRef(-1)
+
+      const appendHighlight = (parent, value) => {
+        for (const part of highlightParts(value)) {
+          if (typeof part === 'string') {
+            if (part) parent.appendChild(document.createTextNode(part))
+          } else {
+            const span = document.createElement('span')
+            span.className = 'dide-tk-' + part.cls
+            span.textContent = part.text
+            parent.appendChild(span)
+          }
+        }
+      }
+
+      const buildHighlightRow = (index, text, hits) => {
+        const row = document.createElement('div')
+        row.className = 'dide-hl-line'
+        if (!hits || !hits.length) {
+          appendHighlight(row, text)
+          return row
+        }
+        const offset = doc.starts[index] || 0
+        let cursor = 0
+        for (const hit of hits) {
+          const start = Math.max(0, hit.start - offset)
+          const end = Math.min(text.length, hit.end - offset)
+          if (start > cursor) appendHighlight(row, text.slice(cursor, start))
+          const mark = document.createElement('mark')
+          mark.className = 'dide-mark'
+          mark.textContent = text.slice(start, end)
+          row.appendChild(mark)
+          cursor = Math.max(cursor, end)
+        }
+        if (cursor < text.length) appendHighlight(row, text.slice(cursor))
+        return row
+      }
+
+      const makeGap = (height) => {
+        const gap = document.createElement('div')
+        gap.style.height = height + 'px'
+        return gap
+      }
+
+      // Paint the visible window and sync both layers' offsets. `measure` drops
+      // the cached box only when the document's line count or the viewport size
+      // actually changed; a normal keystroke reuses the cached height and never
+      // forces a synchronous layout of the whole textarea.
+      const paintLayers = (node, options) => {
+        if (!editing || plainMode || !node || totalWindowLines <= 0) return
+        const opts = options || {}
+        const highlight = highlightRef.current
+        const gutter = gutterRef.current
+        const move = hlMoveRef.current
+        if (!highlight || !gutter || !move) return
+        if (opts.measure) scrollBoxCache.delete(node)
+        const box = scrollBox(node)
+        const height = box.clientHeight
+        const top = Math.max(0, Number.isFinite(opts.top) ? opts.top : node.scrollTop)
+        const left = Math.max(0, Number.isFinite(opts.left) ? opts.left : node.scrollLeft)
+        const w = layerWindowRef.current
+        let first = 0
+        let last = 0
+        if (height > 0) {
+          const firstVisible = Math.max(0, Math.min(totalWindowLines - 1, Math.floor((top - 8) / EDITOR_LINE_H)))
+          const lastVisible = Math.min(
+            totalWindowLines,
+            Math.max(firstVisible + 1, Math.ceil((top + height - 8) / EDITOR_LINE_H)),
+          )
+          const sameKey = w.key === winKey && w.count === totalWindowLines
+          const covered = sameKey && w.first <= firstVisible && w.last >= lastVisible
+          const nearEdge = sameKey && (firstVisible < w.first + 4 || lastVisible > w.last - 4)
+          if (!opts.rebuild && covered && !nearEdge) {
+            first = w.first
+            last = w.last
+          } else {
+            first = Math.max(0, firstVisible - EDITOR_WINDOW_OVERSCAN)
+            last = Math.min(totalWindowLines, lastVisible + EDITOR_WINDOW_OVERSCAN)
+          }
+        } else {
+          // No layout yet (mid-mount or a headless DOM): still render a bounded
+          // initial window instead of an empty layer.
+          first = 0
+          last = Math.min(totalWindowLines, EDITOR_WINDOW_INITIAL)
+        }
+        const keyChanged = w.key !== winKey || w.count !== totalWindowLines
+        const rangeChanged = first !== w.first || last !== w.last
+        const documentChanged = w.doc !== doc || w.matchRows !== matchRows
+        const rebuild = Boolean(opts.rebuild) || keyChanged || rangeChanged || documentChanged
+        if (rebuild) {
+          const lineCache = lineNodeCache.current
+          if (lineCache.key !== winKey) {
+            lineCache.key = winKey
+            lineCache.nodes = []
+          }
+          const gutterCache = gutterNodeCache.current
+          if (gutterCache.key !== winKey) {
+            gutterCache.key = winKey
+            gutterCache.nodes = []
+          }
+          const rowNodes = lineCache.nodes
+          const gutterNodes = gutterCache.nodes
+          const canPatch =
+            !keyChanged &&
+            !rangeChanged &&
+            !opts.measure &&
+            documentChanged &&
+            move.childNodes.length > 0 &&
+            gutter.childNodes.length > 0
+          let patched = false
+          if (canPatch) {
+            // A normal keystroke or a find-hit update changes only a few rows.
+            // Replace just those row nodes and leave the rest of the DOM (and
+            // both scroll containers) untouched.
+            const offset = first > 0 ? 1 : 0
+            let patchOk = true
+            for (let index = first; index < last; index += 1) {
+              const text = lines[index]
+              const hits = matchRows ? matchRows.get(index) || null : null
+              const prev = rowNodes[index]
+              if (prev && prev.text === text && prev.hits === hits) continue
+              const oldNode = prev && prev.node
+              const slot = offset + (index - first)
+              const gutterNode = gutterNodes[index]
+              if (!oldNode || move.childNodes[slot] !== oldNode || !gutterNode || gutterNode.parentNode !== gutter) {
+                patchOk = false
+                break
+              }
+              const nextNode = buildHighlightRow(index, text, hits)
+              rowNodes[index] = { text: text, hits: hits, node: nextNode }
+              move.replaceChild(nextNode, oldNode)
+            }
+            patched = patchOk
+          }
+          if (!patched) {
+            const children = []
+            if (first > 0) children.push(makeGap(first * EDITOR_LINE_H))
+            for (let index = first; index < last; index += 1) {
+              const text = lines[index]
+              const hits = matchRows ? matchRows.get(index) || null : null
+              const prev = rowNodes[index]
+              let rowNode
+              if (prev && prev.text === text && prev.hits === hits) {
+                rowNode = prev.node
+              } else {
+                rowNode = buildHighlightRow(index, text, hits)
+                rowNodes[index] = { text: text, hits: hits, node: rowNode }
+              }
+              children.push(rowNode)
+            }
+            if (last < totalWindowLines) children.push(makeGap((totalWindowLines - last) * EDITOR_LINE_H))
+            move.replaceChildren(...children)
+
+            const gutterChildren = []
+            if (first > 0) gutterChildren.push(makeGap(first * EDITOR_LINE_H))
+            for (let index = first; index < last; index += 1) {
+              let nodeLine = gutterNodes[index]
+              if (!nodeLine) {
+                nodeLine = document.createElement('div')
+                nodeLine.className = 'dide-gutter-line'
+                nodeLine.textContent = String(index + 1)
+                gutterNodes[index] = nodeLine
+              }
+              gutterChildren.push(nodeLine)
+            }
+            if (last < totalWindowLines) gutterChildren.push(makeGap((totalWindowLines - last) * EDITOR_LINE_H))
+            gutter.replaceChildren(...gutterChildren)
+          }
+
+          // Keep the detached row cache bounded to a couple of windows around
+          // the viewport, so scrolling through a huge file does not retain every
+          // old row node in memory.
+          if (!patched) {
+            const low = first - 256
+            const high = last + 256
+            for (let index = 0; index < rowNodes.length; index += 1) {
+              if (rowNodes[index] && (index < low || index > high)) rowNodes[index] = null
+            }
+            for (let index = 0; index < gutterNodes.length; index += 1) {
+              if (gutterNodes[index] && (index < low || index > high)) gutterNodes[index] = null
+            }
+          }
+          w.key = winKey
+          w.first = first
+          w.last = last
+          w.count = totalWindowLines
+          w.doc = doc
+          w.matchRows = matchRows
+          if (!patched) {
+            w.top = -1
+            w.left = -1
+          }
+        }
+        w.key = winKey
+        w.count = totalWindowLines
+        if (w.top !== top) {
+          highlight.scrollTop = top
+          gutter.scrollTop = top
+          w.top = top
+        }
+        if (w.left !== left) {
+          const next = left ? 'translate3d(' + -left + 'px,0,0)' : ''
+          if (move.style.transform !== next) move.style.transform = next
+          w.left = left
+        }
+      }
+      paintLayersRef.current = paintLayers
+
+      // Follow the textarea's scroll offset on the two paint layers. Each target is
+      // written only when its value actually changed, and the highlight layer's
+      // horizontal offset is a transform so it never needs its own scroll range.
+      const syncScrollLayers = (node) => {
+        if (!node) return
+        const top = node.scrollTop
+        const left = node.scrollLeft
+        const path = tab ? tab.path : ''
+        const last = layerScrollRef.current
+        if (last.node !== node || last.path !== path || last.doc !== doc) {
+          last.node = node
+          last.path = path
+          last.doc = doc
+          last.top = -1
+          last.left = -1
+        }
+        if (editing && !plainMode) {
+          paintLayers(node, { top: top, left: left })
+          last.top = top
+          last.left = left
+        } else {
+          if (last.top !== top) {
+            if (gutterRef.current) gutterRef.current.scrollTop = top
+            if (highlightRef.current) highlightRef.current.scrollTop = top
+            last.top = top
+          }
+          if (last.left !== left) {
+            if (highlightRef.current) highlightRef.current.scrollLeft = left
+            last.left = left
+          }
+        }
+        if (tab) {
+          const saved = editorScroll.get(path)
+          if (!saved || saved.top !== top || saved.left !== left) editorScroll.set(path, { top, left })
+        }
+      }
+
+      // Rebuild the visible window before paint when the document, find hits or
+      // active tab changed. Reads only the cached textarea height, never layout.
+      React.useLayoutEffect(() => {
+        if (!editing) return
+        const path = tab ? tab.path : ''
+        const last = layerScrollRef.current
+        const samePath = last.path === path
+        const top = samePath && last.top > 0 ? last.top : 0
+        const left = samePath && last.left > 0 ? last.left : 0
+        if (plainMode) {
+          if (gutterRef.current) gutterRef.current.replaceChildren()
+          const windowState = layerWindowRef.current
+          windowState.key = ''
+          windowState.count = -1
+          windowState.top = -1
+          windowState.left = -1
+          if (highlightRef.current) {
+            highlightRef.current.scrollTop = top
+            highlightRef.current.scrollLeft = left
+          }
+        } else {
+          const node = textareaRef.current
+          if (!node) return
+          const changedCount = lastLineCountRef.current !== lineCount
+          paintLayers(node, { rebuild: true, measure: changedCount, top: top, left: left })
+        }
+        lastLineCountRef.current = lineCount
+      }, [editing, plainMode, doc, matchRows, winKey, lineCount])
+
+      // Initial measurement and viewport resizes (window resize, terminal drawer,
+      // splitter) recompute the visible row window.
+      React.useEffect(() => {
+        if (!editing || plainMode || totalWindowLines <= 0) return undefined
+        const node = textareaRef.current
+        if (!node) return undefined
+        const measure = () => {
+          if (!paintLayersRef.current) return
+          paintLayersRef.current(node, {
+            rebuild: true,
+            measure: true,
+            top: node.scrollTop,
+            left: node.scrollLeft,
+          })
+        }
+        measure()
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(measure)
+          observer.observe(node)
+        }
+        window.addEventListener('resize', measure)
+        return () => {
+          if (observer) observer.disconnect()
+          window.removeEventListener('resize', measure)
+        }
+      }, [editing, plainMode, winKey, totalWindowLines])
 
       const findBar =
         find.open && isTextTab(tab)
@@ -4449,15 +5250,13 @@ window.__ModuleLoader__.load({
             : h(
                 'div',
                 { className: 'dide-edit-wrap' },
-                h(
-                  'div',
-                  { className: 'dide-gutter', ref: gutterRef },
-                  plainMode
-                    ? null
-                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
-                        h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
-                      ),
-                ),
+                h('div', {
+                  className: 'dide-gutter',
+                  ref: gutterRef,
+                  style: plainMode
+                    ? undefined
+                    : { width: 'calc(' + gutterDigits + 'ch + 20px)', boxSizing: 'border-box' },
+                }),
                 plainMode
                   ? null
                   : h(
@@ -4512,15 +5311,17 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dide-code' },
-                  h(
-                    'pre',
-                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
-                    plainMode
-                      ? tab.text
-                      : lines.slice(0, 20000).map((line, index) =>
-                          h('div', { key: index, className: 'dide-hl-line' }, renderLine(line, index)),
-                        ),
-                  ),
+                  plainMode
+                    ? h(
+                        'pre',
+                        { className: 'dide-hl dide-hl-plain', ref: highlightRef, 'aria-hidden': 'true' },
+                        tab.text,
+                      )
+                    : h(
+                        'pre',
+                        { className: 'dide-hl', ref: highlightRef, 'aria-hidden': 'true' },
+                        h('div', { className: 'dide-hl-move', ref: hlMoveRef }),
+                      ),
                   h('textarea', {
                     ref: textareaRef,
                     className: 'dide-textarea',
@@ -4528,17 +5329,16 @@ window.__ModuleLoader__.load({
                     wrap: 'off',
                     readOnly: !isWritable(tab),
                     value: tab.text,
-                    onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
+                    onChange: (event) => {
+                      const text = event.target.value
+                      setEditHint(tab.path, text, event.target.selectionStart)
+                      patchTab(tab.path, () => ({ text }))
+                    },
                     onScroll: (event) => {
-                      const node = event.target
-                      if (tab) editorScroll.set(tab.path, { top: node.scrollTop, left: node.scrollLeft })
                       // The gutter and the paint layer do not scroll themselves; they
-                      // are moved to the textarea's offset.
-                      if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
-                      if (highlightRef.current) {
-                        highlightRef.current.scrollTop = node.scrollTop
-                        highlightRef.current.scrollLeft = node.scrollLeft
-                      }
+                      // are moved to the textarea's offset (only the values that changed).
+                      syncScrollLayers(event.target)
+                      const node = event.target
                       syncMinimap(node)
                     },
                     onSelect: (event) => updateCaret(event.target, tab),
@@ -4612,7 +5412,7 @@ window.__ModuleLoader__.load({
                 ),
                 // Sits inside the wrap so the rail starts at the code area's top
                 // edge and ends at its bottom, flush against the pane divider.
-                h(VScroll, { targetRef: textareaRef, flag: tab ? tab.path : '' }),
+                h(VScroll, { targetRef: textareaRef, flag: tab ? tab.path : '', version: doc }),
               )
           : null,
         tab
@@ -4658,6 +5458,7 @@ window.__ModuleLoader__.load({
     // First screen of a workspace: where you are, what to do next, and the few
     // files worth opening. Shown whenever no tab is open, so a fresh folder is
     // never a blank pane.
+
     function WelcomePane() {
       const ui = useStore(uiStore)
       const tree = useStore(treeStore)
@@ -4794,6 +5595,19 @@ window.__ModuleLoader__.load({
       return railInkCache
     }
 
+    // Rows that can actually land inside the canvas box. Anything below the strip's
+    // height is clipped, so re-typesetting it on every rebuild is pure waste; the
+    // longest-line metric still scans the full 8000-line window so the horizontal
+    // scale does not change.
+    function minimapPaintRows(allLength, height, rowHeight) {
+      return Math.min(allLength, 8000, Math.max(0, Math.ceil(height / rowHeight)))
+    }
+
+    // Hoisted: miniInk runs once per painted row on every minimap rebuild, so it
+    // should not allocate a fresh RegExp object for each line.
+    const MINIMAP_KEYWORD_RE = /^(import|from|def|class|function|const|let|var|if|else|for|while|return|export|async|await|try|catch|with|print)\b/
+    const MINIMAP_NUMBER_RE = /^[\d.,+-]+$/
+
     // Dominant colour of a line for the minimap; cheap on purpose.
     function miniInk(line, dark) {
       const trimmed = line.trim()
@@ -4803,10 +5617,10 @@ window.__ModuleLoader__.load({
       if (trimmed.startsWith('"') || trimmed.startsWith("'") || trimmed.startsWith('`')) {
         return dark ? 'rgba(206,145,120,0.9)' : 'rgba(163,21,21,0.85)'
       }
-      if (/^(import|from|def|class|function|const|let|var|if|else|for|while|return|export|async|await|try|catch|with|print)\b/.test(trimmed)) {
+      if (MINIMAP_KEYWORD_RE.test(trimmed)) {
         return dark ? 'rgba(197,134,192,0.9)' : 'rgba(175,0,219,0.85)'
       }
-      if (/^[\d.,+-]+$/.test(trimmed.slice(0, 12))) {
+      if (MINIMAP_NUMBER_RE.test(trimmed.slice(0, 12))) {
         return dark ? 'rgba(181,206,168,0.85)' : 'rgba(9,134,88,0.85)'
       }
       return dark ? 'rgba(196,204,216,0.75)' : 'rgba(96,104,118,0.7)'
@@ -5138,7 +5952,9 @@ window.__ModuleLoader__.load({
     function Resizer({ side, onGrab }) {
       const readWidth = () => uiStore.get()[side]
       const write = (value) => {
-        uiStore.set({ [side]: clampWidth(side, value) })
+        const next = clampWidth(side, value)
+        if (uiStore.get()[side] === next) return
+        uiStore.set({ [side]: next })
         persistLayout()
       }
       const onPointerDown = (event) => {
@@ -5147,25 +5963,53 @@ window.__ModuleLoader__.load({
         if (onGrab) onGrab()
         const startX = event.clientX
         const start = readWidth()
+        let value = start
+        let lastX = startX
+        let lastY = event.clientY
+        let frame = 0
+        // Resize the pane directly while dragging. Writing the store here used
+        // to re-render the whole shell (including the editor's line layers) for
+        // every pointermove; the store only needs the committed width.
+        const pane = typeof document !== 'undefined'
+          ? document.querySelector(side === 'left' ? '.dide-pane-left' : '.dide-pane-right')
+          : null
         // A number following the cursor says what the grip only hints at.
         const tip = document.createElement('div')
         tip.className = 'dide-drag-tip'
         tip.textContent = Math.round(start) + 'px'
         tip.style.transform = `translate(${event.clientX + 14}px, ${event.clientY + 16}px)`
         document.body.appendChild(tip)
-        const move = (moveEvent) => {
-          const delta = moveEvent.clientX - startX
-          const value = clampWidth(side, side === 'left' ? start + delta : start - delta)
-          uiStore.set({ [side]: value })
+        const paint = () => {
+          frame = 0
+          tip.style.transform = `translate(${lastX + 14}px, ${lastY + 16}px)`
+          const delta = lastX - startX
+          const next = clampWidth(side, side === 'left' ? start + delta : start - delta)
+          if (next === value) return
+          value = next
+          if (pane) pane.style.width = value + 'px'
           tip.textContent = value + 'px'
-          tip.style.transform = `translate(${moveEvent.clientX + 14}px, ${moveEvent.clientY + 16}px)`
+        }
+        const move = (moveEvent) => {
+          lastX = moveEvent.clientX
+          lastY = moveEvent.clientY
+          if (!frame) frame = window.requestAnimationFrame(paint)
         }
         const up = () => {
+          if (frame) {
+            window.cancelAnimationFrame(frame)
+            frame = 0
+          }
+          // Apply the last queued position before committing, so a quick click
+          // or a pointerup between two animation frames cannot lose the drag.
+          paint()
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
           window.removeEventListener('pointercancel', up)
           tip.remove()
-          persistLayout()
+          if (value !== start) {
+            uiStore.set({ [side]: value })
+            persistLayout()
+          }
         }
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
@@ -5373,7 +6217,8 @@ window.__ModuleLoader__.load({
     }
 
     function StatusBar() {
-      const ui = useStore(uiStore)
+      const message = useStore(uiStore, (s) => s.message)
+      const busy = useStore(uiStore, (s) => s.busy)
       const editor = useStore(editorStore)
       const caret = useStore(caretStore)
       const build = useStore(revStore)
@@ -5453,7 +6298,7 @@ window.__ModuleLoader__.load({
               ),
             )
           : null,
-        ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? t('status.busy') : ui.message) : null,
+        message ? h('span', { className: 'dide-status-msg' }, busy ? t('status.busy') : message) : null,
         undo.entry
           ? h(
               'button',
@@ -5476,7 +6321,7 @@ window.__ModuleLoader__.load({
     // type a folder, or use the folder button to browse. Enter switches, Esc
     // cancels. A folder that is not a workspace yet becomes one on the host.
     function RootPath() {
-      const ui = useStore(uiStore)
+      const root = useStore(uiStore, (s) => s.root)
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
       if (editing) {
@@ -5505,13 +6350,13 @@ window.__ModuleLoader__.load({
         {
           type: 'button',
           className: 'dide-root-path',
-          title: t('topbar.pathHint', { path: ui.root || t('common.untitledRoot') }),
+          title: t('topbar.pathHint', { path: root || t('common.untitledRoot') }),
           onClick: () => {
-            setDraft(ui.root || '')
+            setDraft(root || '')
             setEditing(true)
           },
         },
-        ui.root || t('common.untitledRoot'),
+        root || t('common.untitledRoot'),
       )
     }
 
@@ -5588,7 +6433,8 @@ window.__ModuleLoader__.load({
 
     function WorkspaceMenu() {
       const menu = useStore(wsStore)
-      const ui = useStore(uiStore)
+      const uiRoot = useStore(uiStore, (s) => s.root)
+      const uiSessionId = useStore(uiStore, (s) => s.sessionId)
       // The snapshot is fed by a Host stream: follow it while the menu is open
       // so a workspace created in another window shows up without reopening.
       React.useEffect(() => {
@@ -5619,7 +6465,7 @@ window.__ModuleLoader__.load({
                     { key: item.id, className: 'dide-ws' },
                     h(
                       'div',
-                      { className: 'dide-ws-row' + (item.path === ui.root ? ' dide-ws-row-current' : '') },
+                      { className: 'dide-ws-row' + (item.path === uiRoot ? ' dide-ws-row-current' : '') },
                       h(
                         'button',
                         {
@@ -5653,7 +6499,7 @@ window.__ModuleLoader__.load({
                                   {
                                     key: session.id,
                                     className:
-                                      'dide-ws-session' + (session.id === ui.sessionId ? ' is-current' : ''),
+                                      'dide-ws-session' + (session.id === uiSessionId ? ' is-current' : ''),
                                     title: session.id,
                                     onClick: () => void openSessionItem(item, session),
                                   },
@@ -5753,15 +6599,22 @@ window.__ModuleLoader__.load({
 
     function QuickOpen() {
       const palette = useStore(paletteStore)
-      if (!palette.open) return null
+      const open = palette.open
+      // Keyboard navigation and hover only change `active`; ranking the whole
+      // file index again on each of those made a large repository janky. Keep
+      // the ranking tied to the query and file list only.
+      const ranked = React.useMemo(() => {
+        if (!open) return []
+        const query = palette.query.trim()
+        if (!query) return palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
+        return palette.files
+          .map((file) => ({ file, score: fuzzyRank(file, query) }))
+          .filter((item) => item.score >= 0)
+          .sort((left, right) => left.score - right.score)
+          .slice(0, 40)
+      }, [open, palette.query, palette.files])
+      if (!open) return null
       const query = palette.query.trim()
-      const ranked = query
-        ? palette.files
-            .map((file) => ({ file, score: fuzzyRank(file, query) }))
-            .filter((item) => item.score >= 0)
-            .sort((left, right) => left.score - right.score)
-            .slice(0, 40)
-        : palette.files.slice(0, 40).map((file) => ({ file, score: 0 }))
       const active = Math.min(Math.max(palette.active, 0), Math.max(0, ranked.length - 1))
       return h(
         'div',
@@ -5846,8 +6699,22 @@ window.__ModuleLoader__.load({
       setMessage(t('msg.locateFailed', { path }))
     }
 
+    const MemoRootPath = React.memo(RootPath)
+    const MemoChatPane = React.memo(ChatPane)
+    const MemoFilePane = React.memo(FilePane)
+    const MemoEditorPane = React.memo(EditorPane)
+    const MemoTerminalDrawer = React.memo(TerminalDrawer)
+    const MemoStatusBar = React.memo(StatusBar)
+    const MemoTerminalToggleButton = React.memo(TerminalToggleButton)
+
     function IdeShell() {
-      const ui = useStore(uiStore)
+      // Only the fields that actually shape the shell. A message/busy update or
+      // a search-store write must not re-render every pane; each pane subscribes
+      // to its own primitive slice.
+      const open = useStore(uiStore, (s) => s.open)
+      const sessionId = useStore(uiStore, (s) => s.sessionId)
+      const storeLeft = useStore(uiStore, (s) => s.left)
+      const storeRight = useStore(uiStore, (s) => s.right)
       const contentRef = React.useRef(null)
       const composerRef = React.useRef(null)
       const refsRef = React.useRef({})
@@ -5859,13 +6726,13 @@ window.__ModuleLoader__.load({
       const measuredRef = React.useRef(0)
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
-      useChatRelocation(ui.open, ui.sessionId, refsRef)
+      useChatRelocation(open, sessionId, refsRef)
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
 
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const node = mainRef.current
         if (!node) return undefined
         const apply = () => {
@@ -5885,10 +6752,10 @@ window.__ModuleLoader__.load({
           if (observer) observer.disconnect()
           window.removeEventListener('resize', apply)
         }
-      }, [ui.open])
+      }, [open])
 
-      const left = Number(ui.left) || DEFAULT_LEFT
-      const right = Number(ui.right) || DEFAULT_RIGHT
+      const left = Number(storeLeft) || DEFAULT_LEFT
+      const right = Number(storeRight) || DEFAULT_RIGHT
       const compact = !manual && wantsCompact(mainWidth, left, right)
       const sizes = compact ? compactWidths(mainWidth) : null
       const paneLeft = sizes ? sizes.left : left
@@ -5904,21 +6771,41 @@ window.__ModuleLoader__.load({
       }
 
       React.useEffect(() => {
-        // getComputedStyle forces a style recalc; the theme changes far less often
-        // than every 1.5s, and this timer used to tick right through scrolling.
-        const timer = window.setInterval(() => {
-          if (document.hidden) return
+        // readTheme() forces a computed-style read, so do it when the theme
+        // actually changes (attributes on the document) and keep only a slow
+        // fallback for CSS-variable-only theme switches.
+        let last = theme
+        const sync = () => {
+          if (typeof document !== 'undefined' && document.hidden) return
           const next = readTheme()
-          setTheme((prev) => (prev === next ? prev : next))
-        }, 3000)
-        return () => window.clearInterval(timer)
+          if (next === last) return
+          last = next
+          setTheme(next)
+        }
+        const timer = window.setInterval(sync, 15000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) sync()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        let observer = null
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          observer = new MutationObserver(sync)
+          const filter = ['class', 'style', 'data-theme', 'data-color-scheme', 'data-mode']
+          observer.observe(document.documentElement, { attributes: true, attributeFilter: filter })
+          if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: filter })
+        }
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+          if (observer) observer.disconnect()
+        }
       }, [])
 
       // The diff tab lives outside our panes, so this one listens on the document.
       // Its file-name button must keep opening the switch menu; what is taken over
       // is the header's "open file" tool, plus Ctrl/Cmd+click on the name itself.
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const onClick = (event) => {
           if (event.button !== 0) return
           const target = event.target
@@ -5935,20 +6822,20 @@ window.__ModuleLoader__.load({
         }
         document.addEventListener('click', onClick, true)
         return () => document.removeEventListener('click', onClick, true)
-      }, [ui.open])
+      }, [open])
 
       React.useEffect(() => {
-        if (!ui.open || !DEBUG) return undefined
+        if (!open || !DEBUG) return undefined
         const timer = window.setTimeout(measureLayout, 1500)
         const probeTimer = window.setTimeout(probeStyles, 2200)
         return () => {
           window.clearTimeout(timer)
           window.clearTimeout(probeTimer)
         }
-      }, [ui.open])
+      }, [open])
 
       React.useEffect(() => {
-        if (!ui.open) return undefined
+        if (!open) return undefined
         const onKey = (event) => {
           // Ctrl+J opens a system terminal window in the workspace directory. Alt
           // is accepted as well because a browser tab spends Ctrl+J on its download
@@ -5999,9 +6886,9 @@ window.__ModuleLoader__.load({
           window.removeEventListener('keydown', onKey, true)
           window.removeEventListener('beforeunload', saveIdeState)
         }
-      }, [ui.open])
+      }, [open])
 
-      if (!ui.open) return null
+      if (!open) return null
 
       return h(
         'div',
@@ -6010,7 +6897,7 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dide-topbar' },
           h('span', { className: 'dide-brand' }, 'IDE'),
-          h(RootPath),
+          h(MemoRootPath),
           h(
             'button',
             {
@@ -6032,7 +6919,7 @@ window.__ModuleLoader__.load({
             },
             t('welcome.openWorkspace'),
           ),
-          h(TerminalToggleButton),
+          h(MemoTerminalToggleButton),
           h('span', { className: 'dide-topbar-spacer' }),
           h(
             'button',
@@ -6054,11 +6941,11 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(FilePane)),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(MemoFilePane)),
           h(Resizer, { side: 'left', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(EditorPane), h(TerminalDrawer), h(StatusBar)),
+          h('div', { className: 'dide-pane dide-pane-mid' }, h(MemoEditorPane), h(MemoTerminalDrawer), h(MemoStatusBar)),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(ChatPane, { contentRef, composerRef })),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(MemoChatPane, { contentRef, composerRef })),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),
@@ -6220,8 +7107,16 @@ window.__ModuleLoader__.load({
     let terminalSeq = 0
 
     function patchSession(id, patch) {
-      const sessions = termStore.get().sessions.map((row) => (row.id === id ? { ...row, ...patch } : row))
-      termStore.set({ sessions })
+      const current = termStore.get().sessions
+      let changed = false
+      const sessions = current.map((row) => {
+        if (row.id !== id) return row
+        const keys = Object.keys(patch)
+        if (keys.every((key) => Object.is(row[key], patch[key]))) return row
+        changed = true
+        return { ...row, ...patch }
+      })
+      if (changed) termStore.set({ sessions })
     }
 
     // The vendored emulator loads once, on the first drawer open.
@@ -6357,6 +7252,13 @@ window.__ModuleLoader__.load({
       term.loadAddon(fit)
       term.open(node)
       const session = { id, term, fit, source: null, disposed: false, ptyId: null }
+      session.kickPending = false
+      session.kick = () => {}
+      let refitFrame = 0
+      let resizeTimer = 0
+      let pendingResize = null
+      let lastCols = 0
+      let lastRows = 0
 
       const measure = () => {
         if (session.disposed || !node.isConnected) return
@@ -6386,42 +7288,82 @@ window.__ModuleLoader__.load({
         if (!started || !started.id || session.disposed) return
         session.ptyId = started.id
         session.shell = started.shell || 'shell'
+        lastCols = term.cols
+        lastRows = term.rows
         onState('live', session.shell)
         // Poll instead of stream: an ordinary request per tick, drained in order.
-        // No streaming semantics on the wire, so nothing between here and the Host
-        // can hold the bytes back.
+        // Adaptive timing keeps a busy visible terminal responsive without
+        // hammering the Host while it is idle, hidden behind another tab, or while
+        // the drawer/page is hidden.
         let offset = 0
         let received = 0
         let polling = 0
+        let inFlight = false
+        let pollClosed = false
+        const pollDelay = (hadData) => {
+          if (typeof document !== 'undefined' && document.hidden) return 900
+          const state = termStore.get()
+          if (!state.open) return 650
+          if (state.activeId !== session.id) return 350
+          return hadData ? 50 : 200
+        }
+        const schedulePoll = (delay) => {
+          if (session.disposed || pollClosed) return
+          if (polling) window.clearTimeout(polling)
+          polling = window.setTimeout(() => {
+            polling = 0
+            void poll()
+          }, delay)
+        }
         const poll = async () => {
-          if (session.disposed || !session.ptyId) return
+          if (session.disposed || !session.ptyId || inFlight) return
           const id = session.ptyId
+          inFlight = true
+          let hadData = false
+          let stop = false
           try {
             const data = await get('pty-read', { id, offset })
-            if (session.disposed || session.ptyId !== id || !data) return
-            if (data.lost) offset = 0
-            if (data.data) {
-              const raw = atob(data.data)
-              const bytes = new Uint8Array(raw.length)
-              for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index)
-              term.write(bytes)
-              received += bytes.length
-              session.received = received
-              if (session.diag) session.diag(received, term.cols, term.rows)
-              onState('live', session.shell || 'shell')
-            }
-            if (typeof data.offset === 'number') offset = data.offset
-            if (data.closed) {
-              onState('exited', '')
-              return
+            if (session.disposed || session.ptyId !== id) {
+              stop = true
+            } else if (data) {
+              if (data.lost) offset = 0
+              if (data.data) {
+                const raw = atob(data.data)
+                const bytes = new Uint8Array(raw.length)
+                for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index)
+                term.write(bytes)
+                received += bytes.length
+                session.received = received
+                if (session.diag) session.diag(received, term.cols, term.rows)
+                hadData = true
+              }
+              if (typeof data.offset === 'number') offset = data.offset
+              if (data.closed) {
+                pollClosed = true
+                stop = true
+                onState('exited', '')
+              }
             }
           } catch (error) {
+            stop = true
             onState('failed', error && error.message ? error.message : String(error))
-            return
+          } finally {
+            inFlight = false
+            if (!stop && !session.disposed && session.ptyId && !pollClosed) {
+              const immediate = session.kickPending
+              session.kickPending = false
+              schedulePoll(immediate ? 0 : pollDelay(hadData))
+            }
           }
-          if (!session.disposed) polling = window.setTimeout(poll, 60)
+        }
+        session.kick = () => {
+          if (session.disposed || !session.ptyId || pollClosed) return
+          session.kickPending = true
+          if (inFlight) return
+          schedulePoll(0)
         }
         session.stopPolling = () => {
+          pollClosed = true
           if (polling) window.clearTimeout(polling)
           polling = 0
         }
@@ -6442,8 +7384,21 @@ window.__ModuleLoader__.load({
           if (!scheduled) scheduled = window.setTimeout(flush, 16)
         })
         term.onResize(({ cols, rows }) => {
+          if (session.disposed) return
           if (session.diag) session.diag(session.received || 0, cols, rows)
-          if (session.ptyId) void send('pty-resize', { id: session.ptyId, cols, rows })
+          pendingResize = { cols, rows }
+          if (!session.ptyId) return
+          if (resizeTimer) window.clearTimeout(resizeTimer)
+          resizeTimer = window.setTimeout(() => {
+            resizeTimer = 0
+            const size = pendingResize
+            pendingResize = null
+            if (!size || session.disposed || !session.ptyId) return
+            if (size.cols === lastCols && size.rows === lastRows) return
+            lastCols = size.cols
+            lastRows = size.rows
+            void send('pty-resize', { id: session.ptyId, cols: size.cols, rows: size.rows })
+          }, 90)
         })
       }
 
@@ -6451,8 +7406,11 @@ window.__ModuleLoader__.load({
       // Showing a terminal again: fit, then repaint every row. The refresh is what
       // upstream recommends after a size change, and it is also the cheap way to
       // recover a viewport that was laid out while hidden.
-      session.refit = () =>
-        window.requestAnimationFrame(() => {
+      session.refit = () => {
+        if (session.disposed || refitFrame) return
+        refitFrame = window.requestAnimationFrame(() => {
+          refitFrame = 0
+          if (session.disposed) return
           measure()
           try {
             term.refresh(0, Math.max(0, term.rows - 1))
@@ -6460,14 +7418,22 @@ window.__ModuleLoader__.load({
             /* disposed between the frame and the paint */
           }
         })
+      }
       session.focus = () => term.focus()
       session.setPalette = (palette) => {
+        if (session.disposed) return
         term.options.theme = palette
       }
       session.dispose = () => {
         if (session.disposed) return
         session.disposed = true
+        session.kickPending = false
         if (session.stopPolling) session.stopPolling()
+        if (resizeTimer) window.clearTimeout(resizeTimer)
+        resizeTimer = 0
+        pendingResize = null
+        if (refitFrame) window.cancelAnimationFrame(refitFrame)
+        refitFrame = 0
         if (session.ptyId) void postTo('pty-close', { id: session.ptyId }).catch(() => {})
         try {
           term.dispose()
@@ -6528,14 +7494,28 @@ window.__ModuleLoader__.load({
           host.setAttribute('data-terminal', id)
           body.appendChild(host)
           const session = createTerminalSession(host, id, (phase, detail) => {
-            patchSession(id, { phase, detail })
+            const patch = { phase, detail }
             // A user terminal's title is its shell's name, which is also what the
             // tab chip shows for the other sessions.
-            if (phase === 'live' && detail) patchSession(id, { title: detail })
+            if (phase === 'live' && detail) patch.title = detail
+            patchSession(id, patch)
           })
-          session.diag = (bytes, cols, rows) => {
+          let diagFrame = 0
+          let diagBytes = 0
+          let diagCols = 0
+          let diagRows = 0
+          const paintDiag = () => {
+            diagFrame = 0
+            if (termStore.get().activeId !== id) return
             const node = diagRef.current
-            if (node) node.textContent = Math.round((bytes / 1024) * 10) / 10 + 'K ' + cols + 'x' + rows
+            if (node) node.textContent = Math.round((diagBytes / 1024) * 10) / 10 + 'K ' + diagCols + 'x' + diagRows
+          }
+          session.diag = (bytes, cols, rows) => {
+            diagBytes = bytes
+            diagCols = cols
+            diagRows = rows
+            if (session.disposed || diagFrame) return
+            diagFrame = window.requestAnimationFrame(paintDiag)
           }
           liveRef.current.set(id, { session, host })
           termStore.set({ sessions: [...termStore.get().sessions, { id, title: '', phase: 'starting', detail: '' }] })
@@ -6557,24 +7537,33 @@ window.__ModuleLoader__.load({
         if (activeId) activate(activeId)
       }, [activate])
 
-      // Loaded once, disposed only when IDE mode closes. The first shell is spawned
-      // on the first open rather than on mount: xterm must be opened into a box that
-      // has a size, and a hidden drawer has none.
+      // Load xterm only when the drawer is first opened, and dispose sessions only
+      // when the IDE (and therefore this component) unmounts. Closing the drawer
+      // hides it without tearing down live shells.
       const [ready, setReady] = React.useState(false)
+      const paletteKeyRef = React.useRef('')
       React.useEffect(() => {
+        if (!term.open) return undefined
         let cancelled = false
         loadXterm()
           .then(() => {
-            if (!cancelled) setReady(true)
+            if (!cancelled) {
+              setReady(true)
+              if (termStore.get().loadError) termStore.set({ loadError: '' })
+            }
           })
-          .catch((error) => termStore.set({ loadError: String(error && error.message ? error.message : error) }))
+          .catch((error) => {
+            if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
+          })
         return () => {
           cancelled = true
-          for (const entry of liveRef.current.values()) entry.session.dispose()
-          liveRef.current.clear()
-          if (bodyRef.current) bodyRef.current.textContent = ''
-          termStore.set({ sessions: [], activeId: null })
         }
+      }, [term.open])
+      React.useEffect(() => () => {
+        for (const entry of liveRef.current.values()) entry.session.dispose()
+        liveRef.current.clear()
+        if (bodyRef.current) bodyRef.current.textContent = ''
+        termStore.set({ sessions: [], activeId: null })
       }, [])
 
       React.useEffect(() => {
@@ -6588,11 +7577,25 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!term.open) return undefined
         const apply = () => {
+          if (typeof document !== 'undefined' && document.hidden) return
           const palette = readTerminalPalette(bodyRef.current)
+          const key = JSON.stringify(palette)
+          // xterm's theme option triggers a full renderer refresh; only assign it
+          // when the resolved surface colours actually moved.
+          if (key === paletteKeyRef.current) return
+          paletteKeyRef.current = key
           for (const entry of liveRef.current.values()) entry.session.setPalette(palette)
         }
-        const timer = window.setInterval(apply, 2500)
-        return () => window.clearInterval(timer)
+        apply()
+        const timer = window.setInterval(apply, 5000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) apply()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
       }, [term.open])
 
       // Hiding the drawer must not resize anything; showing it must.
@@ -6600,28 +7603,53 @@ window.__ModuleLoader__.load({
         const id = term.activeId
         if (!term.open || !id) return undefined
         const entry = liveRef.current.get(id)
-        if (entry) entry.session.refit()
+        if (entry) {
+          entry.session.refit()
+          if (typeof entry.session.kick === 'function') entry.session.kick()
+        }
         return undefined
       }, [term.open, term.activeId])
 
       React.useEffect(() => {
+        const onVisible = () => {
+          if (typeof document === 'undefined' || document.hidden) return
+          // Catch up every live session (not only the active one) as soon as the
+          // page is visible again; each kick is one immediate poll, then adaptive
+          // timing resumes.
+          for (const entry of liveRef.current.values()) {
+            if (typeof entry.session.kick === 'function') entry.session.kick()
+          }
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => document.removeEventListener('visibilitychange', onVisible)
+      }, [])
+
+      React.useEffect(() => {
         const body = bodyRef.current
         if (!term.open || !body || typeof window.ResizeObserver !== 'function') return undefined
+        let frame = 0
         const observer = new window.ResizeObserver(() => {
-          const entry = liveRef.current.get(termStore.get().activeId)
-          if (entry) {
-            entry.session.resize()
-            return
-          }
-          // No session yet and the box just gained a size: the reason for waiting is
-          // gone, so start the shell without another click.
-          if (termStore.get().noBox && body.offsetWidth && body.offsetHeight) {
-            termStore.set({ noBox: false })
-            spawn()
-          }
+          if (frame) return
+          frame = window.requestAnimationFrame(() => {
+            frame = 0
+            const entry = liveRef.current.get(termStore.get().activeId)
+            if (entry) {
+              entry.session.resize()
+              return
+            }
+            // No session yet and the box just gained a size: the reason for waiting is
+            // gone, so start the shell without another click.
+            if (termStore.get().noBox && body.offsetWidth && body.offsetHeight) {
+              termStore.set({ noBox: false })
+              spawn()
+            }
+          })
         })
         observer.observe(body)
-        return () => observer.disconnect()
+        return () => {
+          observer.disconnect()
+          if (frame) window.cancelAnimationFrame(frame)
+        }
       }, [term.open, spawn])
 
       const active = term.sessions.find((row) => row.id === term.activeId)
@@ -6632,11 +7660,27 @@ window.__ModuleLoader__.load({
         const startY = event.clientY
         const startHeight = termStore.get().height
         const room = Math.max(TERM_MIN, window.innerHeight - 220)
-        const move = (moveEvent) => {
-          const next = Math.round(Math.min(Math.max(startHeight - (moveEvent.clientY - startY), TERM_MIN), room))
+        let lastY = startY
+        let frame = 0
+        const heightAt = (clientY) =>
+          Math.round(Math.min(Math.max(startHeight - (clientY - startY), TERM_MIN), room))
+        const apply = () => {
+          frame = 0
+          const next = heightAt(lastY)
+          if (termStore.get().height === next) return
           termStore.set({ height: next })
         }
+        const move = (moveEvent) => {
+          lastY = moveEvent.clientY
+          if (!frame) frame = window.requestAnimationFrame(apply)
+        }
         const up = () => {
+          if (frame) {
+            window.cancelAnimationFrame(frame)
+            frame = 0
+          }
+          const next = heightAt(lastY)
+          if (termStore.get().height !== next) termStore.set({ height: next })
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
           persistTermState()
@@ -6726,12 +7770,12 @@ window.__ModuleLoader__.load({
     }
 
     function TerminalToggleButton() {
-      const term = useStore(termStore)
+      const open = useStore(termStore, (s) => s.open)
       return h(
         'button',
         {
           type: 'button',
-          className: 'dide-top-btn' + (term.open ? ' dide-top-btn-primary' : ''),
+          className: 'dide-top-btn' + (open ? ' dide-top-btn-primary' : ''),
           title: t('term.hint'),
           onClick: () => void toggleTerminal(),
         },
@@ -6928,15 +7972,20 @@ window.__ModuleLoader__.load({
 .dide-edit-wrap{flex:1;display:flex;min-height:0;overflow:hidden}
 .dide-gutter{flex:none;position:relative;overflow:hidden;padding:8px 8px 8px 12px;text-align:right;contain:layout paint style;
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
+  text-rendering:optimizeSpeed;font-variant-ligatures:none;
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-line{height:20px}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
   font-family:var(--dide-mono);
-  font-size:12.5px;line-height:20px;tab-size:2;white-space:pre}
+  font-size:12.5px;line-height:20px;tab-size:2;white-space:pre;
+  text-rendering:optimizeSpeed;font-variant-ligatures:none}
+.dide-code > .dide-hl{overflow:hidden}
+.dide-code > .dide-hl:not(.dide-hl-plain){padding:0}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
+.dide-hl-move{width:max-content;min-width:100%;padding:8px 12px;box-sizing:border-box;white-space:pre}
 .dide-hl-line{height:20px;white-space:pre}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 .dide-banner-quiet{color:var(--dide-label-3)}

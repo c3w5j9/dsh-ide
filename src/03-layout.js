@@ -72,9 +72,20 @@
       }
     }
 
+    // The lowercase copy is only needed until the document text changes. A
+    // query edit used to copy the entire file again (5-7 ms on a 1.7 MB tab)
+    // even though the haystack was identical.
+    let findLowerCache = { text: null, lower: '' }
+    function lowerForFind(text) {
+      if (findLowerCache.text === text) return findLowerCache.lower
+      const lower = text.toLowerCase()
+      findLowerCache = { text, lower }
+      return lower
+    }
+
     function findMatches(text, query, caseSensitive) {
       if (!query) return []
-      const haystack = caseSensitive ? text : text.toLowerCase()
+      const haystack = caseSensitive ? text : lowerForFind(text)
       const needle = caseSensitive ? query : query.toLowerCase()
       const hits = []
       let from = 0

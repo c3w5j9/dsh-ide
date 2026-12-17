@@ -21,23 +21,29 @@
       return `${API}/raw?${query.toString()}`
     }
 
-    async function get(op, params) {
+    async function get(op, params, options) {
       const query = new URLSearchParams()
       for (const [key, value] of Object.entries({ ...scopeFields(), ...(params || {}) })) {
         if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
       }
-      const response = await fetch(`${API}/${op}?${query.toString()}`, { credentials: 'same-origin' })
+      const signal = options && options.signal
+      const response = await fetch(`${API}/${op}?${query.toString()}`, {
+        credentials: 'same-origin',
+        ...(signal ? { signal } : {}),
+      })
       const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`)
       return data
     }
 
-    async function postTo(op, payload) {
+    async function postTo(op, payload, options) {
+      const signal = options && options.signal
       const response = await fetch(`${API}/${op}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ ...scopeFields(), ...(payload || {}) }),
+        ...(signal ? { signal } : {}),
       })
       const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!response.ok || data.ok === false) {

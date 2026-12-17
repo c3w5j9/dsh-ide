@@ -28,6 +28,19 @@
       return railInkCache
     }
 
+    // Rows that can actually land inside the canvas box. Anything below the strip's
+    // height is clipped, so re-typesetting it on every rebuild is pure waste; the
+    // longest-line metric still scans the full 8000-line window so the horizontal
+    // scale does not change.
+    function minimapPaintRows(allLength, height, rowHeight) {
+      return Math.min(allLength, 8000, Math.max(0, Math.ceil(height / rowHeight)))
+    }
+
+    // Hoisted: miniInk runs once per painted row on every minimap rebuild, so it
+    // should not allocate a fresh RegExp object for each line.
+    const MINIMAP_KEYWORD_RE = /^(import|from|def|class|function|const|let|var|if|else|for|while|return|export|async|await|try|catch|with|print)\b/
+    const MINIMAP_NUMBER_RE = /^[\d.,+-]+$/
+
     // Dominant colour of a line for the minimap; cheap on purpose.
     function miniInk(line, dark) {
       const trimmed = line.trim()
@@ -37,10 +50,10 @@
       if (trimmed.startsWith('"') || trimmed.startsWith("'") || trimmed.startsWith('`')) {
         return dark ? 'rgba(206,145,120,0.9)' : 'rgba(163,21,21,0.85)'
       }
-      if (/^(import|from|def|class|function|const|let|var|if|else|for|while|return|export|async|await|try|catch|with|print)\b/.test(trimmed)) {
+      if (MINIMAP_KEYWORD_RE.test(trimmed)) {
         return dark ? 'rgba(197,134,192,0.9)' : 'rgba(175,0,219,0.85)'
       }
-      if (/^[\d.,+-]+$/.test(trimmed.slice(0, 12))) {
+      if (MINIMAP_NUMBER_RE.test(trimmed.slice(0, 12))) {
         return dark ? 'rgba(181,206,168,0.85)' : 'rgba(9,134,88,0.85)'
       }
       return dark ? 'rgba(196,204,216,0.75)' : 'rgba(96,104,118,0.7)'

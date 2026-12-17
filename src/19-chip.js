@@ -33,21 +33,43 @@
       const [chip, setChip] = React.useState(null)
       React.useEffect(() => {
         let timer = 0
+        let lastKey = ''
         const read = () => {
           // A hidden tab has nothing to mirror; polling it was pure waste.
           if (typeof document !== 'undefined' && document.hidden) return
           const next = readChipStyle()
-          setChip((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+          const key = next ? JSON.stringify(next) : ''
+          if (key === lastKey) return
+          lastKey = key
+          setChip(next)
         }
         read()
-        timer = window.setInterval(read, 2500)
-        return () => window.clearInterval(timer)
+        // Theme/style changes arrive through attributes on the document, so a
+        // slow fallback poll is enough; querying the whole DOM + reading computed
+        // style every 2.5s used to land in the middle of scrolling frames.
+        timer = window.setInterval(read, 10000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) read()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        let observer = null
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          observer = new MutationObserver(read)
+          const filter = ['class', 'style', 'lang', 'data-theme', 'data-color-scheme', 'data-mode']
+          observer.observe(document.documentElement, { attributes: true, attributeFilter: filter })
+          if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: filter })
+        }
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+          if (observer) observer.disconnect()
+        }
       }, [])
       return chip
     }
 
     function IdeButton(props) {
-      const open = useStore(uiStore).open
+      const open = useStore(uiStore, (s) => s.open)
       const chip = useChipStyle()
       return h(
         'button',
@@ -89,9 +111,9 @@
     // Last-resort entry point: shows a small pill top-right whenever the header
     // seat has not rendered (for example after a host header refactor).
     function IdeLauncher() {
-      const ui = useStore(uiStore)
-      const header = useStore(headerStore)
-      if (ui.open || header.mounted) return null
+      const open = useStore(uiStore, (s) => s.open)
+      const mounted = useStore(headerStore, (s) => s.mounted)
+      if (open || mounted) return null
       return h(IdeButton, { floating: true })
     }
 

@@ -4,6 +4,16 @@
 
     let searchToken = 0
     let searchTimer = 0
+    let searchAbort = null
+
+    function cancelSearchRequest() {
+      window.clearTimeout(searchTimer)
+      searchTimer = 0
+      if (searchAbort) {
+        searchAbort.abort()
+        searchAbort = null
+      }
+    }
 
     function setSearchOption(patch) {
       searchStore.set(patch)
@@ -33,7 +43,7 @@
     async function runSearch(query) {
       searchStore.set({ query })
       const token = ++searchToken
-      window.clearTimeout(searchTimer)
+      cancelSearchRequest()
       if (query.trim().length < 2) {
         searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
         return
@@ -42,25 +52,33 @@
       // One scan per pause instead of one per keystroke: the host walks the tree
       // per request, and typing a word used to queue that walk eight times.
       searchTimer = window.setTimeout(() => {
-        void scanTree(query, token)
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        searchAbort = controller
+        void scanTree(query, token, controller)
       }, 220)
     }
 
-    async function scanTree(query, token) {
+    async function scanTree(query, token, controller) {
       const options = searchStore.get()
       try {
-        const data = await get('search', {
-          q: query,
-          limit: 80,
-          mode: options.mode === 'name' ? 'name' : '',
-          case: options.caseSensitive ? '1' : '',
-          regex: options.regex ? '1' : '',
-        })
+        const data = await get(
+          'search',
+          {
+            q: query,
+            limit: 80,
+            mode: options.mode === 'name' ? 'name' : '',
+            case: options.caseSensitive ? '1' : '',
+            regex: options.regex ? '1' : '',
+          },
+          controller ? { signal: controller.signal } : undefined,
+        )
         if (token !== searchToken) return
         searchStore.set({ results: data.results, scanning: false, scanned: data.scanned, timedOut: Boolean(data.timedOut) })
       } catch (error) {
-        if (token !== searchToken) return
+        if (token !== searchToken || (error && error.name === 'AbortError')) return
         searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
         setMessage(t('msg.searchFailed', { error: error.message }))
+      } finally {
+        if (controller && searchAbort === controller) searchAbort = null
       }
     }

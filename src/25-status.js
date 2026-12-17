@@ -190,7 +190,8 @@
     }
 
     function StatusBar() {
-      const ui = useStore(uiStore)
+      const message = useStore(uiStore, (s) => s.message)
+      const busy = useStore(uiStore, (s) => s.busy)
       const editor = useStore(editorStore)
       const caret = useStore(caretStore)
       const build = useStore(revStore)
@@ -270,7 +271,7 @@
               ),
             )
           : null,
-        ui.message ? h('span', { className: 'dide-status-msg' }, ui.busy ? t('status.busy') : ui.message) : null,
+        message ? h('span', { className: 'dide-status-msg' }, busy ? t('status.busy') : message) : null,
         undo.entry
           ? h(
               'button',

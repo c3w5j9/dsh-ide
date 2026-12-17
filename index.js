@@ -7,11 +7,13 @@
 // or a live session cwd). Every root and every target goes through
 // `fs.realpath`, so a symlink or an NTFS junction inside the workspace cannot
 // redirect the IO outside it.
-import { promises as fsp } from 'node:fs'
+import { createReadStream, promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
 import { inflateRawSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
+import { decodeText, MAX_MATCH_LINE } from './search-worker.js'
 
 const LOG_PATH = nodePath.join(tmpdir(), 'dsh-ide-client.log')
 const LOG_MAX_BYTES = 512 * 1024
@@ -39,6 +41,8 @@ const MAX_DOCX_BYTES = 32 * 1024 * 1024
 const MAX_DOCX_XML_BYTES = 24 * 1024 * 1024
 const MAX_DOCX_BLOCKS = 4000
 const MAX_DOCX_TEXT = 2 * 1024 * 1024
+const MAX_DOCX_RUNS = 40000
+const MAX_DOCX_DEPTH = 32
 // The request body carries the text plus JSON framing, so a file that reads
 // under MAX_READ_BYTES has to stay writable: the write cap sits one MB higher.
 const MAX_WRITE_BYTES = MAX_READ_BYTES + 1024 * 1024
@@ -49,12 +53,17 @@ const MAX_SEARCH_LIMIT = 200
 const MAX_REGEX_LENGTH = 200
 // A single line longer than this is only matched on its head: `test()` cannot be
 // interrupted, so an unbounded line is where a pathological pattern wins.
-const MAX_MATCH_LINE = 4096
+const MAX_REGEX_MS = 750
 // Classic nested-quantifier shapes, e.g. (a+)+ / (x*)* / (\d{1,}). A complete
 // ReDoS analysis is out of scope; the scan budget is the backstop.
 const NESTED_QUANT = /\([^()]*[*+}][^()]*\)[*+{]/
 const MAX_BROWSE_ENTRIES = 500
 const MAX_STAT_BATCH = 64
+// Short-lived directory/file indexes, invalidated by every mutation.
+const FILE_INDEX_TTL_MS = 5000
+const DIR_CACHE_TTL_MS = 1000
+const INDEX_CACHE_MAX = 16
+const DIR_CACHE_MAX = 256
 // Deletion is reversible: everything goes to a trash folder inside the workspace
 // (same volume, so the move is a rename), and the tree never lists it.
 const TRASH_DIR = '.dsh-ide-trash'
@@ -124,6 +133,65 @@ function rawSafetyHeaders(mime, file) {
     headers['content-disposition'] = `attachment; filename="${encodeURIComponent(nodePath.basename(file))}"`
   }
   return headers
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false
+  const wanted = String(etag).replace(/^W\//, '')
+  return String(header)
+    .split(',')
+    .some((part) => {
+      const value = part.trim()
+      return value === '*' || value.replace(/^W\//, '') === wanted
+    })
+}
+
+// One range only; multi-range (or malformed) headers are ignored and answered
+// with the full body, which keeps the code simple and RFC-compliant.
+function parseByteRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(header || '').trim())
+  if (!match || (!match[1] && !match[2])) return null
+  if (!match[1]) {
+    const suffix = Number(match[2])
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null
+    if (size <= 0) return 'unsatisfiable'
+    return { start: Math.max(0, size - suffix), end: size - 1 }
+  }
+  const start = Number(match[1])
+  if (!Number.isSafeInteger(start)) return null
+  if (start >= size) return 'unsatisfiable'
+  const end = match[2] ? Number(match[2]) : size - 1
+  if (!Number.isSafeInteger(end) || end < start) return null
+  return { start, end: Math.min(end, size - 1) }
+}
+
+async function streamRaw(res, file, start, end) {
+  const stream = createReadStream(file, { start, end })
+  try {
+    for await (const chunk of stream) {
+      if (res.destroyed) break
+      if (res.write(chunk) === false && typeof res.once === 'function') {
+        if (res.destroyed) break
+        await new Promise((resolve) => {
+          const done = () => {
+            res.removeListener('drain', done)
+            res.removeListener('close', done)
+            res.removeListener('error', done)
+            resolve()
+          }
+          res.once('drain', done)
+          res.once('close', done)
+          res.once('error', done)
+        })
+        if (res.destroyed) break
+      }
+    }
+    if (!res.destroyed) res.end()
+  } catch (error) {
+    stream.destroy()
+    if (typeof res.destroy === 'function') res.destroy(error)
+    else res.end()
+  }
 }
 
 function isLoopbackHost(host) {
@@ -461,65 +529,8 @@ async function listDirs(dir) {
   return entries
 }
 
-// Chinese exports (Alipay / WeChat / bank statements) are still mostly GBK, and a
-// UTF-8 decode of those bytes produces replacement characters instead of text.
-// Decode strictly, fall back once, and report which encoding won: the renderer
-// needs it to explain why such a file is read-only.
-const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
-const GBK_STRICT = new TextDecoder('gb18030', { fatal: true })
-
-// A read cut at MAX_READ_BYTES can end in the middle of a multi-byte character,
-// which makes a strict decode fail on a file that is perfectly valid UTF-8. One
-// to three bytes off the tail is the fix; a GBK file fails earlier than that.
-function decodeStrict(decoder, buffer, maxTrim) {
-  for (let trim = 0; trim <= maxTrim; trim += 1) {
-    const slice = trim ? buffer.subarray(0, buffer.length - trim) : buffer
-    try {
-      return decoder.decode(slice)
-    } catch {
-      /* try a shorter tail */
-    }
-  }
-  return null
-}
-
-function decodeText(buffer, options) {
-  const tailTrim = options && options.truncated ? 3 : 0
-  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
-    return { text: buffer.toString('utf8', 3), encoding: 'utf-8', binary: false }
-  }
-  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
-    return { text: buffer.toString('utf16le', 2), encoding: 'utf-16le', binary: false }
-  }
-  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
-    const swapped = Buffer.from(buffer.subarray(2))
-    // swap16() throws on an odd byte count; a truncated file should not 500.
-    if (swapped.length % 2 === 0) swapped.swap16()
-    return { text: swapped.toString('utf16le'), encoding: 'utf-16be', binary: false }
-  }
-  // A NUL in the head usually means binary - except a BOM-less UTF-16LE file,
-  // whose NULs sit in every second byte.
-  if (buffer.subarray(0, 4096).includes(0)) {
-    const probe = buffer.subarray(0, Math.min(buffer.length, 8192))
-    let odd = 0
-    let even = 0
-    for (let index = 0; index < probe.length; index += 1) {
-      if (probe[index] !== 0) continue
-      if (index % 2) odd += 1
-      else even += 1
-    }
-    if (odd > probe.length / 4 && even < probe.length / 20) {
-      return { text: buffer.toString('utf16le'), encoding: 'utf-16le', binary: false }
-    }
-    return { text: '', encoding: '', binary: true }
-  }
-  const utf8 = decodeStrict(UTF8_STRICT, buffer, tailTrim)
-  if (utf8 !== null) return { text: utf8, encoding: 'utf-8', binary: false }
-  const gbk = decodeStrict(GBK_STRICT, buffer, tailTrim ? 1 : 0)
-  if (gbk !== null) return { text: gbk, encoding: 'gb18030', binary: false }
-  // Neither UTF-8 nor GBK: treat it as opaque rather than showing garbage.
-  return { text: '', encoding: '', binary: true }
-}
+// Encoding detection/decoding lives in search-worker.js so the editor reader
+// and the regex worker cannot drift on UTF-8, GBK, UTF-16 or binary handling.
 
 async function readFile(file) {
   const stat = await fsp.stat(file)
@@ -646,15 +657,26 @@ function docxBlocks(xml) {
   let images = 0
   let textSize = 0
   let truncated = false
+  let stopped = false
+  let blockCount = 0
+  let runCount = 0
 
   const top = () => containers[containers.length - 1]
   const emit = (block) => {
     const target = top()
-    if (target.blocks.length >= MAX_DOCX_BLOCKS) {
+    if (blockCount >= MAX_DOCX_BLOCKS) {
       truncated = true
+      stopped = true
       return
     }
     target.blocks.push(block)
+    blockCount += 1
+    // One budget is shared by the body and every nested table cell. Without
+    // this, thousands of cells each got their own 4000-block quota.
+    if (blockCount >= MAX_DOCX_BLOCKS) {
+      truncated = true
+      stopped = true
+    }
   }
   const closePara = () => {
     if (!para) return
@@ -669,20 +691,47 @@ function docxBlocks(xml) {
     if (!run) return
     const current = run
     run = null
-    if (current.text && para) para.runs.push(current)
+    if (!current.text || !para) return
+    if (runCount >= MAX_DOCX_RUNS) {
+      truncated = true
+      stopped = true
+      return
+    }
+    para.runs.push(current)
+    runCount += 1
+    if (runCount >= MAX_DOCX_RUNS) {
+      truncated = true
+      stopped = true
+    }
   }
   const typeText = (chunk) => {
     if (!chunk) return
-    textSize += chunk.length
-    if (textSize > MAX_DOCX_TEXT) {
+    if (textSize + chunk.length > MAX_DOCX_TEXT) {
       truncated = true
+      stopped = true
       return
     }
+    textSize += chunk.length
     if (run) run.text += chunk
-    else if (para) para.runs.push({ text: chunk })
+    else if (para) {
+      if (runCount >= MAX_DOCX_RUNS) {
+        truncated = true
+        stopped = true
+        return
+      }
+      para.runs.push({ text: chunk })
+      runCount += 1
+      if (runCount >= MAX_DOCX_RUNS) {
+        truncated = true
+        stopped = true
+      }
+    }
   }
 
-  for (const token of xml.match(DOCX_TAG) || []) {
+  DOCX_TAG.lastIndex = 0
+  let match
+  while (!stopped && (match = DOCX_TAG.exec(xml))) {
+    const token = match[0]
     if (token.charCodeAt(0) !== 60) {
       if (inText) typeText(token)
       continue
@@ -777,6 +826,11 @@ function docxBlocks(xml) {
           if (cell && row) row.cells.push(cell)
         } else if (!selfClosing) {
           closePara()
+          if (containers.length >= MAX_DOCX_DEPTH) {
+            truncated = true
+            stopped = true
+            break
+          }
           containers.push({ blocks: [], colspan: 1 })
         }
         break
@@ -790,7 +844,9 @@ function docxBlocks(xml) {
       default:
         break
     }
+    if (stopped) break
   }
+  DOCX_TAG.lastIndex = 0
   closePara()
   return { blocks: body.blocks, images, truncated }
 }
@@ -809,7 +865,31 @@ const MAX_SHEET_COLS = 200
 const MAX_SHEET_CELLS = 60000
 const MAX_SHEET_MERGES = 2000
 const MAX_SHEET_TEXT = 2000
+const MAX_WORKBOOK_XML_BYTES = 48 * 1024 * 1024
+const MAX_WORKBOOK_TOKENS = 900000
+const MAX_SHEET_SCAN_CELLS = 150000
+const MAX_WORKBOOK_DENSE_CELLS = 420000
 const SHEET_TOKENS = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/\s*[A-Za-z_][\w.:-]*\s*>|<[A-Za-z_][\w.:-]*(?:\s+[^<>]*?)?\/?>|[^<]+/g
+// Lazy token iteration: a workbook-wide token budget can stop a giant
+// XML part mid-scan instead of materialising every token with String.match().
+function* sheetTokens(xml, budget) {
+  SHEET_TOKENS.lastIndex = 0
+  try {
+    let match
+    while ((match = SHEET_TOKENS.exec(xml))) {
+      if (budget) {
+        if (budget.tokens <= 0) {
+          budget.exhausted = true
+          break
+        }
+        budget.tokens -= 1
+      }
+      yield match[0]
+    }
+  } finally {
+    SHEET_TOKENS.lastIndex = 0
+  }
+}
 // Builtin number formats that Excel treats as dates or times.
 const DATE_FMT_IDS = new Set([
   14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51, 52, 53, 54, 55, 56,
@@ -852,13 +932,13 @@ function splitRef(ref) {
 
 // `<si>` holds either one `<t>` or a run list; `<rPh>` is phonetic metadata and
 // must not leak into the value.
-function xlsxSharedStrings(xml) {
+function xlsxSharedStrings(xml, budget) {
   const out = []
   if (!xml) return out
   let current = null
   let inText = false
   let phonetic = 0
-  for (const token of xml.match(SHEET_TOKENS) || []) {
+  for (const token of sheetTokens(xml, budget)) {
     if (token.charCodeAt(0) !== 60) {
       if (inText && current !== null && !phonetic) current += xmlUnescape(token)
       continue
@@ -886,7 +966,7 @@ function xlsxSharedStrings(xml) {
   return out
 }
 
-function xlsxStyles(xml) {
+function xlsxStyles(xml, budget) {
   const fonts = []
   const fills = []
   const xfs = []
@@ -896,7 +976,7 @@ function xlsxStyles(xml) {
   let font = null
   let fill = null
   let xf = null
-  for (const token of xml.match(SHEET_TOKENS) || []) {
+  for (const token of sheetTokens(xml, budget)) {
     if (token.charCodeAt(0) !== 60) continue
     if (token.startsWith('<!--') || token.startsWith('<?')) continue
     const name = ((/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1] || '').toLowerCase()
@@ -1018,10 +1098,10 @@ function xlsxNumberKind(styleIndex, styles) {
   return { date, percent, thousands: /#,##0/.test(bare) }
 }
 
-function xlsxWorkbook(xml) {
+function xlsxWorkbook(xml, budget) {
   const sheets = []
   if (!xml) return sheets
-  for (const token of xml.match(SHEET_TOKENS) || []) {
+  for (const token of sheetTokens(xml, budget)) {
     if (!/^<sheet[\s/>]/.test(token)) continue
     const attrs = docxAttrs(token)
     const rid = attrs['r:id'] || attrs.id || ''
@@ -1030,10 +1110,10 @@ function xlsxWorkbook(xml) {
   return sheets
 }
 
-function xlsxRels(xml) {
+function xlsxRels(xml, budget) {
   const map = new Map()
   if (!xml) return map
-  for (const token of xml.match(SHEET_TOKENS) || []) {
+  for (const token of sheetTokens(xml, budget)) {
     if (!/^<Relationship[\s/>]/.test(token)) continue
     const attrs = docxAttrs(token)
     if (attrs.Id && attrs.Target) map.set(attrs.Id, attrs.Target)
@@ -1049,6 +1129,7 @@ function xlsxWorksheet(xml, shared, styles, budget) {
   let maxCol = -1
   let cells = 0
   let truncated = false
+  let stop = false
 
   let rowIndex = -1
   let rowCells = null
@@ -1066,6 +1147,7 @@ function xlsxWorksheet(xml, shared, styles, budget) {
     if (current.col < 0 || current.col >= MAX_SHEET_COLS) return
     if (cells >= budget.cells) {
       truncated = true
+      stop = true
       return
     }
     const text = value.length > MAX_SHEET_TEXT ? value.slice(0, MAX_SHEET_TEXT) : value
@@ -1101,7 +1183,8 @@ function xlsxWorksheet(xml, shared, styles, budget) {
     if (current.col > maxCol) maxCol = current.col
   }
 
-  for (const token of xml.match(SHEET_TOKENS) || []) {
+  for (const token of sheetTokens(xml, budget)) {
+    if (stop) break
     if (token.charCodeAt(0) !== 60) {
       if (inFormula) formula += xmlUnescape(token)
       else if (inValue) value += xmlUnescape(token)
@@ -1112,6 +1195,13 @@ function xlsxWorksheet(xml, shared, styles, budget) {
     if (!name) continue
     const closing = token[1] === '/'
     const selfClosing = token.endsWith('/>')
+    if (name === 'c' && !closing && budget) {
+      if (budget.scanCells <= 0) {
+        truncated = true
+        break
+      }
+      budget.scanCells -= 1
+    }
     const attrs = closing ? {} : docxAttrs(token)
     if (name === 'row') {
       if (closing) {
@@ -1124,8 +1214,13 @@ function xlsxWorksheet(xml, shared, styles, budget) {
         const ref = splitRef(attrs.r || '')
         const plain = /^\d+$/.test(String(attrs.r || '')) ? Number(attrs.r) : 0
         rowIndex = ref ? ref.row : plain ? plain - 1 : rowIndex + 1
+        if (rowIndex >= MAX_SHEET_ROWS) {
+          truncated = true
+          stop = true
+          rowCells = null
+          continue
+        }
         rowCells = new Map()
-        if (rowIndex >= MAX_SHEET_ROWS) truncated = true
         if (selfClosing) {
           rowCells = null
         }
@@ -1203,9 +1298,19 @@ function xlsxWorksheet(xml, shared, styles, budget) {
     }
   }
   flush()
+  if (budget && budget.exhausted) truncated = true
 
-  const height = Math.min(MAX_SHEET_ROWS, rows.size ? Math.max(...rows.keys()) + 1 : 0)
+  const rawHeight = Math.min(MAX_SHEET_ROWS, rows.size ? Math.max(...rows.keys()) + 1 : 0)
   const width = Math.min(MAX_SHEET_COLS, maxCol + 1)
+  let height = rawHeight
+  if (budget && typeof budget.dense === 'number' && width > 0) {
+    const allowed = Math.max(0, Math.floor(budget.dense / width))
+    if (allowed < height) {
+      truncated = true
+      height = allowed
+    }
+    budget.dense -= height * width
+  }
   const grid = []
   for (let row = 0; row < height; row += 1) {
     const source = rows.get(row)
@@ -1360,38 +1465,166 @@ async function restoreFromTrash(root, id) {
 
 /* -------------------------------------------------------------------- scan */
 
-async function walkFiles(root, out, depth, deadline) {
-  if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES || Date.now() > deadline) return
+async function walkFiles(root, out, depth, deadline, options, state) {
+  const tracker = state || {}
+  if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES) return tracker
+  if (Date.now() > deadline) {
+    tracker.timedOut = true
+    return tracker
+  }
   let dirents
   try {
     dirents = await fsp.readdir(root, { withFileTypes: true })
   } catch {
-    return
+    return tracker
   }
   for (const dirent of dirents) {
-    if (out.length >= MAX_SCAN_FILES || Date.now() > deadline) return
+    if (out.length >= MAX_SCAN_FILES) return tracker
+    if (Date.now() > deadline) {
+      tracker.timedOut = true
+      return tracker
+    }
     if (dirent.name.startsWith('.') || SKIP_DIRS.has(dirent.name)) continue
     const full = nodePath.join(root, dirent.name)
     if (dirent.isDirectory()) {
-      await walkFiles(full, out, depth + 1, deadline)
+      await walkFiles(full, out, depth + 1, deadline, options, tracker)
       continue
     }
     if (!dirent.isFile()) continue
-    try {
-      const stat = await fsp.stat(full)
-      if (stat.size > 512 * 1024) continue
-    } catch {
-      continue
+    // Names-only indexes and name searches do not need sizes, so they skip a
+    // stat round-trip per file entirely. Content search still filters >512KB.
+    if (!options || options.statSize !== false) {
+      try {
+        const stat = await fsp.stat(full)
+        if (stat.size > 512 * 1024) continue
+      } catch {
+        continue
+      }
     }
     out.push(full)
   }
+  return tracker
+}
+
+const fileIndexCache = new Map()
+const fileIndexInflight = new Map()
+const dirCache = new Map()
+const dirInflight = new Map()
+const cacheEpochs = new Map()
+
+function rootKeyOf(root) {
+  return REL(nodePath.resolve(root))
+}
+
+function trimCache(cache, limit) {
+  while (cache.size > limit) cache.delete(cache.keys().next().value)
+}
+
+// Every mutation bumps the root epoch, drops cached listings/indexes and makes
+// any walk already in flight retire without writing its stale result back.
+function invalidateRootCaches(root) {
+  if (!root) return
+  const rootKey = rootKeyOf(root)
+  cacheEpochs.set(rootKey, (cacheEpochs.get(rootKey) || 0) + 1)
+  fileIndexCache.delete(rootKey)
+  for (const key of [...dirCache.keys()]) {
+    if (key.startsWith(rootKey + '\0')) dirCache.delete(key)
+  }
+}
+
+async function getFileIndex(root) {
+  const rootKey = rootKeyOf(root)
+  const epoch = cacheEpochs.get(rootKey) || 0
+  const cached = fileIndexCache.get(rootKey)
+  if (cached && cached.epoch === epoch && Date.now() - cached.at < FILE_INDEX_TTL_MS) return cached
+  const flightKey = rootKey + '\0' + epoch
+  const existing = fileIndexInflight.get(flightKey)
+  if (existing) return existing
+  const promise = (async () => {
+    const files = []
+    const state = { timedOut: false }
+    await walkFiles(root, files, 0, Date.now() + MAX_SCAN_MS, { statSize: false }, state)
+    const value = { at: Date.now(), files, timedOut: state.timedOut, epoch }
+    if (!state.timedOut && (cacheEpochs.get(rootKey) || 0) === epoch) {
+      fileIndexCache.delete(rootKey)
+      fileIndexCache.set(rootKey, value)
+      trimCache(fileIndexCache, INDEX_CACHE_MAX)
+    }
+    return value
+  })().finally(() => {
+    if (fileIndexInflight.get(flightKey) === promise) fileIndexInflight.delete(flightKey)
+  })
+  fileIndexInflight.set(flightKey, promise)
+  return promise
+}
+
+async function getDirListing(root, dir, hidden) {
+  const rootKey = rootKeyOf(root)
+  const epoch = cacheEpochs.get(rootKey) || 0
+  const key = rootKey + '\0' + (hidden ? '1' : '0') + '\0' + REL(nodePath.resolve(dir))
+  const cached = dirCache.get(key)
+  if (cached && cached.epoch === epoch && Date.now() - cached.at < DIR_CACHE_TTL_MS) return cached.entries
+  const flightKey = key + '\0' + epoch
+  const existing = dirInflight.get(flightKey)
+  if (existing) return existing
+  const promise = listDir(dir, { hidden, root })
+    .then((entries) => {
+      if ((cacheEpochs.get(rootKey) || 0) === epoch) {
+        dirCache.delete(key)
+        dirCache.set(key, { at: Date.now(), entries, epoch })
+        trimCache(dirCache, DIR_CACHE_MAX)
+      }
+      return entries
+    })
+    .finally(() => {
+      if (dirInflight.get(flightKey) === promise) dirInflight.delete(flightKey)
+    })
+  dirInflight.set(flightKey, promise)
+  return promise
+}
+
+function runRegexWorker(data, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./search-worker.js', import.meta.url), { workerData: data })
+    const results = []
+    let settled = false
+    const finish = (value, terminate) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (terminate) worker.terminate().catch(() => {})
+      resolve(value)
+    }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      worker.terminate().catch(() => {})
+      reject(error)
+    }
+    const timer = setTimeout(() => finish({ results, timedOut: true }, true), Math.max(20, timeoutMs))
+    worker.on('message', (message) => {
+      if (!message || typeof message !== 'object') return
+      if (message.type === 'hits' && Array.isArray(message.hits)) {
+        for (const hit of message.hits) if (results.length < data.limit) results.push(hit)
+      } else if (message.type === 'done') {
+        finish({ results, timedOut: false }, true)
+      } else if (message.type === 'error') {
+        fail(new Error(message.error || 'search worker failed'))
+      }
+    })
+    worker.on('error', fail)
+    worker.on('exit', () => {
+      if (!settled) finish({ results, timedOut: false }, false)
+    })
+  })
 }
 
 async function searchIn(root, query, limit, options) {
   const nameOnly = Boolean(options && options.nameOnly)
   const caseSensitive = Boolean(options && options.caseSensitive)
   const regex = Boolean(options && options.regex)
-  let match
+  let pattern = null
   if (regex) {
     if (query.length > MAX_REGEX_LENGTH) {
       throw new HttpError(400, `正则表达式过长（上限 ${MAX_REGEX_LENGTH} 字符）`)
@@ -1399,35 +1632,71 @@ async function searchIn(root, query, limit, options) {
     if (NESTED_QUANT.test(query)) {
       throw new HttpError(400, '正则包含嵌套量词，可能灾难性回溯，请改写后再试')
     }
-    let pattern
     try {
       pattern = new RegExp(query, caseSensitive ? '' : 'i')
     } catch (error) {
       throw new HttpError(400, `无效的正则表达式：${error instanceof Error ? error.message : String(error)}`)
     }
-    match = (content) => pattern.test(content)
-  } else if (caseSensitive) {
+  }
+
+  if (regex) {
+    // Regex evaluation never touches the main thread: the worker is terminated
+    // at the hard deadline, preserving ping/stat/file requests during a match.
+    if (nameOnly) {
+      const index = await getFileIndex(root)
+      const names = index.files.map((file) => nodePath.relative(root, file))
+      const found = await runRegexWorker(
+        { mode: 'names', root, names, query, limit, caseSensitive },
+        MAX_REGEX_MS,
+      )
+      return { results: found.results, scanned: index.files.length, timedOut: found.timedOut || index.timedOut }
+    }
+    const deadline = Date.now() + MAX_SCAN_MS
+    const files = []
+    const state = { timedOut: false }
+    await walkFiles(root, files, 0, deadline, { statSize: true }, state)
+    if (state.timedOut || Date.now() > deadline) {
+      return { results: [], scanned: files.length, timedOut: true }
+    }
+    const timeout = Math.max(50, Math.min(MAX_REGEX_MS, deadline - Date.now()))
+    const found = await runRegexWorker(
+      { mode: 'content', files, query, limit, caseSensitive },
+      timeout,
+    )
+    return { results: found.results, scanned: files.length, timedOut: found.timedOut }
+  }
+
+  let match
+  if (caseSensitive) {
     match = (content) => content.includes(query)
   } else {
     const needle = query.toLowerCase()
     match = (content) => content.toLowerCase().includes(needle)
   }
+
+  if (nameOnly) {
+    const index = await getFileIndex(root)
+    const results = []
+    for (const file of index.files) {
+      if (results.length >= limit) break
+      const relative = nodePath.relative(root, file)
+      if (match(relative)) results.push({ path: file, line: 0, text: relative })
+    }
+    return { results, scanned: index.files.length, timedOut: Boolean(index.timedOut) }
+  }
+
   const started = Date.now()
   const deadline = started + MAX_SCAN_MS
   const files = []
-  await walkFiles(root, files, 0, deadline)
+  const state = { timedOut: false }
+  await walkFiles(root, files, 0, deadline, { statSize: true }, state)
   const results = []
-  let timedOut = Date.now() > deadline
+  let timedOut = state.timedOut || Date.now() > deadline
   for (const file of files) {
     if (results.length >= limit) break
     if (Date.now() > deadline) {
       timedOut = true
       break
-    }
-    const relative = nodePath.relative(root, file)
-    if (nameOnly) {
-      if (match(relative)) results.push({ path: file, line: 0, text: relative })
-      continue
     }
     let decoded
     try {
@@ -1720,7 +1989,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const scope = await resolveScope(ctx, query)
       const dir = await canonicalTarget(text(params.get('path')) || scope.root)
       if (!within(scope.root, dir)) throw new HttpError(403, 'outside workspace')
-      const entries = await listDir(dir, { hidden: params.get('hidden') === '1', root: scope.root })
+      const entries = await getDirListing(scope.root, dir, params.get('hidden') === '1')
       send(res, 200, { ok: true, root: scope.root, path: dir, entries })
       return
     }
@@ -1738,9 +2007,46 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const stat = await fsp.stat(file).catch(() => null)
       if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
       if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'image too large')
-      const bytes = await fsp.readFile(file)
       const mime = MIME_BY_EXT[nodePath.extname(file).toLowerCase()] || 'application/octet-stream'
-      sendBytes(res, 200, mime, bytes, rawSafetyHeaders(mime, file))
+      const version = versionOf(stat)
+      const etag = `"${version}"`
+      const cacheControl =
+        params.get('v') === version ? 'private, max-age=31536000, immutable' : 'private, no-cache'
+      const headers = {
+        ...rawSafetyHeaders(mime, file),
+        etag,
+        'accept-ranges': 'bytes',
+        'cache-control': cacheControl,
+      }
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, headers)
+        res.end()
+        return
+      }
+      const ifRange = req.headers['if-range']
+      const range =
+        req.headers.range && (!ifRange || String(ifRange).trim() === etag)
+          ? parseByteRange(req.headers.range, stat.size)
+          : null
+      if (range === 'unsatisfiable') {
+        res.writeHead(416, { ...headers, 'content-range': `bytes */${stat.size}` })
+        res.end()
+        return
+      }
+      const start = range ? range.start : 0
+      const end = range ? range.end : stat.size - 1
+      const length = stat.size > 0 ? end - start + 1 : 0
+      if (range) headers['content-range'] = `bytes ${start}-${end}/${stat.size}`
+      res.writeHead(range ? 206 : 200, {
+        'content-type': mime,
+        'content-length': String(length),
+        ...headers,
+      })
+      if (req.method === 'HEAD' || length === 0) {
+        res.end()
+        return
+      }
+      await streamRaw(res, file, start, end)
       return
     }
 
@@ -1776,18 +2082,28 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const bytes = await fsp.readFile(file)
       let part
       try {
-        const wanted = new Map()
+        let unpackedBytes = 0
         part = (name) => {
-          if (!wanted.has(name)) wanted.set(name, zipEntry(bytes, name))
-          const entry = wanted.get(name)
-          return entry ? entry.toString('utf8') : ''
+          const entry = zipEntry(bytes, name)
+          if (!entry) return ''
+          unpackedBytes += entry.length
+          if (unpackedBytes > MAX_WORKBOOK_XML_BYTES) {
+            throw new HttpError(400, `表格解压内容过大（上限 ${MAX_WORKBOOK_XML_BYTES / 1048576}MB）`)
+          }
+          return entry.toString('utf8')
         }
-        const shared = xlsxSharedStrings(part('xl/sharedstrings.xml'))
-        const styles = xlsxStyles(part('xl/styles.xml'))
-        const book = xlsxWorkbook(part('xl/workbook.xml'))
+        const budget = {
+          cells: MAX_SHEET_CELLS,
+          dense: MAX_WORKBOOK_DENSE_CELLS,
+          scanCells: MAX_SHEET_SCAN_CELLS,
+          tokens: MAX_WORKBOOK_TOKENS,
+          exhausted: false,
+        }
+        const shared = xlsxSharedStrings(part('xl/sharedstrings.xml'), budget)
+        const styles = xlsxStyles(part('xl/styles.xml'), budget)
+        const book = xlsxWorkbook(part('xl/workbook.xml'), budget)
         if (!book.length) throw new HttpError(400, '不是 .xlsx：缺少 xl/workbook.xml')
-        const rels = xlsxRels(part('xl/_rels/workbook.xml.rels'))
-        const budget = { cells: MAX_SHEET_CELLS }
+        const rels = xlsxRels(part('xl/_rels/workbook.xml.rels'), budget)
         const sheets = []
         let truncated = false
         for (const sheet of book.slice(0, MAX_SHEET_COUNT)) {
@@ -1800,8 +2116,8 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
           budget.cells = Math.max(0, budget.cells - parsed.used)
           sheets.push({ name: sheet.name, cols: parsed.cols, rows: parsed.rows })
           if (parsed.truncated) truncated = true
-          if (budget.cells <= 0) {
-            truncated = true
+          if (parsed.truncated || budget.cells <= 0 || budget.scanCells <= 0 || budget.tokens <= 0 || budget.dense <= 0) {
+            if (book.length > sheets.length) truncated = true
             break
           }
         }
@@ -1811,7 +2127,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
           version: versionOf(stat),
           size: stat.size,
           sheets: sheets,
-          truncated: truncated || book.length > sheets.length,
+          truncated: truncated || budget.exhausted || book.length > sheets.length,
         })
       } catch (error) {
         if (error instanceof HttpError) throw error
@@ -1823,7 +2139,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     if (op === 'write') {
       requirePost(req)
       const body = await readBody(req)
-      const { path: file } = await guardPath(ctx, body, body.path, { forWrite: true })
+      const { root, path: file } = await guardPath(ctx, body, body.path, { forWrite: true })
       if (typeof body.text !== 'string') throw new HttpError(400, 'text required')
       const current = await fsp.stat(file).catch(() => null)
       if (current && current.isDirectory()) throw new HttpError(400, 'is a directory')
@@ -1834,6 +2150,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
         }
       }
       await writeAtomic(file, body.text)
+      invalidateRootCaches(root)
       send(res, 200, { ok: true, path: file, version: versionOf(await fsp.stat(file)) })
       return
     }
@@ -1882,12 +2199,11 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     // File index for the quick-open palette (names only, no contents).
     if (op === 'files') {
       const scope = await resolveScope(ctx, query)
-      const found = []
-      await walkFiles(scope.root, found, 0, Date.now() + MAX_SCAN_MS)
+      const index = await getFileIndex(scope.root)
       send(res, 200, {
         ok: true,
         root: scope.root,
-        files: found.map((file) => nodePath.relative(scope.root, file)),
+        files: index.files.map((file) => nodePath.relative(scope.root, file)),
       })
       return
     }
@@ -1911,9 +2227,10 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     if (op === 'mkdir' || op === 'create' || op === 'rename') {
       requirePost(req)
       const body = await readBody(req)
-      const { path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
+      const { root, path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
       if (op === 'mkdir') {
         await fsp.mkdir(target)
+        invalidateRootCaches(root)
         send(res, 200, { ok: true, path: target })
         return
       }
@@ -1921,6 +2238,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
         // 'wx' refuses to overwrite an existing file; the UI surfaces the error.
         const handle = await fsp.open(target, 'wx')
         await handle.close()
+        invalidateRootCaches(root)
         send(res, 200, { ok: true, path: target, version: versionOf(await fsp.stat(target)) })
         return
       }
@@ -1934,6 +2252,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const clash = await fsp.stat(next.path).catch(() => null)
       if (clash) throw new HttpError(409, '目标已存在', { path: next.path })
       await fsp.rename(target, next.path)
+      invalidateRootCaches(root)
       send(res, 200, { ok: true, path: next.path, from: target })
       return
     }
@@ -1945,6 +2264,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       if (REL(target) === REL(root)) throw new HttpError(400, '不能删除工作区根目录')
       if (REL(target) === REL(trashRoot(root))) throw new HttpError(400, 'cannot delete the trash folder itself')
       const meta = await moveToTrash(root, target)
+      invalidateRootCaches(root)
       send(res, 200, { ok: true, ...meta })
       return
     }
@@ -1954,6 +2274,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const body = await readBody(req)
       const scope = await resolveScope(ctx, body)
       const meta = await restoreFromTrash(scope.root, body.id)
+      invalidateRootCaches(scope.root)
       send(res, 200, { ok: true, ...meta })
       return
     }

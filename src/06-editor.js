@@ -73,6 +73,16 @@
     // length (a → b) left the old lines painted until the size changed.
     let documentSerial = 0
     const documentIds = new WeakMap()
+    // The textarea tells us where the caret landed after an input event; using
+    // that position avoids diffing the whole file character by character (which
+    // was slower than splitting it). Consumed by the next buildDocument call and
+    // only trusted when the suffix after the edited line still matches.
+    const editHints = new Map()
+    function setEditHint(path, text, caret) {
+      editHints.set(path, { text, caret })
+      if (editHints.size > 16) editHints.delete(editHints.keys().next().value)
+    }
+
     function docId(doc) {
       if (!doc) return 0
       if (!documentIds.has(doc)) {
@@ -87,6 +97,76 @@
       const path = tab ? tab.path : ''
       const cached = documentCache.get(path)
       if (cached && cached.text === text) return cached.doc
+      const hint = editHints.get(path)
+      if (hint) editHints.delete(path)
+
+      // Typing inside one logical line is by far the common edit. With the caret
+      // from the input event we can rebuild just that line and shift the starts
+      // after it, instead of splitting and re-scanning the whole file on every
+      // keystroke.
+      if (hint && hint.text === text && cached && cached.doc && cached.text && text) {
+        const oldText = cached.text
+        const oldDoc = cached.doc
+        const caret = Math.max(0, Math.min(text.length, Number(hint.caret) || 0))
+        const lineStart = text.lastIndexOf('\n', caret - 1) + 1
+        let rowIndex = -1
+        let low = 0
+        let high = oldDoc.starts.length - 1
+        while (low <= high) {
+          const mid = (low + high) >> 1
+          if (oldDoc.starts[mid] === lineStart) {
+            rowIndex = mid
+            break
+          }
+          if (oldDoc.starts[mid] < lineStart) low = mid + 1
+          else high = mid - 1
+        }
+        if (rowIndex >= 0 && oldDoc.rows.length && oldDoc.starts.length === oldDoc.rows.length) {
+          const lineEnd = text.indexOf('\n', caret)
+          const newNextStart = lineEnd < 0 ? text.length : lineEnd + 1
+          const oldNextStart = rowIndex + 1 < oldDoc.starts.length ? oldDoc.starts[rowIndex + 1] : oldText.length
+          const sameSuffixLength = text.length - newNextStart === oldText.length - oldNextStart
+          const suffix = text.slice(newNextStart)
+          const prefix = text.slice(0, lineStart)
+          const sameSuffix =
+            sameSuffixLength &&
+            (suffix.length === 0 ? oldNextStart === oldText.length : oldText.endsWith(suffix))
+          // Both sides of the edited line must be unchanged. Checking only the
+          // suffix would accept a multi-line replacement whose caret lands on
+          // its last line, or a stale caret on an unchanged later line.
+          const samePrefix = lineStart === 0 || oldText.startsWith(prefix)
+          // Adding or removing the newline at the end of the last row leaves an
+          // empty suffix on both sides, so compare the row-count shape too.
+          const sameRowShape = (lineEnd >= 0) === (rowIndex + 1 < oldDoc.starts.length)
+          const oldRow = oldDoc.rows[rowIndex]
+          if (sameRowShape && sameSuffix && samePrefix && typeof oldRow === 'string') {
+            const nextRow = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd)
+            // An identical line means the real change is elsewhere (or a stale
+            // caret landed on a later row); let the full rebuild handle it.
+            if (nextRow !== oldRow) {
+              const rows = oldDoc.rows.slice()
+              rows[rowIndex] = nextRow
+              const starts = oldDoc.starts.slice()
+              const shift = text.length - oldText.length
+              for (let index = rowIndex + 1; index < starts.length; index += 1) starts[index] += shift
+              let longest = oldDoc.longest
+              if (nextRow.length > longest || oldRow.length === longest) {
+                longest = 0
+                for (let index = 0; index < rows.length; index += 1) {
+                  if (rows[index].length > longest) longest = rows[index].length
+                }
+              }
+              const lineCount = rows.length
+              const plainMode = text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)
+              if (!plainMode) {
+                const doc = { text, rows, starts, plainMode: false, longest, lineCount }
+                documentCache.set(path, { text, doc })
+                return doc
+              }
+            }
+          }
+        }
+      }
 
       // One pass with no allocations decides whether highlighting is affordable:
       // line count and the longest line. `longest` then sizes the paint layer wide

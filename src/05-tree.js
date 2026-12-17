@@ -6,23 +6,69 @@
       uiStore.set({ message })
     }
 
-    async function loadDir(dir, force) {
-      const state = treeStore.get()
-      if (!force && state.entries[dir]) return
-      treeStore.set((s) => ({ loading: { ...s.loading, [dir]: true } }))
-      try {
-        const data = await get('tree', {
-          path: dir,
-          hidden: treeStore.get().hidden ? '1' : '',
-        })
-        treeStore.set((s) => ({
-          entries: { ...s.entries, [dir]: data.entries },
-          loading: { ...s.loading, [dir]: false },
-        }))
-      } catch (error) {
-        treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
-        setMessage(t('msg.dirFailed', { error: error.message }))
+    // A generation invalidates every in-flight tree response on refresh/root
+    // switch; dirRequests dedupes concurrent loads of the same directory and
+    // lets a forced reload cancel (and supersede) an older one.
+    let treeGeneration = 0
+    const dirRequests = new Map()
+    const DIR_LOAD_CONCURRENCY = 4
+
+    async function runLimited(items, limit, worker) {
+      let next = 0
+      const width = Math.min(Math.max(1, limit || 1), items.length)
+      const runners = []
+      for (let index = 0; index < width; index += 1) {
+        runners.push((async () => {
+          while (next < items.length) {
+            const item = items[next]
+            next += 1
+            await worker(item)
+          }
+        })())
       }
+      await Promise.all(runners)
+    }
+
+    function loadDir(dir, force) {
+      const state = treeStore.get()
+      if (!force && state.entries[dir]) return Promise.resolve()
+      const root = uiStore.get().root || ''
+      const hidden = Boolean(state.hidden)
+      const key = root + '\0' + (hidden ? '1' : '0') + '\0' + dir
+      const generation = treeGeneration
+      const current = dirRequests.get(key)
+      if (current && !force && current.generation === generation) return current.promise
+      if (current && current.controller) current.controller.abort()
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const record = { generation, root, controller }
+      const promise = (async () => {
+        treeStore.set((s) => ({ loading: { ...s.loading, [dir]: true } }))
+        try {
+          const data = await get(
+            'tree',
+            { path: dir, hidden },
+            controller ? { signal: controller.signal } : undefined,
+          )
+          if (generation !== treeGeneration || dirRequests.get(key) !== record || (uiStore.get().root || '') !== root) return
+          treeStore.set((s) => ({
+            entries: { ...s.entries, [dir]: data.entries },
+            loading: { ...s.loading, [dir]: false },
+          }))
+        } catch (error) {
+          if (generation !== treeGeneration || dirRequests.get(key) !== record || (uiStore.get().root || '') !== root) return
+          treeStore.set((s) => ({ loading: { ...s.loading, [dir]: false } }))
+          if (!error || error.name !== 'AbortError') setMessage(t('msg.dirFailed', { error: error.message }))
+        } finally {
+          if (dirRequests.get(key) === record) dirRequests.delete(key)
+        }
+      })()
+      record.promise = promise
+      dirRequests.set(key, record)
+      return promise
+    }
+
+    async function loadDirs(dirs, force, limit) {
+      await runLimited(dirs || [], limit || DIR_LOAD_CONCURRENCY, (dir) => loadDir(dir, Boolean(force)))
     }
 
     // Every directory between the workspace root and `path`, root first. The tree
@@ -66,8 +112,15 @@
       if (!root) return
       const base = keepExpanded && typeof keepExpanded === 'object' ? keepExpanded : treeStore.get().expanded
       const expanded = { ...base, [root]: true }
+      treeGeneration += 1
+      const generation = treeGeneration
+      for (const request of dirRequests.values()) {
+        if (request.controller) request.controller.abort()
+      }
+      dirRequests.clear()
       treeStore.set({ entries: {}, loading: {}, expanded })
       await loadDir(root, true)
+      if (generation !== treeGeneration) return
       const extra = Object.keys(expanded).filter((dir) => dir !== root)
-      if (extra.length) await Promise.all(extra.map((dir) => loadDir(dir, true)))
+      if (extra.length) await loadDirs(extra, true, DIR_LOAD_CONCURRENCY)
     }

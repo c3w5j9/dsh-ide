@@ -10,6 +10,7 @@ const fs = require('node:fs')
 const fsp = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
+const zlib = require('node:zlib')
 const { Readable } = require('node:stream')
 const { pathToFileURL } = require('node:url')
 
@@ -42,6 +43,9 @@ function makeRes() {
     },
     text() {
       return Buffer.concat(state.chunks).toString('utf8')
+    },
+    bytes() {
+      return Buffer.concat(state.chunks)
     },
     json() {
       try {
@@ -123,6 +127,49 @@ function zipStore(files) {
   return Buffer.concat([Buffer.concat(locals), centralBuf, eocd])
 }
 
+function zipDeflate(files) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const file of files) {
+    const name = Buffer.from(file.name, 'utf8')
+    const raw = Buffer.isBuffer(file.data) ? file.data : Buffer.from(String(file.data), 'utf8')
+    const data = zlib.deflateRawSync(raw, { level: 1 })
+    const crc = crc32(raw)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(8, 8)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(raw.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt16LE(8, 10)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(raw.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, name, data)
+    centrals.push(central, name)
+    offset += 30 + name.length + data.length
+  }
+  const centralBuf = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(files.length, 8)
+  eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([Buffer.concat(locals), centralBuf, eocd])
+}
+
 const DOCX_XML = [
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
   '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>',
@@ -180,6 +227,61 @@ const XLSX_PARTS = [
   },
 ]
 
+/* ------------------------------------------------------ large table fixtures */
+
+const TABLE_PARA = '<w:p><w:r><w:t>x</w:t></w:r></w:p>'
+
+function bigTableDocx(rows, cols, paras) {
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>' +
+    ('<w:tr>' + ('<w:tc>' + TABLE_PARA.repeat(paras) + '</w:tc>').repeat(cols) + '</w:tr>').repeat(rows) +
+    '</w:tbl></w:body></w:document>'
+  return zipDeflate([{ name: 'word/document.xml', data: xml }])
+}
+
+function colName(index) {
+  let name = ''
+  let value = index + 1
+  while (value > 0) {
+    const rest = (value - 1) % 26
+    name = String.fromCharCode(65 + rest) + name
+    value = Math.floor((value - 1) / 26)
+  }
+  return name
+}
+
+function makeXlsx(sheets, extra) {
+  const workbook = []
+  const rels = []
+  const parts = []
+  for (let index = 0; index < sheets.length; index += 1) {
+    workbook.push(`<sheet name="S${index + 1}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`)
+    rels.push(`<Relationship Id="rId${index + 1}" Target="worksheets/sheet${index + 1}.xml"/>`)
+    parts.push({ name: `xl/worksheets/sheet${index + 1}.xml`, data: sheets[index] })
+  }
+  return zipDeflate([
+    { name: 'xl/workbook.xml', data: `<workbook><sheets>${workbook.join('')}</sheets></workbook>` },
+    { name: 'xl/_rels/workbook.xml.rels', data: `<Relationships>${rels.join('')}</Relationships>` },
+    { name: 'xl/sharedstrings.xml', data: '<sst></sst>' },
+    { name: 'xl/styles.xml', data: '<styleSheet><fonts/><fills/><cellXfs/></styleSheet>' },
+    ...(extra || []),
+    ...parts,
+  ])
+}
+
+function bigSheet(rows, cols) {
+  let xml = '<worksheet><sheetData>'
+  for (let row = 0; row < rows; row += 1) {
+    xml += `<row r="${row + 1}">`
+    for (let col = 0; col < cols; col += 1) {
+      xml += `<c r="${colName(col)}${row + 1}"><v>${(row + col) % 1000}</v></c>`
+    }
+    xml += '</row>'
+  }
+  return xml + '</sheetData></worksheet>'
+}
+
 
 async function main() {
   console.log('== dsh-ide host regression ==')
@@ -207,6 +309,21 @@ async function main() {
     '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script></svg>',
     'utf8',
   )
+  await fsp.writeFile(path.join(workspace, 'redos.txt'), 'a'.repeat(4095) + 'b' + 'a'.repeat(50) + '\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'large.bin'), Buffer.alloc(4 * 1024 * 1024, 0x61))
+  await fsp.writeFile(path.join(workspace, 'big-table.docx'), bigTableDocx(60, 20, 20))
+  await fsp.writeFile(path.join(workspace, 'overcap.xlsx'), makeXlsx([bigSheet(2000, 130)]))
+  await fsp.writeFile(
+    path.join(workspace, 'sparse12.xlsx'),
+    makeXlsx(
+      Array.from(
+        { length: 12 },
+        () => '<worksheet><sheetData><row r="2000"><c r="GR2000"><v>1</v></c></row></sheetData></worksheet>',
+      ),
+    ),
+  )
+  const hugeSheet = '<worksheet><sheetData>' + ' '.repeat(16.5 * 1024 * 1024) + '</sheetData></worksheet>'
+  await fsp.writeFile(path.join(workspace, 'bomb.xlsx'), makeXlsx([hugeSheet, hugeSheet, hugeSheet]))
 
   // A junction inside the workspace that points at a directory outside it.
   const junction = path.join(workspace, 'link-out')
@@ -326,7 +443,13 @@ async function main() {
     } else {
       await hit.handler(makeReq(url, opts), res)
     }
-    return { status: res.state.status, body: res.json(), raw: res.text(), headers: res.state.headers }
+    return {
+      status: res.state.status,
+      body: res.json(),
+      raw: res.text(),
+      rawBytes: res.bytes(),
+      headers: res.state.headers,
+    }
   }
   const post = (op, body, headers) => call(op, { method: 'POST', body, headers })
 
@@ -486,6 +609,31 @@ async function main() {
 
   const docxEscape = await call('docx', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
   check('docx outside the root is refused', docxEscape.status === 403, docxEscape.raw)
+  const bigDocStarted = Date.now()
+  const bigDoc = await call('docx', { query: { sid: 'sess-1', path: path.join(workspace, 'big-table.docx') } })
+  const bigDocMs = Date.now() - bigDocStarted
+  let bigDocBlocks = 0
+  const countDocxBlocks = (list) => {
+    for (const block of list || []) {
+      bigDocBlocks += 1
+      if (block && block.type === 'table') {
+        for (const row of block.rows || []) {
+          for (const cell of row.cells || []) countDocxBlocks(cell.blocks)
+        }
+      }
+    }
+  }
+  countDocxBlocks(bigDoc.body && bigDoc.body.blocks)
+  check(
+    'docx nested tables share one block budget and stop scanning early',
+    bigDoc.status === 200 &&
+      bigDoc.body &&
+      bigDoc.body.truncated === true &&
+      bigDocBlocks <= 4000 &&
+      bigDoc.rawBytes.length < 1500000 &&
+      bigDocMs < 1500,
+    `status=${bigDoc.status} truncated=${bigDoc.body && bigDoc.body.truncated} blocks=${bigDocBlocks} bytes=${bigDoc.rawBytes.length} ms=${bigDocMs}`,
+  )
 
   // --- spreadsheets -----------------------------------------------------
   const book = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'books.xlsx') } })
@@ -514,6 +662,37 @@ async function main() {
 
   const sheetEscape = await call('sheet', { query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') } })
   check('sheet outside the root is refused', sheetEscape.status === 403, sheetEscape.raw)
+  const overStarted = Date.now()
+  const overCap = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'overcap.xlsx') } })
+  const overCapMs = Date.now() - overStarted
+  const overSheet = overCap.body && overCap.body.sheets && overCap.body.sheets[0]
+  check(
+    'sheet stops at its cell/scan budget instead of parsing every input cell',
+    overCap.status === 200 &&
+      overCap.body.truncated === true &&
+      overSheet &&
+      overSheet.rows.length * overSheet.cols <= 62000 &&
+      overCap.rawBytes.length < 2000000 &&
+      overCapMs < 1500,
+    `status=${overCap.status} rows=${overSheet && overSheet.rows.length} cols=${overSheet && overSheet.cols} bytes=${overCap.rawBytes.length} ms=${overCapMs}`,
+  )
+  const sparse = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'sparse12.xlsx') } })
+  const sparseSheets = (sparse.body && sparse.body.sheets) || []
+  const denseCells = sparseSheets.reduce((sum, sheet) => sum + sheet.rows.length * sheet.cols, 0)
+  check(
+    'sheet caps dense area across sparse workbook sheets',
+    sparse.status === 200 &&
+      sparse.body.truncated === true &&
+      denseCells <= 420000 &&
+      sparse.rawBytes.length < 4000000,
+    `status=${sparse.status} sheets=${sparseSheets.length} dense=${denseCells} bytes=${sparse.rawBytes.length}`,
+  )
+  const bomb = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'bomb.xlsx') } })
+  check(
+    'sheet caps total inflated XML across workbook parts',
+    bomb.status === 400 && /解压/.test(String(bomb.body && bomb.body.error)),
+    `status=${bomb.status} ${bomb.raw.slice(0, 160)}`,
+  )
 
   const pdfRaw = await call('raw', { query: { sid: 'sess-1', path: path.join(workspace, 'manual.pdf') } })
   check(
@@ -544,6 +723,106 @@ async function main() {
     'raw leaves an inline viewer type alone',
     pdfRaw.status === 200 && pdfRaw.headers['content-disposition'] === undefined,
     JSON.stringify(pdfRaw.headers),
+  )
+  // --- raw cache / range / streaming ------------------------------------
+  const readmePath = path.join(workspace, 'README.md')
+  const readmeBytes = await fsp.readFile(readmePath)
+  const readmeStat = await call('stat', { query: { sid: 'sess-1', path: readmePath } })
+  const readmeVersion = readmeStat.body && readmeStat.body.version
+  const cachedRaw = await call('raw', { query: { sid: 'sess-1', path: readmePath, v: readmeVersion } })
+  check(
+    'versioned raw is privately immutable with a strong ETag',
+    cachedRaw.status === 200 &&
+      /private/.test(String(cachedRaw.headers['cache-control'])) &&
+      /immutable/.test(String(cachedRaw.headers['cache-control'])) &&
+      Boolean(cachedRaw.headers.etag) &&
+      cachedRaw.headers['accept-ranges'] === 'bytes' &&
+      cachedRaw.rawBytes.equals(readmeBytes),
+    JSON.stringify(cachedRaw.headers),
+  )
+  const plainRaw = await call('raw', { query: { sid: 'sess-1', path: readmePath } })
+  check(
+    'unversioned raw revalidates instead of caching forever',
+    plainRaw.status === 200 &&
+      /no-cache/.test(String(plainRaw.headers['cache-control'])) &&
+      !/immutable/.test(String(plainRaw.headers['cache-control'])) &&
+      plainRaw.headers.etag === cachedRaw.headers.etag,
+    JSON.stringify(plainRaw.headers),
+  )
+  const notModified = await call('raw', {
+    query: { sid: 'sess-1', path: readmePath },
+    headers: { 'if-none-match': cachedRaw.headers.etag },
+  })
+  check(
+    'raw answers matching If-None-Match with 304 and no body',
+    notModified.status === 304 && notModified.rawBytes.length === 0 && notModified.headers.etag === cachedRaw.headers.etag,
+    `status=${notModified.status} bytes=${notModified.rawBytes.length}`,
+  )
+  const firstRange = await call('raw', {
+    query: { sid: 'sess-1', path: readmePath },
+    headers: { range: 'bytes=0-4' },
+  })
+  check(
+    'raw serves a byte range with 206 metadata and exact bytes',
+    firstRange.status === 206 &&
+      firstRange.headers['content-range'] === `bytes 0-4/${readmeBytes.length}` &&
+      firstRange.headers['content-length'] === '5' &&
+      firstRange.rawBytes.equals(readmeBytes.subarray(0, 5)),
+    JSON.stringify(firstRange.headers),
+  )
+  const suffixRange = await call('raw', {
+    query: { sid: 'sess-1', path: readmePath },
+    headers: { range: 'bytes=-5' },
+  })
+  check(
+    'raw supports a suffix byte range',
+    suffixRange.status === 206 && suffixRange.rawBytes.equals(readmeBytes.subarray(readmeBytes.length - 5)),
+    `status=${suffixRange.status} ${JSON.stringify(suffixRange.headers)}`,
+  )
+  const staleIfRange = await call('raw', {
+    query: { sid: 'sess-1', path: readmePath },
+    headers: { range: 'bytes=0-4', 'if-range': '"stale-version"' },
+  })
+  check(
+    'raw ignores Range when If-Range no longer matches',
+    staleIfRange.status === 200 && staleIfRange.rawBytes.equals(readmeBytes),
+    `status=${staleIfRange.status}`,
+  )
+  const badRange = await call('raw', {
+    query: { sid: 'sess-1', path: readmePath },
+    headers: { range: 'bytes=9999-' },
+  })
+  check(
+    'raw answers an unsatisfiable range with 416',
+    badRange.status === 416 &&
+      badRange.headers['content-range'] === `bytes */${readmeBytes.length}` &&
+      badRange.rawBytes.length === 0,
+    `status=${badRange.status} ${JSON.stringify(badRange.headers)}`,
+  )
+  const headRaw = await call('raw', { query: { sid: 'sess-1', path: readmePath }, method: 'HEAD' })
+  check(
+    'raw HEAD returns headers without streaming a body',
+    headRaw.status === 200 &&
+      headRaw.rawBytes.length === 0 &&
+      headRaw.headers['content-length'] === String(readmeBytes.length),
+    `status=${headRaw.status} bytes=${headRaw.rawBytes.length}`,
+  )
+  const largePath = path.join(workspace, 'large.bin')
+  const largePromise = call('raw', { query: { sid: 'sess-1', path: largePath } })
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const pingStarted = Date.now()
+  const rawPing = await call('ping')
+  const rawPingMs = Date.now() - pingStarted
+  const largeRaw = await largePromise
+  check(
+    'large raw streams to completion',
+    largeRaw.status === 200 && largeRaw.rawBytes.length === 4 * 1024 * 1024 && largeRaw.headers['accept-ranges'] === 'bytes',
+    `status=${largeRaw.status} bytes=${largeRaw.rawBytes.length}`,
+  )
+  check(
+    'ping stays responsive during a large raw transfer',
+    rawPing.status === 200 && rawPingMs < 300,
+    `ping=${rawPingMs}ms status=${rawPing.status}`,
   )
 
   // --- browse (folder picker) ------------------------------------------
@@ -686,6 +965,18 @@ async function main() {
   // disk now instead of the fixture's original comment.
   const found = await call('search', { query: { sid: 'sess-1', q: 'answer' } })
   check('search finds a hit', found.status === 200 && found.body.results.length > 0, found.raw)
+  const regexHit = await call('search', { query: { sid: 'sess-1', q: 'ans.er', regex: '1' } })
+  check(
+    'normal regex content search still returns line hits from the worker',
+    regexHit.status === 200 && regexHit.body.results.some((hit) => hit.path.endsWith('app.js') && hit.line === 1),
+    regexHit.raw.slice(0, 220),
+  )
+  const regexName = await call('search', { query: { sid: 'sess-1', q: 'app\\.js$', mode: 'name', regex: '1' } })
+  check(
+    'normal regex name search still returns matching paths',
+    regexName.status === 200 && regexName.body.results.some((hit) => hit.path.endsWith('app.js')),
+    regexName.raw.slice(0, 220),
+  )
 
   const shortQuery = await call('search', { query: { sid: 'sess-1', q: 'n' } })
   check('search ignores one-character queries', shortQuery.status === 200 && shortQuery.body.results.length === 0)
@@ -699,6 +990,28 @@ async function main() {
   const brokenRegex = await call('search', { query: { sid: 'sess-1', q: '([a-z', regex: '1' } })
   check('search rejects an invalid pattern', brokenRegex.status === 400, brokenRegex.raw)
 
+  const redosStarted = Date.now()
+  const badSearch = call('search', { query: { sid: 'sess-1', q: '(a|aa)+$', regex: '1', limit: '80' } })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const heartbeatStarted = Date.now()
+  const heartbeat = await call('ping')
+  const heartbeatMs = Date.now() - heartbeatStarted
+  const badSearchRes = await badSearch
+  const badSearchMs = Date.now() - redosStarted
+  check(
+    'pathological regex is terminated at the worker deadline',
+    badSearchRes.status === 200 &&
+      badSearchRes.body &&
+      badSearchRes.body.timedOut === true &&
+      badSearchMs < 2500,
+    `status=${badSearchRes.status} timedOut=${badSearchRes.body && badSearchRes.body.timedOut} ms=${badSearchMs}`,
+  )
+  check(
+    'Host ping stays responsive while the regex worker backtracks',
+    heartbeat.status === 200 && heartbeatMs < 500,
+    `ping=${heartbeatMs}ms status=${heartbeat.status}`,
+  )
+
   const namedOnly = await call('search', { query: { sid: 'sess-1', q: 'app', mode: 'name' } })
   check('name-mode search matches paths', namedOnly.status === 200 && namedOnly.body.results.some((hit) => hit.path.endsWith('app.js')), namedOnly.raw)
 
@@ -708,6 +1021,25 @@ async function main() {
   // --- files index ------------------------------------------------------
   const index = await call('files', { query: { sid: 'sess-1' } })
   check('files index returns workspace-relative paths', index.status === 200 && index.body.files.every((entry) => !path.isAbsolute(entry)), index.raw.slice(0, 200))
+  const cachedIndex = await call('files', { query: { sid: 'sess-1' } })
+  check(
+    'files index keeps large files without statting or dropping them',
+    cachedIndex.status === 200 && cachedIndex.body.files.includes('large.bin') && cachedIndex.body.files.length === index.body.files.length,
+    `entries=${cachedIndex.body && cachedIndex.body.files.length}`,
+  )
+  const probePath = path.join(workspace, 'cache-probe.txt')
+  const createdProbe = await post('create', { sid: 'sess-1', path: probePath })
+  const afterCreate = await call('files', { query: { sid: 'sess-1' } })
+  const treeAfterCreate = await call('tree', { query: { sid: 'sess-1' } })
+  check(
+    'file and directory caches are invalidated by a mutation',
+    createdProbe.status === 200 &&
+      afterCreate.status === 200 &&
+      afterCreate.body.files.includes('cache-probe.txt') &&
+      treeAfterCreate.status === 200 &&
+      treeAfterCreate.body.entries.some((entry) => entry.name === 'cache-probe.txt'),
+    `create=${createdProbe.status} filesIndexed=${Boolean(afterCreate.body && afterCreate.body.files.includes('cache-probe.txt'))}`,
+  )
 
   // --- retired endpoints ------------------------------------------------
   const debug = await call('debug')
@@ -803,7 +1135,9 @@ async function main() {
   const hostSource = await fsp.readFile(path.join(__dirname, '..', 'index.js'), 'utf8')
   // `(?<![.\w])` keeps service lookups like `clientCtx.get('sessions')` out of the
   // HTTP op list.
-  const called = new Set([...clientSource.matchAll(/(?<![.\w])(?:get|postTo)\('([a-z]+)'/g)].map((match) => match[1]))
+  const called = new Set(
+    [...clientSource.matchAll(/(?<![.\w])(?:get|postTo)\s*\(\s*'([a-z]+)'/g)].map((match) => match[1]),
+  )
   if (/await post\(/.test(clientSource)) called.add('write')
   const served = new Set([...hostSource.matchAll(/op === '([a-z]+)'/g)].map((match) => match[1]))
   // Ops the client reaches without a literal op name: `/raw` is built by rawUrl(),

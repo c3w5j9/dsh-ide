@@ -285,5 +285,5 @@
       const expanded = { ...treeStore.get().expanded }
       for (const dir of dirs) expanded[dir.path] = true
       treeStore.set({ expanded })
-      await Promise.all(dirs.map((dir) => loadDir(dir.path, false)))
+      await loadDirs(dirs.map((dir) => dir.path), false, 4)
     }

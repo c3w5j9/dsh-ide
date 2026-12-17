@@ -11,9 +11,9 @@
       return Math.max(0, low)
     }
 
-    function highlightLine(line) {
-      // Defensive: a render that hands over an undefined line used to throw inside
-      // charAt and take the whole IDE overlay down with it.
+    // Pure tokenizer shared by the React preview and the imperative editor
+    // highlight rows. Returns plain strings and `{ cls, text }` spans.
+    function highlightParts(line) {
       if (typeof line !== 'string') return []
       const parts = []
       const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|#[^\n]*)|(\b\d[\d._]*\b)|([A-Za-z_$][\w$]*)/g
@@ -33,11 +33,7 @@
                 : nextChar === '('
                   ? 'fn'
                   : null
-        parts.push(
-          cls
-            ? h('span', { key: 'k' + match.index, className: 'dide-tk-' + cls }, match[0])
-            : match[0],
-        )
+        parts.push(cls ? { cls: cls, text: match[0] } : match[0])
         last = match.index + match[0].length
         match = re.exec(line)
       }
@@ -45,15 +41,27 @@
       return parts
     }
 
-    // scrollHeight/clientHeight force a layout flush; the scroll path writes the
-    // layers' scrollTop right before asking for them, so the box is cached briefly.
+    function highlightLine(line) {
+      // Defensive: a render that hands over an undefined line used to throw inside
+      // charAt and take the whole IDE overlay down with it.
+      if (typeof line !== 'string') return []
+      return highlightParts(line).map((part, index) =>
+        typeof part === 'string'
+          ? part
+          : h('span', { key: 'k' + index, className: 'dide-tk-' + part.cls }, part.text),
+      )
+    }
+
+    // scrollHeight/clientHeight force a layout flush. The box only changes when the
+    // document, the pane size or the viewport changes, so those events invalidate
+    // the entry explicitly; frame loops then read the cached numbers instead of
+    // flushing layout on a timer.
     const scrollBoxCache = new WeakMap()
 
     function scrollBox(node) {
-      const at = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
       const cached = scrollBoxCache.get(node)
-      if (cached && at - cached.at < 300) return cached
-      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight, at: at }
+      if (cached) return cached
+      const next = { scrollHeight: node.scrollHeight, clientHeight: node.clientHeight }
       scrollBoxCache.set(node, next)
       return next
     }
@@ -66,6 +74,7 @@
       const barRef = React.useRef(null)
       const thumbRef = React.useRef(null)
       const dragging = React.useRef(false)
+      const dragBoxRef = React.useRef(null)
 
       React.useEffect(() => {
         const node = target.current
@@ -75,6 +84,11 @@
         let frame = 0
         let hide = 0
         let reveal = false
+        let live = false
+        let shownOpacity = ''
+        let lastHeight = -1
+        let lastTop = -1
+        scrollBoxCache.delete(node)
         const paint = () => {
           frame = 0
           const show = reveal
@@ -84,19 +98,42 @@
           const box = scrollBox(node)
           const max = box.scrollHeight - box.clientHeight
           if (max < 8) {
-            bar.classList.remove('is-live')
-            thumb.style.opacity = '0'
+            window.clearTimeout(hide)
+            hide = 0
+            if (live) {
+              bar.classList.remove('is-live')
+              live = false
+            }
+            if (shownOpacity !== '0') {
+              thumb.style.opacity = '0'
+              shownOpacity = '0'
+            }
             return
           }
-          thumb.style.opacity = '1'
+          if (shownOpacity !== '1') {
+            thumb.style.opacity = '1'
+            shownOpacity = '1'
+          }
           const height = Math.max(28, (box.clientHeight / Math.max(1, box.scrollHeight)) * box.clientHeight)
           const top = (node.scrollTop / max) * Math.max(0, box.clientHeight - height)
-          thumb.style.height = height + 'px'
-          thumb.style.transform = 'translateY(' + top + 'px)'
+          if (height !== lastHeight) {
+            thumb.style.height = height + 'px'
+            lastHeight = height
+          }
+          if (top !== lastTop) {
+            thumb.style.transform = 'translateY(' + top + 'px)'
+            lastTop = top
+          }
           if (show) {
-            bar.classList.add('is-live')
+            if (!live) {
+              bar.classList.add('is-live')
+              live = true
+            }
             window.clearTimeout(hide)
-            hide = window.setTimeout(() => bar.classList.remove('is-live'), 2600)
+            hide = window.setTimeout(() => {
+              live = false
+              bar.classList.remove('is-live')
+            }, 2600)
           }
         }
         const schedule = (show) => {
@@ -105,30 +142,56 @@
         }
         const onScroll = () => schedule(true)
         node.addEventListener('scroll', onScroll, { passive: true })
-        // Nothing to keep in sync while the window is hidden.
-        const tick = window.setInterval(() => {
-          if (typeof document !== 'undefined' && document.hidden) return
-          schedule(false)
-        }, 600)
+        // The old 600ms idle tick forced a layout read twice a second even when
+        // nothing moved. Only real size changes invalidate the cached box now.
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(() => {
+            scrollBoxCache.delete(node)
+            schedule(false)
+          })
+          observer.observe(node)
+        }
         // Measure once without revealing: the bar only shows up while scrolling.
         schedule(false)
         return () => {
           node.removeEventListener('scroll', onScroll)
-          window.clearInterval(tick)
+          if (observer) observer.disconnect()
           if (frame) window.cancelAnimationFrame(frame)
           window.clearTimeout(hide)
+          scrollBoxCache.delete(node)
         }
       }, [target, props.flag])
 
-      const seek = (clientY) => {
+      // Editing or switching tabs changes scrollHeight; drop the cached box so the
+      // next paint measures the new document (no idle poll, no forced layout here).
+      React.useEffect(() => {
+        if (target.current) scrollBoxCache.delete(target.current)
+      }, [target, props.version])
+
+      // Geometry is measured once on pointerdown; pointermove only needs the cached
+      // numbers, not a layout read per event.
+      const measureBar = () => {
         const node = target.current
         const bar = barRef.current
         const thumb = thumbRef.current
-        if (!node || !bar || !thumb) return
-        const box = bar.getBoundingClientRect()
-        const span = Math.max(1, box.height - thumb.offsetHeight)
-        const ratio = Math.min(1, Math.max(0, (clientY - box.top - thumb.offsetHeight / 2) / span))
-        node.scrollTop = ratio * (node.scrollHeight - node.clientHeight)
+        if (!node || !bar || !thumb) return null
+        const rect = bar.getBoundingClientRect()
+        const thumbHeight = thumb.offsetHeight
+        return {
+          top: rect.top,
+          thumbHeight: thumbHeight,
+          span: Math.max(1, rect.height - thumbHeight),
+          scrollable: node.scrollHeight - node.clientHeight,
+        }
+      }
+
+      const seek = (clientY, geometry) => {
+        const node = target.current
+        const box = geometry || measureBar()
+        if (!node || !box) return
+        const ratio = Math.min(1, Math.max(0, (clientY - box.top - box.thumbHeight / 2) / box.span))
+        node.scrollTop = ratio * box.scrollable
       }
 
       return h(
@@ -138,8 +201,10 @@
           ref: barRef,
           onPointerDown: (event) => {
             event.preventDefault()
-            seek(event.clientY)
             dragging.current = true
+            const box = measureBar()
+            dragBoxRef.current = box
+            seek(event.clientY, box)
             try {
               event.currentTarget.setPointerCapture(event.pointerId)
             } catch {
@@ -148,18 +213,28 @@
           },
           onPointerMove: (event) => {
             if (!dragging.current) return
-            seek(event.clientY)
+            seek(event.clientY, dragBoxRef.current || undefined)
           },
           onPointerUp: () => {
             dragging.current = false
+            dragBoxRef.current = null
           },
           onPointerCancel: () => {
             dragging.current = false
+            dragBoxRef.current = null
           },
         },
         h('div', { className: 'dide-vscroll-thumb', ref: thumbRef }),
       )
     }
+
+    // Editor rows are rendered through a moving window (visible rows plus an
+    // overscan) with equal-height spacers keeping the scroll range identical to
+    // the textarea. This is what makes a 7k+ line highlighted file cheap to
+    // scroll: the DOM holds ~hundreds of rows instead of tens of thousands.
+    const EDITOR_LINE_H = 20
+    const EDITOR_WINDOW_OVERSCAN = 96
+    const EDITOR_WINDOW_INITIAL = 160
 
     function EditorPane() {
       const state = useStore(editorStore)
@@ -180,6 +255,19 @@
       const minimapPaintedRef = React.useRef({ canvas: null, key: '' })
       const minimapBoxRef = React.useRef(false)
       const tabsRef = React.useRef(null)
+      const layerScrollRef = React.useRef({ node: null, path: '', doc: null, top: -1, left: -1 })
+      const hlMoveRef = React.useRef(null)
+      const paintLayersRef = React.useRef(null)
+      // Imperative window state for the two paint layers. Keeping this out of
+      // React state lets a scroll/jump event replace the visible rows in the same
+      // frame, with no blank band waiting for a commit.
+      const layerWindowRef = React.useRef({
+        key: '', first: 0, last: 0, top: -1, left: -1, count: -1, doc: null, matchRows: undefined,
+      })
+      const lineNodeCache = React.useRef(null)
+      if (!lineNodeCache.current) lineNodeCache.current = { key: '', nodes: [] }
+      const gutterNodeCache = React.useRef(null)
+      if (!gutterNodeCache.current) gutterNodeCache.current = { key: '', nodes: [] }
 
       // Minimap: each line becomes one thin bar on a canvas (scaled text at 3px
       // turned into mush), plus a viewport box. Click or drag scrolls the file.
@@ -252,6 +340,10 @@
         // horizontally so a 2000-char line still fits inside the 56px width.
         const drawn = Math.min(height, Math.max(1, all.length) * ROW)
         const sx = Math.min(1, (width - 4) / Math.max(1, Math.min(longest, 400) * 1.2))
+        // Rows below the strip's own height are clipped by the canvas, so only paint
+        // the ones that can be seen. `longest` above still scans the full 8000-line
+        // window, keeping the horizontal scale identical.
+        const paintLimit = minimapPaintRows(all.length, height, ROW)
         // Re-typesetting thousands of 2px runs on every scroll frame is what made
         // dragging stutter. The glyph layer is built once per (size, file, theme)
         // and only blitted afterwards.
@@ -267,7 +359,7 @@
           octx.textBaseline = 'top'
           octx.font = '2px ' + MINIMAP_FONT
           octx.globalAlpha = 0.62
-          for (let index = 0; index < limit; index += 1) {
+          for (let index = 0; index < paintLimit; index += 1) {
             const line = all[index]
             if (!line || !line.trim()) continue
             octx.fillStyle = miniInk(line, dark)
@@ -376,7 +468,13 @@
         if (!tab || tab.mode !== 'edit') return undefined
         const onResize = () => {
           minimapSizeRef.current = null
-          if (textareaRef.current) syncMinimap(textareaRef.current)
+          const node = textareaRef.current
+          if (node) {
+            // The viewport box may be drawn before ResizeObserver fires; drop the
+            // stale box here too so the hover box uses the new pane height.
+            scrollBoxCache.delete(node)
+            syncMinimap(node)
+          }
         }
         window.addEventListener('resize', onResize)
         return () => window.removeEventListener('resize', onResize)
@@ -448,6 +546,9 @@
         // The paint layer follows through the scroll event this fires.
         node.scrollTop = remembered ? remembered.top : 0
         node.scrollLeft = remembered ? remembered.left : 0
+        // Setting the same offset as last time does not emit a scroll event, so sync
+        // the layers explicitly as well (the event, if any, becomes a cheap no-op).
+        syncScrollLayers(node)
       }, [tab && tab.path])
 
       // Everything derived from the file text is computed once per text change, and
@@ -481,10 +582,22 @@
         if (!hit) return
         node.focus()
         node.setSelectionRange(hit.start, hit.end)
-        const lineIndex = tab.text.slice(0, hit.start).split('\n').length - 1
+        // Non-plain documents already carry their line starts: binary search instead
+        // of allocating and splitting the whole prefix on every hit navigation.
+        let lineIndex
+        if (doc.starts && doc.starts.length) {
+          lineIndex = lineIndexAt(doc.starts, hit.start)
+        } else {
+          // plainMode keeps no line-start table; count newlines without allocations.
+          lineIndex = 0
+          const limit = Math.min(hit.start, tab.text.length)
+          for (let index = 0; index < limit; index += 1) {
+            if (tab.text.charCodeAt(index) === 10) lineIndex += 1
+          }
+        }
         const target = Math.max(0, lineIndex * 20 - Math.round(node.clientHeight / 2))
         node.scrollTop = target
-        if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
+        syncScrollLayers(node)
       }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
 
       // Hits are bucketed per line once, instead of being filtered for every
@@ -551,6 +664,316 @@
         if (cursor < text.length) nodes.push(h('span', { key: 'p' + key++ }, highlighted(text.slice(cursor))))
         return nodes
       }
+
+      // Visible-row window for the two paint layers. The rows are mounted
+      // imperatively so a scroll event can replace the window synchronously,
+      // before the next paint, with no blank band waiting on a React commit.
+      // Equal-height spacers keep scrollHeight identical to the textarea.
+      const editing = Boolean(tab && isTextTab(tab) && tab.mode === 'edit')
+      const totalWindowLines = editing && !plainMode ? Math.min(lineCount, 20000) : 0
+      const winKey = (tab ? tab.path : '') + '|' + (tab ? tab.mode : '')
+      const gutterDigits = String(Math.max(1, totalWindowLines)).length
+      const lastLineCountRef = React.useRef(-1)
+
+      const appendHighlight = (parent, value) => {
+        for (const part of highlightParts(value)) {
+          if (typeof part === 'string') {
+            if (part) parent.appendChild(document.createTextNode(part))
+          } else {
+            const span = document.createElement('span')
+            span.className = 'dide-tk-' + part.cls
+            span.textContent = part.text
+            parent.appendChild(span)
+          }
+        }
+      }
+
+      const buildHighlightRow = (index, text, hits) => {
+        const row = document.createElement('div')
+        row.className = 'dide-hl-line'
+        if (!hits || !hits.length) {
+          appendHighlight(row, text)
+          return row
+        }
+        const offset = doc.starts[index] || 0
+        let cursor = 0
+        for (const hit of hits) {
+          const start = Math.max(0, hit.start - offset)
+          const end = Math.min(text.length, hit.end - offset)
+          if (start > cursor) appendHighlight(row, text.slice(cursor, start))
+          const mark = document.createElement('mark')
+          mark.className = 'dide-mark'
+          mark.textContent = text.slice(start, end)
+          row.appendChild(mark)
+          cursor = Math.max(cursor, end)
+        }
+        if (cursor < text.length) appendHighlight(row, text.slice(cursor))
+        return row
+      }
+
+      const makeGap = (height) => {
+        const gap = document.createElement('div')
+        gap.style.height = height + 'px'
+        return gap
+      }
+
+      // Paint the visible window and sync both layers' offsets. `measure` drops
+      // the cached box only when the document's line count or the viewport size
+      // actually changed; a normal keystroke reuses the cached height and never
+      // forces a synchronous layout of the whole textarea.
+      const paintLayers = (node, options) => {
+        if (!editing || plainMode || !node || totalWindowLines <= 0) return
+        const opts = options || {}
+        const highlight = highlightRef.current
+        const gutter = gutterRef.current
+        const move = hlMoveRef.current
+        if (!highlight || !gutter || !move) return
+        if (opts.measure) scrollBoxCache.delete(node)
+        const box = scrollBox(node)
+        const height = box.clientHeight
+        const top = Math.max(0, Number.isFinite(opts.top) ? opts.top : node.scrollTop)
+        const left = Math.max(0, Number.isFinite(opts.left) ? opts.left : node.scrollLeft)
+        const w = layerWindowRef.current
+        let first = 0
+        let last = 0
+        if (height > 0) {
+          const firstVisible = Math.max(0, Math.min(totalWindowLines - 1, Math.floor((top - 8) / EDITOR_LINE_H)))
+          const lastVisible = Math.min(
+            totalWindowLines,
+            Math.max(firstVisible + 1, Math.ceil((top + height - 8) / EDITOR_LINE_H)),
+          )
+          const sameKey = w.key === winKey && w.count === totalWindowLines
+          const covered = sameKey && w.first <= firstVisible && w.last >= lastVisible
+          const nearEdge = sameKey && (firstVisible < w.first + 4 || lastVisible > w.last - 4)
+          if (!opts.rebuild && covered && !nearEdge) {
+            first = w.first
+            last = w.last
+          } else {
+            first = Math.max(0, firstVisible - EDITOR_WINDOW_OVERSCAN)
+            last = Math.min(totalWindowLines, lastVisible + EDITOR_WINDOW_OVERSCAN)
+          }
+        } else {
+          // No layout yet (mid-mount or a headless DOM): still render a bounded
+          // initial window instead of an empty layer.
+          first = 0
+          last = Math.min(totalWindowLines, EDITOR_WINDOW_INITIAL)
+        }
+        const keyChanged = w.key !== winKey || w.count !== totalWindowLines
+        const rangeChanged = first !== w.first || last !== w.last
+        const documentChanged = w.doc !== doc || w.matchRows !== matchRows
+        const rebuild = Boolean(opts.rebuild) || keyChanged || rangeChanged || documentChanged
+        if (rebuild) {
+          const lineCache = lineNodeCache.current
+          if (lineCache.key !== winKey) {
+            lineCache.key = winKey
+            lineCache.nodes = []
+          }
+          const gutterCache = gutterNodeCache.current
+          if (gutterCache.key !== winKey) {
+            gutterCache.key = winKey
+            gutterCache.nodes = []
+          }
+          const rowNodes = lineCache.nodes
+          const gutterNodes = gutterCache.nodes
+          const canPatch =
+            !keyChanged &&
+            !rangeChanged &&
+            !opts.measure &&
+            documentChanged &&
+            move.childNodes.length > 0 &&
+            gutter.childNodes.length > 0
+          let patched = false
+          if (canPatch) {
+            // A normal keystroke or a find-hit update changes only a few rows.
+            // Replace just those row nodes and leave the rest of the DOM (and
+            // both scroll containers) untouched.
+            const offset = first > 0 ? 1 : 0
+            let patchOk = true
+            for (let index = first; index < last; index += 1) {
+              const text = lines[index]
+              const hits = matchRows ? matchRows.get(index) || null : null
+              const prev = rowNodes[index]
+              if (prev && prev.text === text && prev.hits === hits) continue
+              const oldNode = prev && prev.node
+              const slot = offset + (index - first)
+              const gutterNode = gutterNodes[index]
+              if (!oldNode || move.childNodes[slot] !== oldNode || !gutterNode || gutterNode.parentNode !== gutter) {
+                patchOk = false
+                break
+              }
+              const nextNode = buildHighlightRow(index, text, hits)
+              rowNodes[index] = { text: text, hits: hits, node: nextNode }
+              move.replaceChild(nextNode, oldNode)
+            }
+            patched = patchOk
+          }
+          if (!patched) {
+            const children = []
+            if (first > 0) children.push(makeGap(first * EDITOR_LINE_H))
+            for (let index = first; index < last; index += 1) {
+              const text = lines[index]
+              const hits = matchRows ? matchRows.get(index) || null : null
+              const prev = rowNodes[index]
+              let rowNode
+              if (prev && prev.text === text && prev.hits === hits) {
+                rowNode = prev.node
+              } else {
+                rowNode = buildHighlightRow(index, text, hits)
+                rowNodes[index] = { text: text, hits: hits, node: rowNode }
+              }
+              children.push(rowNode)
+            }
+            if (last < totalWindowLines) children.push(makeGap((totalWindowLines - last) * EDITOR_LINE_H))
+            move.replaceChildren(...children)
+
+            const gutterChildren = []
+            if (first > 0) gutterChildren.push(makeGap(first * EDITOR_LINE_H))
+            for (let index = first; index < last; index += 1) {
+              let nodeLine = gutterNodes[index]
+              if (!nodeLine) {
+                nodeLine = document.createElement('div')
+                nodeLine.className = 'dide-gutter-line'
+                nodeLine.textContent = String(index + 1)
+                gutterNodes[index] = nodeLine
+              }
+              gutterChildren.push(nodeLine)
+            }
+            if (last < totalWindowLines) gutterChildren.push(makeGap((totalWindowLines - last) * EDITOR_LINE_H))
+            gutter.replaceChildren(...gutterChildren)
+          }
+
+          // Keep the detached row cache bounded to a couple of windows around
+          // the viewport, so scrolling through a huge file does not retain every
+          // old row node in memory.
+          if (!patched) {
+            const low = first - 256
+            const high = last + 256
+            for (let index = 0; index < rowNodes.length; index += 1) {
+              if (rowNodes[index] && (index < low || index > high)) rowNodes[index] = null
+            }
+            for (let index = 0; index < gutterNodes.length; index += 1) {
+              if (gutterNodes[index] && (index < low || index > high)) gutterNodes[index] = null
+            }
+          }
+          w.key = winKey
+          w.first = first
+          w.last = last
+          w.count = totalWindowLines
+          w.doc = doc
+          w.matchRows = matchRows
+          if (!patched) {
+            w.top = -1
+            w.left = -1
+          }
+        }
+        w.key = winKey
+        w.count = totalWindowLines
+        if (w.top !== top) {
+          highlight.scrollTop = top
+          gutter.scrollTop = top
+          w.top = top
+        }
+        if (w.left !== left) {
+          const next = left ? 'translate3d(' + -left + 'px,0,0)' : ''
+          if (move.style.transform !== next) move.style.transform = next
+          w.left = left
+        }
+      }
+      paintLayersRef.current = paintLayers
+
+      // Follow the textarea's scroll offset on the two paint layers. Each target is
+      // written only when its value actually changed, and the highlight layer's
+      // horizontal offset is a transform so it never needs its own scroll range.
+      const syncScrollLayers = (node) => {
+        if (!node) return
+        const top = node.scrollTop
+        const left = node.scrollLeft
+        const path = tab ? tab.path : ''
+        const last = layerScrollRef.current
+        if (last.node !== node || last.path !== path || last.doc !== doc) {
+          last.node = node
+          last.path = path
+          last.doc = doc
+          last.top = -1
+          last.left = -1
+        }
+        if (editing && !plainMode) {
+          paintLayers(node, { top: top, left: left })
+          last.top = top
+          last.left = left
+        } else {
+          if (last.top !== top) {
+            if (gutterRef.current) gutterRef.current.scrollTop = top
+            if (highlightRef.current) highlightRef.current.scrollTop = top
+            last.top = top
+          }
+          if (last.left !== left) {
+            if (highlightRef.current) highlightRef.current.scrollLeft = left
+            last.left = left
+          }
+        }
+        if (tab) {
+          const saved = editorScroll.get(path)
+          if (!saved || saved.top !== top || saved.left !== left) editorScroll.set(path, { top, left })
+        }
+      }
+
+      // Rebuild the visible window before paint when the document, find hits or
+      // active tab changed. Reads only the cached textarea height, never layout.
+      React.useLayoutEffect(() => {
+        if (!editing) return
+        const path = tab ? tab.path : ''
+        const last = layerScrollRef.current
+        const samePath = last.path === path
+        const top = samePath && last.top > 0 ? last.top : 0
+        const left = samePath && last.left > 0 ? last.left : 0
+        if (plainMode) {
+          if (gutterRef.current) gutterRef.current.replaceChildren()
+          const windowState = layerWindowRef.current
+          windowState.key = ''
+          windowState.count = -1
+          windowState.top = -1
+          windowState.left = -1
+          if (highlightRef.current) {
+            highlightRef.current.scrollTop = top
+            highlightRef.current.scrollLeft = left
+          }
+        } else {
+          const node = textareaRef.current
+          if (!node) return
+          const changedCount = lastLineCountRef.current !== lineCount
+          paintLayers(node, { rebuild: true, measure: changedCount, top: top, left: left })
+        }
+        lastLineCountRef.current = lineCount
+      }, [editing, plainMode, doc, matchRows, winKey, lineCount])
+
+      // Initial measurement and viewport resizes (window resize, terminal drawer,
+      // splitter) recompute the visible row window.
+      React.useEffect(() => {
+        if (!editing || plainMode || totalWindowLines <= 0) return undefined
+        const node = textareaRef.current
+        if (!node) return undefined
+        const measure = () => {
+          if (!paintLayersRef.current) return
+          paintLayersRef.current(node, {
+            rebuild: true,
+            measure: true,
+            top: node.scrollTop,
+            left: node.scrollLeft,
+          })
+        }
+        measure()
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(measure)
+          observer.observe(node)
+        }
+        window.addEventListener('resize', measure)
+        return () => {
+          if (observer) observer.disconnect()
+          window.removeEventListener('resize', measure)
+        }
+      }, [editing, plainMode, winKey, totalWindowLines])
 
       const findBar =
         find.open && isTextTab(tab)
@@ -761,15 +1184,13 @@
             : h(
                 'div',
                 { className: 'dide-edit-wrap' },
-                h(
-                  'div',
-                  { className: 'dide-gutter', ref: gutterRef },
-                  plainMode
-                    ? null
-                    : Array.from({ length: Math.min(lineCount, 20000) }, (_, index) =>
-                        h('div', { key: index, className: 'dide-gutter-line' }, String(index + 1)),
-                      ),
-                ),
+                h('div', {
+                  className: 'dide-gutter',
+                  ref: gutterRef,
+                  style: plainMode
+                    ? undefined
+                    : { width: 'calc(' + gutterDigits + 'ch + 20px)', boxSizing: 'border-box' },
+                }),
                 plainMode
                   ? null
                   : h(
@@ -824,15 +1245,17 @@
                 h(
                   'div',
                   { className: 'dide-code' },
-                  h(
-                    'pre',
-                    { className: 'dide-hl' + (plainMode ? ' dide-hl-plain' : ''), ref: highlightRef, 'aria-hidden': 'true' },
-                    plainMode
-                      ? tab.text
-                      : lines.slice(0, 20000).map((line, index) =>
-                          h('div', { key: index, className: 'dide-hl-line' }, renderLine(line, index)),
-                        ),
-                  ),
+                  plainMode
+                    ? h(
+                        'pre',
+                        { className: 'dide-hl dide-hl-plain', ref: highlightRef, 'aria-hidden': 'true' },
+                        tab.text,
+                      )
+                    : h(
+                        'pre',
+                        { className: 'dide-hl', ref: highlightRef, 'aria-hidden': 'true' },
+                        h('div', { className: 'dide-hl-move', ref: hlMoveRef }),
+                      ),
                   h('textarea', {
                     ref: textareaRef,
                     className: 'dide-textarea',
@@ -840,17 +1263,16 @@
                     wrap: 'off',
                     readOnly: !isWritable(tab),
                     value: tab.text,
-                    onChange: (event) => patchTab(tab.path, () => ({ text: event.target.value })),
+                    onChange: (event) => {
+                      const text = event.target.value
+                      setEditHint(tab.path, text, event.target.selectionStart)
+                      patchTab(tab.path, () => ({ text }))
+                    },
                     onScroll: (event) => {
-                      const node = event.target
-                      if (tab) editorScroll.set(tab.path, { top: node.scrollTop, left: node.scrollLeft })
                       // The gutter and the paint layer do not scroll themselves; they
-                      // are moved to the textarea's offset.
-                      if (gutterRef.current) gutterRef.current.scrollTop = node.scrollTop
-                      if (highlightRef.current) {
-                        highlightRef.current.scrollTop = node.scrollTop
-                        highlightRef.current.scrollLeft = node.scrollLeft
-                      }
+                      // are moved to the textarea's offset (only the values that changed).
+                      syncScrollLayers(event.target)
+                      const node = event.target
                       syncMinimap(node)
                     },
                     onSelect: (event) => updateCaret(event.target, tab),
@@ -924,7 +1346,7 @@
                 ),
                 // Sits inside the wrap so the rail starts at the code area's top
                 // edge and ends at its bottom, flush against the pane divider.
-                h(VScroll, { targetRef: textareaRef, flag: tab ? tab.path : '' }),
+                h(VScroll, { targetRef: textareaRef, flag: tab ? tab.path : '', version: doc }),
               )
           : null,
         tab

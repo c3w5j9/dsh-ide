@@ -49,8 +49,16 @@
     let terminalSeq = 0
 
     function patchSession(id, patch) {
-      const sessions = termStore.get().sessions.map((row) => (row.id === id ? { ...row, ...patch } : row))
-      termStore.set({ sessions })
+      const current = termStore.get().sessions
+      let changed = false
+      const sessions = current.map((row) => {
+        if (row.id !== id) return row
+        const keys = Object.keys(patch)
+        if (keys.every((key) => Object.is(row[key], patch[key]))) return row
+        changed = true
+        return { ...row, ...patch }
+      })
+      if (changed) termStore.set({ sessions })
     }
 
     // The vendored emulator loads once, on the first drawer open.
@@ -186,6 +194,13 @@
       term.loadAddon(fit)
       term.open(node)
       const session = { id, term, fit, source: null, disposed: false, ptyId: null }
+      session.kickPending = false
+      session.kick = () => {}
+      let refitFrame = 0
+      let resizeTimer = 0
+      let pendingResize = null
+      let lastCols = 0
+      let lastRows = 0
 
       const measure = () => {
         if (session.disposed || !node.isConnected) return
@@ -215,42 +230,82 @@
         if (!started || !started.id || session.disposed) return
         session.ptyId = started.id
         session.shell = started.shell || 'shell'
+        lastCols = term.cols
+        lastRows = term.rows
         onState('live', session.shell)
         // Poll instead of stream: an ordinary request per tick, drained in order.
-        // No streaming semantics on the wire, so nothing between here and the Host
-        // can hold the bytes back.
+        // Adaptive timing keeps a busy visible terminal responsive without
+        // hammering the Host while it is idle, hidden behind another tab, or while
+        // the drawer/page is hidden.
         let offset = 0
         let received = 0
         let polling = 0
+        let inFlight = false
+        let pollClosed = false
+        const pollDelay = (hadData) => {
+          if (typeof document !== 'undefined' && document.hidden) return 900
+          const state = termStore.get()
+          if (!state.open) return 650
+          if (state.activeId !== session.id) return 350
+          return hadData ? 50 : 200
+        }
+        const schedulePoll = (delay) => {
+          if (session.disposed || pollClosed) return
+          if (polling) window.clearTimeout(polling)
+          polling = window.setTimeout(() => {
+            polling = 0
+            void poll()
+          }, delay)
+        }
         const poll = async () => {
-          if (session.disposed || !session.ptyId) return
+          if (session.disposed || !session.ptyId || inFlight) return
           const id = session.ptyId
+          inFlight = true
+          let hadData = false
+          let stop = false
           try {
             const data = await get('pty-read', { id, offset })
-            if (session.disposed || session.ptyId !== id || !data) return
-            if (data.lost) offset = 0
-            if (data.data) {
-              const raw = atob(data.data)
-              const bytes = new Uint8Array(raw.length)
-              for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index)
-              term.write(bytes)
-              received += bytes.length
-              session.received = received
-              if (session.diag) session.diag(received, term.cols, term.rows)
-              onState('live', session.shell || 'shell')
-            }
-            if (typeof data.offset === 'number') offset = data.offset
-            if (data.closed) {
-              onState('exited', '')
-              return
+            if (session.disposed || session.ptyId !== id) {
+              stop = true
+            } else if (data) {
+              if (data.lost) offset = 0
+              if (data.data) {
+                const raw = atob(data.data)
+                const bytes = new Uint8Array(raw.length)
+                for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index)
+                term.write(bytes)
+                received += bytes.length
+                session.received = received
+                if (session.diag) session.diag(received, term.cols, term.rows)
+                hadData = true
+              }
+              if (typeof data.offset === 'number') offset = data.offset
+              if (data.closed) {
+                pollClosed = true
+                stop = true
+                onState('exited', '')
+              }
             }
           } catch (error) {
+            stop = true
             onState('failed', error && error.message ? error.message : String(error))
-            return
+          } finally {
+            inFlight = false
+            if (!stop && !session.disposed && session.ptyId && !pollClosed) {
+              const immediate = session.kickPending
+              session.kickPending = false
+              schedulePoll(immediate ? 0 : pollDelay(hadData))
+            }
           }
-          if (!session.disposed) polling = window.setTimeout(poll, 60)
+        }
+        session.kick = () => {
+          if (session.disposed || !session.ptyId || pollClosed) return
+          session.kickPending = true
+          if (inFlight) return
+          schedulePoll(0)
         }
         session.stopPolling = () => {
+          pollClosed = true
           if (polling) window.clearTimeout(polling)
           polling = 0
         }
@@ -271,8 +326,21 @@
           if (!scheduled) scheduled = window.setTimeout(flush, 16)
         })
         term.onResize(({ cols, rows }) => {
+          if (session.disposed) return
           if (session.diag) session.diag(session.received || 0, cols, rows)
-          if (session.ptyId) void send('pty-resize', { id: session.ptyId, cols, rows })
+          pendingResize = { cols, rows }
+          if (!session.ptyId) return
+          if (resizeTimer) window.clearTimeout(resizeTimer)
+          resizeTimer = window.setTimeout(() => {
+            resizeTimer = 0
+            const size = pendingResize
+            pendingResize = null
+            if (!size || session.disposed || !session.ptyId) return
+            if (size.cols === lastCols && size.rows === lastRows) return
+            lastCols = size.cols
+            lastRows = size.rows
+            void send('pty-resize', { id: session.ptyId, cols: size.cols, rows: size.rows })
+          }, 90)
         })
       }
 
@@ -280,8 +348,11 @@
       // Showing a terminal again: fit, then repaint every row. The refresh is what
       // upstream recommends after a size change, and it is also the cheap way to
       // recover a viewport that was laid out while hidden.
-      session.refit = () =>
-        window.requestAnimationFrame(() => {
+      session.refit = () => {
+        if (session.disposed || refitFrame) return
+        refitFrame = window.requestAnimationFrame(() => {
+          refitFrame = 0
+          if (session.disposed) return
           measure()
           try {
             term.refresh(0, Math.max(0, term.rows - 1))
@@ -289,14 +360,22 @@
             /* disposed between the frame and the paint */
           }
         })
+      }
       session.focus = () => term.focus()
       session.setPalette = (palette) => {
+        if (session.disposed) return
         term.options.theme = palette
       }
       session.dispose = () => {
         if (session.disposed) return
         session.disposed = true
+        session.kickPending = false
         if (session.stopPolling) session.stopPolling()
+        if (resizeTimer) window.clearTimeout(resizeTimer)
+        resizeTimer = 0
+        pendingResize = null
+        if (refitFrame) window.cancelAnimationFrame(refitFrame)
+        refitFrame = 0
         if (session.ptyId) void postTo('pty-close', { id: session.ptyId }).catch(() => {})
         try {
           term.dispose()
@@ -357,14 +436,28 @@
           host.setAttribute('data-terminal', id)
           body.appendChild(host)
           const session = createTerminalSession(host, id, (phase, detail) => {
-            patchSession(id, { phase, detail })
+            const patch = { phase, detail }
             // A user terminal's title is its shell's name, which is also what the
             // tab chip shows for the other sessions.
-            if (phase === 'live' && detail) patchSession(id, { title: detail })
+            if (phase === 'live' && detail) patch.title = detail
+            patchSession(id, patch)
           })
-          session.diag = (bytes, cols, rows) => {
+          let diagFrame = 0
+          let diagBytes = 0
+          let diagCols = 0
+          let diagRows = 0
+          const paintDiag = () => {
+            diagFrame = 0
+            if (termStore.get().activeId !== id) return
             const node = diagRef.current
-            if (node) node.textContent = Math.round((bytes / 1024) * 10) / 10 + 'K ' + cols + 'x' + rows
+            if (node) node.textContent = Math.round((diagBytes / 1024) * 10) / 10 + 'K ' + diagCols + 'x' + diagRows
+          }
+          session.diag = (bytes, cols, rows) => {
+            diagBytes = bytes
+            diagCols = cols
+            diagRows = rows
+            if (session.disposed || diagFrame) return
+            diagFrame = window.requestAnimationFrame(paintDiag)
           }
           liveRef.current.set(id, { session, host })
           termStore.set({ sessions: [...termStore.get().sessions, { id, title: '', phase: 'starting', detail: '' }] })
@@ -386,24 +479,33 @@
         if (activeId) activate(activeId)
       }, [activate])
 
-      // Loaded once, disposed only when IDE mode closes. The first shell is spawned
-      // on the first open rather than on mount: xterm must be opened into a box that
-      // has a size, and a hidden drawer has none.
+      // Load xterm only when the drawer is first opened, and dispose sessions only
+      // when the IDE (and therefore this component) unmounts. Closing the drawer
+      // hides it without tearing down live shells.
       const [ready, setReady] = React.useState(false)
+      const paletteKeyRef = React.useRef('')
       React.useEffect(() => {
+        if (!term.open) return undefined
         let cancelled = false
         loadXterm()
           .then(() => {
-            if (!cancelled) setReady(true)
+            if (!cancelled) {
+              setReady(true)
+              if (termStore.get().loadError) termStore.set({ loadError: '' })
+            }
           })
-          .catch((error) => termStore.set({ loadError: String(error && error.message ? error.message : error) }))
+          .catch((error) => {
+            if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
+          })
         return () => {
           cancelled = true
-          for (const entry of liveRef.current.values()) entry.session.dispose()
-          liveRef.current.clear()
-          if (bodyRef.current) bodyRef.current.textContent = ''
-          termStore.set({ sessions: [], activeId: null })
         }
+      }, [term.open])
+      React.useEffect(() => () => {
+        for (const entry of liveRef.current.values()) entry.session.dispose()
+        liveRef.current.clear()
+        if (bodyRef.current) bodyRef.current.textContent = ''
+        termStore.set({ sessions: [], activeId: null })
       }, [])
 
       React.useEffect(() => {
@@ -417,11 +519,25 @@
       React.useEffect(() => {
         if (!term.open) return undefined
         const apply = () => {
+          if (typeof document !== 'undefined' && document.hidden) return
           const palette = readTerminalPalette(bodyRef.current)
+          const key = JSON.stringify(palette)
+          // xterm's theme option triggers a full renderer refresh; only assign it
+          // when the resolved surface colours actually moved.
+          if (key === paletteKeyRef.current) return
+          paletteKeyRef.current = key
           for (const entry of liveRef.current.values()) entry.session.setPalette(palette)
         }
-        const timer = window.setInterval(apply, 2500)
-        return () => window.clearInterval(timer)
+        apply()
+        const timer = window.setInterval(apply, 5000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && !document.hidden) apply()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          window.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
       }, [term.open])
 
       // Hiding the drawer must not resize anything; showing it must.
@@ -429,28 +545,53 @@
         const id = term.activeId
         if (!term.open || !id) return undefined
         const entry = liveRef.current.get(id)
-        if (entry) entry.session.refit()
+        if (entry) {
+          entry.session.refit()
+          if (typeof entry.session.kick === 'function') entry.session.kick()
+        }
         return undefined
       }, [term.open, term.activeId])
 
       React.useEffect(() => {
+        const onVisible = () => {
+          if (typeof document === 'undefined' || document.hidden) return
+          // Catch up every live session (not only the active one) as soon as the
+          // page is visible again; each kick is one immediate poll, then adaptive
+          // timing resumes.
+          for (const entry of liveRef.current.values()) {
+            if (typeof entry.session.kick === 'function') entry.session.kick()
+          }
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => document.removeEventListener('visibilitychange', onVisible)
+      }, [])
+
+      React.useEffect(() => {
         const body = bodyRef.current
         if (!term.open || !body || typeof window.ResizeObserver !== 'function') return undefined
+        let frame = 0
         const observer = new window.ResizeObserver(() => {
-          const entry = liveRef.current.get(termStore.get().activeId)
-          if (entry) {
-            entry.session.resize()
-            return
-          }
-          // No session yet and the box just gained a size: the reason for waiting is
-          // gone, so start the shell without another click.
-          if (termStore.get().noBox && body.offsetWidth && body.offsetHeight) {
-            termStore.set({ noBox: false })
-            spawn()
-          }
+          if (frame) return
+          frame = window.requestAnimationFrame(() => {
+            frame = 0
+            const entry = liveRef.current.get(termStore.get().activeId)
+            if (entry) {
+              entry.session.resize()
+              return
+            }
+            // No session yet and the box just gained a size: the reason for waiting is
+            // gone, so start the shell without another click.
+            if (termStore.get().noBox && body.offsetWidth && body.offsetHeight) {
+              termStore.set({ noBox: false })
+              spawn()
+            }
+          })
         })
         observer.observe(body)
-        return () => observer.disconnect()
+        return () => {
+          observer.disconnect()
+          if (frame) window.cancelAnimationFrame(frame)
+        }
       }, [term.open, spawn])
 
       const active = term.sessions.find((row) => row.id === term.activeId)
@@ -461,11 +602,27 @@
         const startY = event.clientY
         const startHeight = termStore.get().height
         const room = Math.max(TERM_MIN, window.innerHeight - 220)
-        const move = (moveEvent) => {
-          const next = Math.round(Math.min(Math.max(startHeight - (moveEvent.clientY - startY), TERM_MIN), room))
+        let lastY = startY
+        let frame = 0
+        const heightAt = (clientY) =>
+          Math.round(Math.min(Math.max(startHeight - (clientY - startY), TERM_MIN), room))
+        const apply = () => {
+          frame = 0
+          const next = heightAt(lastY)
+          if (termStore.get().height === next) return
           termStore.set({ height: next })
         }
+        const move = (moveEvent) => {
+          lastY = moveEvent.clientY
+          if (!frame) frame = window.requestAnimationFrame(apply)
+        }
         const up = () => {
+          if (frame) {
+            window.cancelAnimationFrame(frame)
+            frame = 0
+          }
+          const next = heightAt(lastY)
+          if (termStore.get().height !== next) termStore.set({ height: next })
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
           persistTermState()
@@ -555,12 +712,12 @@
     }
 
     function TerminalToggleButton() {
-      const term = useStore(termStore)
+      const open = useStore(termStore, (s) => s.open)
       return h(
         'button',
         {
           type: 'button',
-          className: 'dide-top-btn' + (term.open ? ' dide-top-btn-primary' : ''),
+          className: 'dide-top-btn' + (open ? ' dide-top-btn-primary' : ''),
           title: t('term.hint'),
           onClick: () => void toggleTerminal(),
         },

@@ -18,10 +18,39 @@
       }
     }
 
-    function useStore(store) {
+    // `select` is optional. Components that only care about one primitive slice
+    // (the tree root, the status message, the search overlay flag) pass a
+    // selector so unrelated writes - especially a divider drag updating left /
+    // right on every frame - do not re-render their whole subtree.
+    function useStore(store, select) {
       const [, force] = React.useReducer((x) => x + 1, 0)
-      React.useEffect(() => store.subscribe(force), [store])
-      return store.get()
+      const selectRef = React.useRef(select)
+      selectRef.current = select
+      const snapshotRef = React.useRef(undefined)
+      const hasSnapshot = React.useRef(false)
+      const read = () => {
+        const pick = selectRef.current
+        return pick ? pick(store.get()) : store.get()
+      }
+      if (!hasSnapshot.current) {
+        snapshotRef.current = read()
+        hasSnapshot.current = true
+      }
+      React.useEffect(() => {
+        snapshotRef.current = read()
+        return store.subscribe(() => {
+          const next = read()
+          if (selectRef.current) {
+            if (Object.is(next, snapshotRef.current)) return
+            snapshotRef.current = next
+            force()
+            return
+          }
+          snapshotRef.current = next
+          force()
+        })
+      }, [store])
+      return read()
     }
 
     // The bundle revision this page actually loaded. Shown in the status bar so

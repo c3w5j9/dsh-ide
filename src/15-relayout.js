@@ -9,11 +9,6 @@
     const CHAT_SELECTOR = '[data-conversation-content][data-conversation-session]'
     const COMPOSER_SELECTOR = '[data-composer-seat]'
 
-    // Counted for the scroll jank probe: mutations inside the session pane mean the
-    // app is re-rendering the conversation, which competes with scrolling for the
-    // main thread.
-    let chatMutationCount = 0
-
     // Two app nodes are streamed into the right pane: the transcript region and,
     // separately, the composer seat. They must not overlap: pinning the composer
     // over the scroller covered streaming answers and blocked the wheel.
@@ -38,23 +33,60 @@
         if (!open) return undefined
         let stopped = false
         const moved = new Map()
+        // Every deferred bottom pass is owned by this effect so closing or
+        // switching sessions cannot leave stale timers scanning a node that now
+        // belongs to the app again.
+        const timers = new Set()
+        const frames = new Set()
+        let observer = null
+        const discardOwnRecords = () => {
+          if (observer && typeof observer.takeRecords === 'function') observer.takeRecords()
+        }
         // The conversation is meant to sit at the newest message on both sides of
         // the switch. Reparenting resets the scroller, so the bottom is re-applied
         // a few times to survive the layout passes that follow a mount.
         const scrollToBottom = (node) => {
           const apply = () => {
             if (!node || !node.isConnected) return
-            const all = [node, ...node.querySelectorAll('*')]
-            for (const el of all) {
-              // Never touch the composer's own draft scroller.
-              if (el.closest && el.closest('[data-composer-seat]')) continue
+            // Never touch the composer's own draft scroller.
+            if (node.closest && node.closest('[data-composer-seat]')) return
+            const scrollOne = (el) => {
+              if (!el || !el.isConnected) return
+              if (el.closest && el.closest('[data-composer-seat]')) return
               if (el.scrollHeight > el.clientHeight + 2) el.scrollTop = el.scrollHeight
             }
+            let marked = false
+            try {
+              if (node.matches && node.matches('[data-conversation-scroll]')) marked = true
+              const scrollers = node.querySelectorAll ? node.querySelectorAll('[data-conversation-scroll]') : []
+              if (scrollers.length) {
+                marked = true
+                for (const el of scrollers) if (el !== node) scrollOne(el)
+              }
+            } catch {
+              marked = false
+            }
+            scrollOne(node)
+            if (marked) return
+            // Older host without the conversation scroll marker: keep the
+            // original fallback so bottom landing behaviour does not regress.
+            if (!node.querySelectorAll) return
+            for (const el of node.querySelectorAll('*')) scrollOne(el)
           }
           apply()
-          window.requestAnimationFrame(apply)
-          window.setTimeout(apply, 120)
-          window.setTimeout(apply, 420)
+          if (stopped) return
+          const frame = window.requestAnimationFrame(() => {
+            frames.delete(frame)
+            if (!stopped) apply()
+          })
+          frames.add(frame)
+          for (const delay of [120, 420]) {
+            const id = window.setTimeout(() => {
+              timers.delete(id)
+              if (!stopped) apply()
+            }, delay)
+            timers.add(id)
+          }
         }
 
         const slotOf = (target) => {
@@ -93,7 +125,7 @@
           slot.appendChild(node)
           moved.set(target.key, { node, placeholder })
           scrollToBottom(node)
-          report('chat-attached', target.key + ' ' + describeEl(node))
+          if (DEBUG) report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }
 
@@ -114,11 +146,8 @@
           report('chat-forgot', target.key)
         }
 
-        // layoutBlank reads rects, and a read right after the editor wrote scrollTop
-        // forces a full layout. The timer path therefore only re-measures every few
-        // seconds; anything that actually re-attached the conversation measures now.
         let lastBlank = 0
-        const sweep = (force) => {
+        const sweep = (forceBlank) => {
           let changed = false
           for (const target of RELOCATIONS) {
             const entry = moved.get(target.key)
@@ -135,8 +164,11 @@
             }
             if (!moved.has(target.key) && attach(target)) changed = true
           }
+          // Our own move/placeholder edits are childList mutations too. Drop
+          // those records so attaching does not schedule a second sweep.
+          if (changed) discardOwnRecords()
           const now = Date.now()
-          if (force || changed || now - lastBlank > 4000) {
+          if (changed || forceBlank || now - lastBlank > 4000) {
             lastBlank = now
             layoutBlank()
           }
@@ -150,26 +182,31 @@
         const layoutBlank = () => {
           const chat = document.querySelector('.dide-chat')
           if (!chat) return
-          const chatHeight = chat.getBoundingClientRect().height
-          if (!chatHeight) return
-          const content = document.querySelector('[data-dsh-ide-moved="content"]')
-          const contentHeight = content ? content.getBoundingClientRect().height : 0
           const sid = resolveSessionId()
-          let blank
-          if (!sid) {
-            blank = contentHeight < chatHeight * 0.55
-          } else {
+          let row = null
+          if (sid) {
             const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
             const source = service && service.list
             const rows = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : null
-            const row = rows && rows.byId ? rows.byId[sid] : null
+            row = rows && rows.byId ? rows.byId[sid] : null
+          }
+          let blank
+          if (row) {
             // The summary is authoritative: an empty session gets the full-pane
             // hero even if its (empty) transcript box happens to fill the body.
-            blank = row ? Boolean(row.blank) : contentHeight < chatHeight * 0.55
+            // Reading it before geometry avoids both forced layout reads.
+            blank = Boolean(row.blank)
+          } else {
+            const chatHeight = chat.getBoundingClientRect().height
+            if (!chatHeight) return
+            const content = document.querySelector('[data-dsh-ide-moved="content"]')
+            const contentHeight = content ? content.getBoundingClientRect().height : 0
+            blank = contentHeight < chatHeight * 0.55
           }
           chat.classList.toggle('dide-chat-blank', blank)
           if (DEBUG && !diagSent && typeof performance !== 'undefined') {
             diagSent = true
+            const content = document.querySelector('[data-dsh-ide-moved="content"]')
             const box = (selector) => {
               const el = document.querySelector(selector)
               if (!el) return null
@@ -201,56 +238,54 @@
         sweep(true)
 
         // A transcript streams while it is open and the app remounts it on its
-        // own schedule, so polling every 400 ms left a visible gap. Child-list
-        // mutations now schedule a sweep (debounced, so a burst of streaming
-        // nodes costs one sweep) while a slow timer stays as the fallback for
-        // anything the observer cannot see.
-        let pending = 0
-        let lastSweep = Date.now()
-        const runSweep = (force) => {
+        // own schedule. Only mutations that can introduce or remove the
+        // conversation/composer node itself (the app's mount point is outside
+        // .dide-root) schedule a sweep; ordinary streaming childList churn inside
+        // our pane is ignored. The slow timer stays as the fallback.
+        let pendingFrame = 0
+        let pendingForce = false
+        const schedule = (forceBlank) => {
           if (stopped) return
-          lastSweep = Date.now()
-          sweep(force)
+          if (forceBlank) pendingForce = true
+          if (pendingFrame) return
+          pendingFrame = window.requestAnimationFrame(() => {
+            pendingFrame = 0
+            const force = pendingForce
+            pendingForce = false
+            if (stopped) return
+            sweep(force)
+          })
         }
-        const schedule = () => {
-          if (stopped || pending) return
-          const wait = Math.max(0, 120 - (Date.now() - lastSweep))
-          pending = window.setTimeout(() => {
-            pending = 0
-            runSweep(true)
-          }, wait)
+        const matchesRelocation = (node) => {
+          if (!node || node.nodeType !== 1) return false
+          if (node.matches && (node.matches(CHAT_SELECTOR) || node.matches(COMPOSER_SELECTOR))) return true
+          return Boolean(node.querySelector && node.querySelector(CHAT_SELECTOR + ',' + COMPOSER_SELECTOR))
         }
-
-        let observer = null
         if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
-          // Our own panes churn constantly while the editor scrolls, the tree loads
-          // or the status bar updates. None of that can move the conversation, and
-          // every scheduled sweep costs a forced layout - so those records are
-          // dropped before they schedule anything.
-          const ours = ['.dide-pane-mid', '.dide-pane-left', '.dide-topbar', '.dide-status', '.dide-palette', '.dide-menu']
           const relevant = (records) => {
             for (const record of records) {
-              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
-              if (!node || typeof node.closest !== 'function') return true
-              let inside = false
-              for (const selector of ours) {
-                if (node.closest(selector)) {
-                  inside = true
-                  break
+              if (record.type !== 'childList') continue
+              const target = record.target && record.target.nodeType === 1
+                ? record.target
+                : record.target && record.target.parentElement
+              if (target && typeof target.closest === 'function' && target.closest('.dide-root')) continue
+              const added = record.addedNodes
+              if (added) {
+                for (let index = 0; index < added.length; index += 1) {
+                  if (matchesRelocation(added[index])) return true
                 }
               }
-              if (!inside) return true
+              const removed = record.removedNodes
+              if (removed) {
+                for (let index = 0; index < removed.length; index += 1) {
+                  if (matchesRelocation(removed[index])) return true
+                }
+              }
             }
             return false
           }
           observer = new MutationObserver((records) => {
-            // Counted before filtering: a busy session pane is the other candidate
-            // for the long tasks that show up during scrolling.
-            for (const record of records) {
-              const node = record.target && record.target.nodeType === 1 ? record.target : record.target && record.target.parentElement
-              if (node && typeof node.closest === 'function' && node.closest('.dide-pane-right')) chatMutationCount += 1
-            }
-            if (relevant(records)) schedule()
+            if (!stopped && relevant(records)) schedule(true)
           })
           // Child lists only: attribute and text churn inside a streaming reply
           // happens constantly and never changes what we need to move.
@@ -258,15 +293,23 @@
         }
         const timer = window.setInterval(() => {
           if (stopped) return
-          runSweep(false)
+          sweep(false)
         }, 1000)
 
         return () => {
           stopped = true
-          if (pending) window.clearTimeout(pending)
+          if (pendingFrame) {
+            window.cancelAnimationFrame(pendingFrame)
+            pendingFrame = 0
+          }
+          for (const id of timers) window.clearTimeout(id)
+          timers.clear()
+          for (const id of frames) window.cancelAnimationFrame(id)
+          frames.clear()
           if (observer) observer.disconnect()
           window.clearInterval(timer)
           for (const target of RELOCATIONS) detach(target)
+          discardOwnRecords()
         }
       }, [open, sessionId])
     }

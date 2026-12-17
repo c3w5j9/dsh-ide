@@ -41,17 +41,49 @@
     // Reopen the remembered tabs from disk (paths only), then restore their view
     // mode and the tab that was active.
     async function restoreTabs(saved) {
-      const items = Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []
-      for (const item of items) {
-        if (!item || typeof item.path !== 'string') continue
+      const seen = new Set()
+      const items = (Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []).filter((item) => {
+        if (!item || typeof item.path !== 'string' || seen.has(item.path)) return false
+        seen.add(item.path)
+        return true
+      })
+      if (!items.length) return
+      const activePath =
+        saved && typeof saved.active === 'string' && items.some((item) => item.path === saved.active)
+          ? saved.active
+          : null
+      const first = items.find((item) => item.path === activePath) || items[0]
+      const openOne = async (item) => {
         await openFile(item.path)
         const tab = editorStore.get().tabs.find((entry) => entry.path === item.path)
         if (tab && (item.mode === 'preview' || item.mode === 'edit') && tab.mode !== item.mode) {
           patchTab(item.path, () => ({ mode: item.mode }))
         }
       }
-      if (saved && saved.active && editorStore.get().tabs.some((tab) => tab.path === saved.active)) {
-        editorStore.set({ active: saved.active })
+      // The active document opens alone first so the first paint is useful even
+      // when there are a dozen remembered tabs. The rest follow in small batches
+      // and never steal focus from the tab the user deliberately activated.
+      await openOne(first)
+      if (activePath && editorStore.get().active === first.path) editorStore.set({ active: activePath })
+      const rest = items.filter((item) => item !== first)
+      for (let index = 0; index < rest.length; index += 3) {
+        await Promise.all(
+          rest.slice(index, index + 3).map(async (item) => {
+            await openOne(item)
+            if (!activePath) return
+            const state = editorStore.get()
+            if (state.active === item.path && state.tabs.some((tab) => tab.path === activePath)) {
+              editorStore.set({ active: activePath })
+            }
+          }),
+        )
+      }
+      // Preserve the old sequential-restore outcome when there was no saved
+      // active tab: the last successfully reopened one becomes active.
+      if (!activePath) {
+        const opened = new Set(editorStore.get().tabs.map((tab) => tab.path))
+        const fallback = [...items].reverse().find((item) => opened.has(item.path))
+        if (fallback && editorStore.get().active !== fallback.path) editorStore.set({ active: fallback.path })
       }
     }
 

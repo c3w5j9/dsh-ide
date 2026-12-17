@@ -6,7 +6,7 @@
     // type a folder, or use the folder button to browse. Enter switches, Esc
     // cancels. A folder that is not a workspace yet becomes one on the host.
     function RootPath() {
-      const ui = useStore(uiStore)
+      const root = useStore(uiStore, (s) => s.root)
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
       if (editing) {
@@ -35,13 +35,13 @@
         {
           type: 'button',
           className: 'dide-root-path',
-          title: t('topbar.pathHint', { path: ui.root || t('common.untitledRoot') }),
+          title: t('topbar.pathHint', { path: root || t('common.untitledRoot') }),
           onClick: () => {
-            setDraft(ui.root || '')
+            setDraft(root || '')
             setEditing(true)
           },
         },
-        ui.root || t('common.untitledRoot'),
+        root || t('common.untitledRoot'),
       )
     }
 
@@ -118,7 +118,8 @@
 
     function WorkspaceMenu() {
       const menu = useStore(wsStore)
-      const ui = useStore(uiStore)
+      const uiRoot = useStore(uiStore, (s) => s.root)
+      const uiSessionId = useStore(uiStore, (s) => s.sessionId)
       // The snapshot is fed by a Host stream: follow it while the menu is open
       // so a workspace created in another window shows up without reopening.
       React.useEffect(() => {
@@ -149,7 +150,7 @@
                     { key: item.id, className: 'dide-ws' },
                     h(
                       'div',
-                      { className: 'dide-ws-row' + (item.path === ui.root ? ' dide-ws-row-current' : '') },
+                      { className: 'dide-ws-row' + (item.path === uiRoot ? ' dide-ws-row-current' : '') },
                       h(
                         'button',
                         {
@@ -183,7 +184,7 @@
                                   {
                                     key: session.id,
                                     className:
-                                      'dide-ws-session' + (session.id === ui.sessionId ? ' is-current' : ''),
+                                      'dide-ws-session' + (session.id === uiSessionId ? ' is-current' : ''),
                                     title: session.id,
                                     onClick: () => void openSessionItem(item, session),
                                   },

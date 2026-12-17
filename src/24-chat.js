@@ -119,7 +119,9 @@
     function Resizer({ side, onGrab }) {
       const readWidth = () => uiStore.get()[side]
       const write = (value) => {
-        uiStore.set({ [side]: clampWidth(side, value) })
+        const next = clampWidth(side, value)
+        if (uiStore.get()[side] === next) return
+        uiStore.set({ [side]: next })
         persistLayout()
       }
       const onPointerDown = (event) => {
@@ -128,25 +130,53 @@
         if (onGrab) onGrab()
         const startX = event.clientX
         const start = readWidth()
+        let value = start
+        let lastX = startX
+        let lastY = event.clientY
+        let frame = 0
+        // Resize the pane directly while dragging. Writing the store here used
+        // to re-render the whole shell (including the editor's line layers) for
+        // every pointermove; the store only needs the committed width.
+        const pane = typeof document !== 'undefined'
+          ? document.querySelector(side === 'left' ? '.dide-pane-left' : '.dide-pane-right')
+          : null
         // A number following the cursor says what the grip only hints at.
         const tip = document.createElement('div')
         tip.className = 'dide-drag-tip'
         tip.textContent = Math.round(start) + 'px'
         tip.style.transform = `translate(${event.clientX + 14}px, ${event.clientY + 16}px)`
         document.body.appendChild(tip)
-        const move = (moveEvent) => {
-          const delta = moveEvent.clientX - startX
-          const value = clampWidth(side, side === 'left' ? start + delta : start - delta)
-          uiStore.set({ [side]: value })
+        const paint = () => {
+          frame = 0
+          tip.style.transform = `translate(${lastX + 14}px, ${lastY + 16}px)`
+          const delta = lastX - startX
+          const next = clampWidth(side, side === 'left' ? start + delta : start - delta)
+          if (next === value) return
+          value = next
+          if (pane) pane.style.width = value + 'px'
           tip.textContent = value + 'px'
-          tip.style.transform = `translate(${moveEvent.clientX + 14}px, ${moveEvent.clientY + 16}px)`
+        }
+        const move = (moveEvent) => {
+          lastX = moveEvent.clientX
+          lastY = moveEvent.clientY
+          if (!frame) frame = window.requestAnimationFrame(paint)
         }
         const up = () => {
+          if (frame) {
+            window.cancelAnimationFrame(frame)
+            frame = 0
+          }
+          // Apply the last queued position before committing, so a quick click
+          // or a pointerup between two animation frames cannot lose the drag.
+          paint()
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
           window.removeEventListener('pointercancel', up)
           tip.remove()
-          persistLayout()
+          if (value !== start) {
+            uiStore.set({ [side]: value })
+            persistLayout()
+          }
         }
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
