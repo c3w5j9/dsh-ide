@@ -50,6 +50,8 @@
           bytes: data.bytes || 0,
           stale: false,
         }))
+        // Reloading explicitly discards the buffer (and any draft of it).
+        removeDraft(uiStore.get().root || '', path)
         setMessage(t('msg.reloaded', { name: nameOf(path) }))
       } catch (error) {
         setMessage(t('msg.reloadFailed', { error: error.message }))

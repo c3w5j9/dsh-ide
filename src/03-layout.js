@@ -51,6 +51,16 @@
       return { left: left, right: right }
     }
 
+    // Run non-critical startup work only after the browser has painted and has
+    // idle time. The timeout keeps it bounded when the page stays busy.
+    function scheduleIdleTask(task, timeout) {
+      if (typeof window === 'undefined') return 0
+      if (typeof window.requestIdleCallback === 'function') {
+        return window.requestIdleCallback(() => task(), { timeout: timeout || 300 })
+      }
+      return window.setTimeout(task, 32)
+    }
+
     function persistLayout() {
       try {
         const ui = uiStore.get()
@@ -75,6 +85,7 @@
     // The lowercase copy is only needed until the document text changes. A
     // query edit used to copy the entire file again (5-7 ms on a 1.7 MB tab)
     // even though the haystack was identical.
+    // >>> testable:find-replace
     let findLowerCache = { text: null, lower: '' }
     function lowerForFind(text) {
       if (findLowerCache.text === text) return findLowerCache.lower
@@ -83,13 +94,14 @@
       return lower
     }
 
-    function findMatches(text, query, caseSensitive) {
+    function findMatches(text, query, caseSensitive, limit) {
       if (!query) return []
       const haystack = caseSensitive ? text : lowerForFind(text)
       const needle = caseSensitive ? query : query.toLowerCase()
       const hits = []
       let from = 0
-      while (hits.length < 2000) {
+      const cap = limit === undefined ? 2000 : limit
+      while (hits.length < cap) {
         const at = haystack.indexOf(needle, from)
         if (at < 0) break
         hits.push({ start: at, end: at + needle.length })
@@ -97,6 +109,42 @@
       }
       return hits
     }
+
+    function replaceLiteralAt(text, hit, replacement) {
+      const insert = String(replacement === undefined || replacement === null ? '' : replacement)
+      if (!hit || !Number.isInteger(hit.start) || !Number.isInteger(hit.end)) return { text, count: 0, caret: 0 }
+      if (hit.start < 0 || hit.end < hit.start || hit.end > text.length) return { text, count: 0, caret: 0 }
+      return {
+        text: text.slice(0, hit.start) + insert + text.slice(hit.end),
+        count: 1,
+        caret: hit.start + insert.length,
+      }
+    }
+
+    function replaceAllLiteral(text, query, caseSensitive, replacement) {
+      if (!query) return { text, count: 0, caret: 0 }
+      // Stream through the haystack instead of materialising every hit: a 2 MB
+      // file where every character matches must not allocate millions of objects.
+      const haystack = caseSensitive ? text : lowerForFind(text)
+      const needle = caseSensitive ? query : query.toLowerCase()
+      const insert = String(replacement === undefined || replacement === null ? '' : replacement)
+      const parts = []
+      let cursor = 0
+      let from = 0
+      let count = 0
+      while (true) {
+        const at = haystack.indexOf(needle, from)
+        if (at < 0) break
+        parts.push(text.slice(cursor, at), insert)
+        cursor = at + needle.length
+        from = at + Math.max(needle.length, 1)
+        count += 1
+      }
+      if (!count) return { text, count: 0, caret: 0 }
+      parts.push(text.slice(cursor))
+      return { text: parts.join(''), count, caret: 0 }
+    }
+    // <<< testable:find-replace
 
     if (typeof window !== 'undefined') {
       restoreLayout()

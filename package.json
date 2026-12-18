@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-ide",
-  "version": "0.20.0",
+  "version": "0.24.0",
   "private": true,
   "type": "module",
   "description": "IDE mode for DeepSeek Harness: file tree, editor and the live session side by side.",
@@ -25,7 +25,7 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node scripts/build.mjs --check && node scripts/smoke.cjs && node scripts/host-test.cjs",
+    "test": "node scripts/build.mjs --check && node scripts/smoke.cjs && node scripts/feature-test.cjs && node scripts/host-test.cjs",
     "test:client": "node scripts/smoke.cjs",
     "test:host": "node scripts/host-test.cjs"
   },

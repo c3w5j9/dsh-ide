@@ -1800,6 +1800,11 @@ function currentClientRev(ctx) {
 const PTYS = new Map()
 let ptySerial = 0
 
+function wakePtyWaiters(entry) {
+  if (!entry || !entry.waiters || !entry.waiters.size) return
+  for (const wake of [...entry.waiters]) wake()
+}
+
 function terminalService(ctx) {
   const service = ctx && typeof ctx.get === 'function' ? ctx.get('subprocess') : null
   return service && typeof service.spawnTerminal === 'function' ? service : null
@@ -1838,7 +1843,7 @@ async function openPty(ctx, body) {
     graceMs: 3000,
   })
   const id = 'p' + (++ptySerial).toString(36)
-  const entry = { id, handle, chunks: [], offset: 0, base: 0, closed: false }
+  const entry = { id, handle, chunks: [], offset: 0, base: 0, closed: false, waiters: new Set() }
   PTYS.set(id, entry)
   handle.output.on('data', (chunk) => {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
@@ -1848,12 +1853,16 @@ async function openPty(ctx, body) {
     while (entry.offset - entry.base > 4 * 1024 * 1024 && entry.chunks.length > 1) {
       entry.base += entry.chunks.shift().length
     }
+    // A pending pty-read long-poll is woken as soon as bytes arrive, so input
+    // echo no longer waits for the next polling tick.
+    wakePtyWaiters(entry)
   })
   const finish = () => {
     entry.closed = true
+    wakePtyWaiters(entry)
   }
   handle.done.then(finish, finish)
-  return { id, shell: shell.name, pid: handle.pid }
+  return { id, shell: shell.name, pid: handle.pid, longPoll: true }
 }
 
 function ptyById(id) {
@@ -1862,11 +1871,53 @@ function ptyById(id) {
   return entry
 }
 
+function ptyReadPayload(entry, requested) {
+  const from = Math.max(entry.base, requested)
+  let seen = entry.base
+  const parts = []
+  for (const chunk of entry.chunks) {
+    const chunkEnd = seen + chunk.length
+    if (chunkEnd > from) parts.push(chunk.subarray(Math.max(0, from - seen)))
+    seen = chunkEnd
+  }
+  return {
+    ok: true,
+    data: Buffer.concat(parts).toString('base64'),
+    offset: entry.offset,
+    // A caller that fell behind the retained window restarts from its base.
+    lost: requested < entry.base,
+    closed: entry.closed,
+  }
+}
+
+// Long-poll for new terminal output. Returns immediately when the caller is
+// already behind, the terminal closed, or no wait was requested; otherwise the
+// promise resolves on the next output chunk, close/exit, or the bounded timeout.
+function waitForPtyOutput(entry, requested, waitMs) {
+  if (!(waitMs > 0) || entry.closed || requested < entry.base || requested < entry.offset) {
+    return Promise.resolve(ptyReadPayload(entry, requested))
+  }
+  return new Promise((resolve) => {
+    let active = true
+    let timer = null
+    const finish = () => {
+      if (!active) return
+      active = false
+      if (timer) clearTimeout(timer)
+      entry.waiters.delete(finish)
+      resolve(ptyReadPayload(entry, requested))
+    }
+    timer = setTimeout(finish, waitMs)
+    entry.waiters.add(finish)
+  })
+}
+
 async function closePty(id) {
   const entry = PTYS.get(text(id))
   if (!entry) return { closed: true }
   PTYS.delete(entry.id)
   entry.closed = true
+  wakePtyWaiters(entry)
   await entry.handle.terminate().catch(() => {})
   return { closed: true }
 }
@@ -1945,22 +1996,8 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     if (op === 'pty-read') {
       const entry = ptyById(params.get('id'))
       const requested = Number(params.get('offset')) || 0
-      const from = Math.max(entry.base, requested)
-      let seen = entry.base
-      const parts = []
-      for (const chunk of entry.chunks) {
-        const chunkEnd = seen + chunk.length
-        if (chunkEnd > from) parts.push(chunk.subarray(Math.max(0, from - seen)))
-        seen = chunkEnd
-      }
-      send(res, 200, {
-        ok: true,
-        data: Buffer.concat(parts).toString('base64'),
-        offset: entry.offset,
-        // A caller that fell behind the retained window restarts from its base.
-        lost: requested < entry.base,
-        closed: entry.closed,
-      })
+      const waitMs = Math.max(0, Math.min(2000, Number(params.get('wait')) || 0))
+      send(res, 200, await waitForPtyOutput(entry, requested, waitMs))
       return
     }
 

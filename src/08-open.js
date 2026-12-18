@@ -99,7 +99,6 @@
       } catch {
         /* private mode */
       }
-      treeStore.set({ entries: {}, loading: {}, expanded: {} })
       try {
         const info = await get('session', { sessionId: sid || '' })
         // `resolved: false` means the Host fell back to its own process.cwd():
@@ -123,7 +122,18 @@
         uiStore.set({ root })
         setMessage('')
         const restore = saved && saved.root === root ? saved : null
-        await refreshTree(restore ? restore.expanded : null)
+        const tree = treeStore.get()
+        const cachedTree = previous.root === root && Boolean(tree.entries && Object.prototype.hasOwnProperty.call(tree.entries, root))
+        if (cachedTree) {
+          // Re-entering the same workspace shows the already-loaded tree at once;
+          // a silent revalidation runs after the entry frames have painted.
+          scheduleIdleTask(() => {
+            if (!uiStore.get().open || uiStore.get().root !== root) return
+            void refreshTree(treeStore.get().expanded, { silent: true })
+          }, 600)
+        } else {
+          await refreshTree(restore ? restore.expanded : null)
+        }
         if (restore) {
           if (!editorStore.get().tabs.length) await restoreTabs(restore)
           if (typeof restore.treeScroll === 'number' && restore.treeScroll > 0) {
@@ -132,8 +142,13 @@
               if (node) node.scrollTop = restore.treeScroll
             }, 160)
           }
-        } else {
-          await expandFirstLevel(root)
+        } else if (!cachedTree) {
+          // Root rows are enough for the first painted frame; expanding up to 12
+          // child folders is background work, not part of the click's critical path.
+          scheduleIdleTask(() => {
+            if (!uiStore.get().open || uiStore.get().root !== root) return
+            void expandFirstLevel(root)
+          }, 300)
         }
         // Keep the stored snapshot in step with what is on screen right now, so
         // a reload lands on the same workspace even after a switch.

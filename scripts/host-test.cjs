@@ -1082,7 +1082,7 @@ async function main() {
   const ptyOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace, cols: 90, rows: 30 })
   check(
     'pty-open allocates a terminal in the workspace',
-    ptyOpen.status === 200 && Boolean(ptyOpen.body.id) && ptyLog.specs.length === 1 && ptyLog.specs[0].cwd === workspace,
+    ptyOpen.status === 200 && Boolean(ptyOpen.body.id) && ptyOpen.body.longPoll === true && ptyLog.specs.length === 1 && ptyLog.specs[0].cwd === workspace,
     ptyOpen.raw,
   )
   check(
@@ -1110,6 +1110,33 @@ async function main() {
     secondRead.status === 200 && secondRead.body.data === '' && secondRead.body.offset === firstRead.body.offset,
     secondRead.raw,
   )
+  // Long-poll: an idle read with ?wait= stays open, then wakes as soon as output
+  // lands (the input echo path). No polling interval is involved.
+  const firstPtyOutput = ptyLog.lastOutput
+  let waitSettled = false
+  const waitingRead = call('pty-read', { query: { id: ptyId, offset: secondRead.body.offset, wait: 1000 } })
+  void waitingRead.then(() => {
+    waitSettled = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  check('pty-read long-poll waits while there is no new output', waitSettled === false)
+  const wakeStart = Date.now()
+  firstPtyOutput.push(Buffer.from('echo!'))
+  await new Promise((resolve) => setImmediate(resolve))
+  const woken = await waitingRead
+  check(
+    'pty-read long-poll wakes on the next output chunk',
+    woken.status === 200 && woken.body.data === Buffer.from('echo!').toString('base64') && woken.body.closed === false && Date.now() - wakeStart < 500,
+    woken.raw,
+  )
+  const timeoutStart = Date.now()
+  const timedOutRead = await call('pty-read', { query: { id: ptyId, offset: woken.body.offset, wait: 60 } })
+  const timeoutElapsed = Date.now() - timeoutStart
+  check(
+    'pty-read long-poll is bounded by its wait timeout',
+    timedOutRead.status === 200 && timedOutRead.body.data === '' && timeoutElapsed >= 40 && timeoutElapsed < 1000,
+    `elapsed=${timeoutElapsed} body=${timedOutRead.raw}`,
+  )
 
   const inputRes = await post('pty-input', { id: ptyId, data: 'Get-Date\n' })
   check('pty-input writes to the terminal', inputRes.status === 200 && ptyLog.writes.join('') === 'Get-Date\n', ptyLog.writes.join(''))
@@ -1119,8 +1146,28 @@ async function main() {
     resizeRes.status === 200 && ptyLog.resizes.length === 1 && ptyLog.resizes[0][0] === 120 && ptyLog.resizes[0][1] === 40,
     JSON.stringify(ptyLog.resizes),
   )
+  const defaultCwdOpen = await post('pty-open', { sid: 'sess-1', cols: 80, rows: 24 })
+  check(
+    'pty-open without cwd starts in the resolved workspace root',
+    defaultCwdOpen.status === 200 && Boolean(defaultCwdOpen.body.id) && ptyLog.specs[ptyLog.specs.length - 1].cwd === workspace,
+    defaultCwdOpen.raw,
+  )
+  const defaultCwdId = defaultCwdOpen.body && defaultCwdOpen.body.id
+  if (defaultCwdId) {
+    const defaultClose = await post('pty-close', { id: defaultCwdId })
+    check('the fallback-cwd terminal closes cleanly', defaultClose.status === 200, defaultClose.raw)
+  }
+  const closingRead = call('pty-read', { query: { id: ptyId, offset: woken.body.offset, wait: 2000 } })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const terminatedBeforeClose = ptyLog.terminated
   const closeRes = await post('pty-close', { id: ptyId })
-  check('pty-close terminates the terminal', closeRes.status === 200 && ptyLog.terminated === 1, closeRes.raw)
+  check('pty-close terminates the terminal', closeRes.status === 200 && ptyLog.terminated === terminatedBeforeClose + 1, closeRes.raw)
+  const wokenByClose = await closingRead
+  check(
+    'pty-close wakes a waiting read immediately with closed=true',
+    wokenByClose.status === 200 && wokenByClose.body.closed === true && wokenByClose.body.data === '',
+    wokenByClose.raw,
+  )
   const afterClose = await post('pty-input', { id: ptyId, data: 'x' })
   check('a closed terminal is gone', afterClose.status === 404, afterClose.raw)
   const ptyUnknown = await post('pty-input', { id: 'nope', data: 'x' })

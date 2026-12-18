@@ -1,5 +1,5 @@
 // @section 21-editorpane
-// @needs KEYWORDS, MINIMAP_FONT, PAIRS, React, currentTheme, editorScroll, editorStore, findStore, h, tabDragPath
+// @needs KEYWORDS, MINIMAP_FONT, PAIRS, React, currentTheme, editorScroll, editorStore, findStore, gotoStore, h, revealStore, tabDragPath
     function lineIndexAt(starts, at) {
       let low = 0
       let high = starts.length - 1
@@ -242,6 +242,8 @@
       // on every save/open, and re-rendering the whole editor for a status line was
       // pure waste.
       const find = useStore(findStore)
+      const goto = useStore(gotoStore)
+      const reveal = useStore(revealStore)
       const tab = state.tabs.find((item) => item.path === state.active) || null
       const textareaRef = React.useRef(null)
       const gutterRef = React.useRef(null)
@@ -573,6 +575,58 @@
         findStore.set({ index: (current + delta + total) % total })
       }
 
+      const replaceCurrentMatch = () => {
+        if (!tab || !isTextTab(tab) || !isWritable(tab) || !matches.length) return
+        const hit = matches[current]
+        if (!hit) return
+        const result = replaceLiteralAt(tab.text, hit, find.replacement || '')
+        if (!result.count) return
+        patchTab(tab.path, () => ({ text: result.text, mode: 'edit' }))
+        const remaining = findMatches(result.text, find.query, find.caseSensitive)
+        let next = 0
+        if (remaining.length) {
+          const after = remaining.findIndex((item) => item.start >= result.caret)
+          next = after >= 0 ? after : 0
+        }
+        findStore.set({ index: next, tick: (find.tick || 0) + 1 })
+        setMessage(t('msg.replacedOne'))
+      }
+
+      const replaceEveryMatch = () => {
+        if (!tab || !isTextTab(tab) || !isWritable(tab) || !find.query) return
+        const result = replaceAllLiteral(tab.text, find.query, find.caseSensitive, find.replacement || '')
+        if (!result.count) {
+          setMessage(t('msg.replaceNone'))
+          return
+        }
+        patchTab(tab.path, () => ({ text: result.text, mode: 'edit' }))
+        findStore.set({ index: 0, tick: (find.tick || 0) + 1 })
+        setMessage(t('msg.replacedAll', { count: result.count }))
+      }
+
+      const submitGoto = () => {
+        if (!tab || !isTextTab(tab)) {
+          gotoStore.set({ open: false, value: '' })
+          return
+        }
+        const docNow = buildDocument(tab)
+        const target = parseGotoSpec(goto.value, Math.max(1, docNow.lineCount))
+        if (!target) {
+          setMessage(t('msg.gotoInvalid'))
+          return
+        }
+        gotoStore.set({ open: false, value: '' })
+        requestLineReveal(tab.path, target.line, target.col)
+      }
+
+      const closeFind = () => {
+        findStore.set({ open: false })
+        // Returning focus to the editor is done explicitly on close. The match
+        // reveal effect deliberately never focuses the textarea: doing that when
+        // the query changed stole focus from the find box after the first letter.
+        if (textareaRef.current) textareaRef.current.focus()
+      }
+
       // Reveal the current hit inside the textarea (edit mode).
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit' || !matches.length) return
@@ -580,7 +634,6 @@
         if (!node) return
         const hit = matches[current]
         if (!hit) return
-        node.focus()
         node.setSelectionRange(hit.start, hit.end)
         // Non-plain documents already carry their line starts: binary search instead
         // of allocating and splitting the whole prefix on every hit navigation.
@@ -598,7 +651,29 @@
         const target = Math.max(0, lineIndex * 20 - Math.round(node.clientHeight / 2))
         node.scrollTop = target
         syncScrollLayers(node)
-      }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
+      }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length, find.tick])
+
+      // Shared by Ctrl+G and clickable terminal paths: select the requested
+      // position once the target tab (and its textarea) is mounted.
+      React.useEffect(() => {
+        if (!reveal || !reveal.path || !tab || tab.path !== reveal.path || tab.mode !== 'edit') return
+        const node = textareaRef.current
+        if (!node) return
+        const docNow = buildDocument(tab)
+        const line = Math.min(Math.max(1, Math.floor(Number(reveal.line) || 1)), Math.max(1, docNow.lineCount))
+        const offset = lineColumnToOffset(tab.text, line, reveal.col)
+        node.focus()
+        try {
+          node.setSelectionRange(offset, offset)
+        } catch {
+          /* some inputs refuse a selection */
+        }
+        const target = Math.max(0, (line - 1) * EDITOR_LINE_H - Math.round(node.clientHeight / 2 - EDITOR_LINE_H / 2))
+        node.scrollTop = target
+        syncScrollLayers(node)
+        updateCaret(node, tab)
+        revealStore.set({ path: null })
+      }, [reveal.nonce, reveal.path, tab && tab.path, tab && tab.mode, tab && tab.text])
 
       // Hits are bucketed per line once, instead of being filtered for every
       // rendered line: 2000 hits across 20000 lines used to mean 40 million
@@ -975,6 +1050,7 @@
         }
       }, [editing, plainMode, winKey, totalWindowLines])
 
+      const canReplace = Boolean(tab && isTextTab(tab) && isWritable(tab) && find.query)
       const findBar =
         find.open && isTextTab(tab)
           ? h(
@@ -995,7 +1071,7 @@
                   } else if (event.key === 'Escape') {
                     event.preventDefault()
                     event.stopPropagation()
-                    findStore.set({ open: false })
+                    closeFind()
                   }
                 },
               }),
@@ -1024,14 +1100,125 @@
                 'button',
                 {
                   type: 'button',
+                  className: 'dide-find-toggle' + (find.replaceOpen ? ' is-on' : ''),
+                  title: t('find.toggleReplace'),
+                  'aria-pressed': find.replaceOpen ? 'true' : 'false',
+                  onClick: () => {
+                    const next = !find.replaceOpen
+                    findStore.set({ replaceOpen: next })
+                    if (next) {
+                      window.requestAnimationFrame(() => {
+                        const input = document.querySelector('.dide-replace .dide-find-input')
+                        if (input && typeof input.focus === 'function') input.focus()
+                      })
+                    }
+                  },
+                },
+                t('find.replace'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
                   className: 'dide-icon-btn',
                   title: t('find.close'),
-                  onClick: () => findStore.set({ open: false }),
+                  onClick: closeFind,
                 },
                 h(Icon, { name: 'close' }),
               ),
             )
           : null
+
+      const replaceRow =
+        find.open && find.replaceOpen && isTextTab(tab)
+          ? h(
+              'div',
+              { className: 'dide-find dide-replace' },
+              h('input', {
+                className: 'dide-find-input',
+                placeholder: t('find.replacePlaceholder'),
+                value: find.replacement || '',
+                disabled: !canReplace,
+                onChange: (event) => findStore.set({ replacement: event.target.value }),
+                onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    replaceCurrentMatch()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    closeFind()
+                  }
+                },
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-find-btn',
+                  disabled: !canReplace || !matches.length,
+                  onClick: replaceCurrentMatch,
+                },
+                t('find.replace'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-find-btn',
+                  disabled: !canReplace || !matches.length,
+                  onClick: replaceEveryMatch,
+                },
+                t('find.replaceAll'),
+              ),
+            )
+          : null
+
+      const gotoBar =
+        goto.open && isTextTab(tab)
+          ? h(
+              'div',
+              { className: 'dide-find dide-goto' },
+              h(Icon, { name: 'goto' }),
+              h('input', {
+                className: 'dide-find-input dide-goto-input',
+                autoFocus: true,
+                spellCheck: false,
+                placeholder: t('goto.placeholder'),
+                value: goto.value,
+                onChange: (event) => gotoStore.set({ value: event.target.value }),
+                onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    submitGoto()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    gotoStore.set({ open: false, value: '' })
+                    if (textareaRef.current) textareaRef.current.focus()
+                  }
+                },
+              }),
+              h('button', { type: 'button', className: 'dide-find-btn', onClick: submitGoto }, t('goto.go')),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-icon-btn',
+                  title: t('common.cancel'),
+                  onClick: () => {
+                    gotoStore.set({ open: false, value: '' })
+                    if (textareaRef.current) textareaRef.current.focus()
+                  },
+                },
+                h(Icon, { name: 'close' }),
+              ),
+            )
+          : null
+
+      const toolBars = findBar || replaceRow || gotoBar ? h('div', { className: 'dide-find-wrap' }, gotoBar, findBar, replaceRow) : null
 
       return h(
         'div',
@@ -1142,9 +1329,33 @@
                   h(Icon, { name: 'save' }),
                 )
               : null,
+            tab && isTextTab(tab) && isWritable(tab) && isDirty(tab)
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn',
+                    title: t('tab.revert'),
+                    onClick: () => void revertTab(tab.path),
+                  },
+                  h(Icon, { name: 'revert' }),
+                )
+              : null,
+            state.tabs.some((item) => isDirty(item) && isTextTab(item) && isWritable(item))
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn',
+                    title: t('tab.saveAll'),
+                    onClick: () => void saveAllTabs(),
+                  },
+                  h(Icon, { name: 'saveAll' }),
+                )
+              : null,
           ),
         ),
-        findBar,
+        toolBars,
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
         tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
         tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,

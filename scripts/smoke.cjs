@@ -152,7 +152,7 @@ const terminalWiring = [
   ['sends input', /postTo\('pty-input'/.test(code) || /send\('pty-input'/.test(code)],
   ['sends resizes', /send\('pty-resize'/.test(code)],
   ['closes the pty', /postTo\('pty-close'/.test(code)],
-  ['reads output after an offset', /get\('pty-read', \{ id, offset \}\)/.test(code)],
+  ['reads output after an offset with a bounded long-poll', /get\('pty-read', \{ id, offset, wait \}\)/.test(code)],
 ]
 const wiringWrong = terminalWiring.filter((row) => !row[1])
 console.log('term wiring    =', terminalWiring.length, wiringWrong.length ? 'FAILED' : 'ok')

@@ -1,5 +1,5 @@
 // @section 06-editor
-// @needs editorStore, post, uiStore
+// @needs editorStore, post, revealStore, uiStore
     /* ---------------------------------------------------------------- editor */
 
     function activeTab() {
@@ -388,14 +388,36 @@
           // eye button switching to the source.
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
+        // A dirty buffer backed up before a crash or reload wins over the disk
+        // copy, but stays dirty (text !== saved). If the disk changed meanwhile,
+        // reuse the existing stale banner so saving cannot silently clobber it.
+        const root = uiStore.get().root || ''
+        const draft = readDraft(root, path)
+        let draftRestored = false
+        if (draft && isWritable(tab) && draft.text !== data.text) {
+          tab.text = draft.text
+          draftRestored = true
+          if (draft.version && draft.version !== data.version) tab.stale = true
+        }
+        if (draft && !draftRestored) removeDraft(root, path)
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
         // The encoding notice belongs to the banner and the status bar; a toast
         // here only repeated it in the error colour.
-        setMessage(
-          data.truncated
-            ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-            : '',
-        )
+        if (draftRestored) {
+          let when = ''
+          try {
+            when = new Date(draft.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          } catch {
+            when = ''
+          }
+          setMessage(t('msg.draftRestored', { name: nameOf(path), time: when }))
+        } else {
+          setMessage(
+            data.truncated
+              ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
+              : '',
+          )
+        }
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
       }
@@ -404,6 +426,7 @@
     function closeTab(path) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
       if (isDirty(tab) && !window.confirm(t('dialog.closeDirty', { name: tab.name }))) return
+      if (tab) discardTabDrafts([tab])
       editorStore.set((s) => {
         const tabs = s.tabs.filter((item) => item.path !== path)
         const active = s.active === path ? (tabs.length ? tabs[tabs.length - 1].path : null) : s.active
@@ -429,12 +452,14 @@
     function closeOtherTabs(keepPath) {
       const dirty = editorStore.get().tabs.filter((tab) => tab.path !== keepPath && isDirty(tab))
       if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      discardTabDrafts(editorStore.get().tabs.filter((tab) => tab.path !== keepPath))
       editorStore.set((state) => ({ tabs: state.tabs.filter((tab) => tab.path === keepPath), active: keepPath }))
     }
 
     function closeAllTabs() {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
       if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      discardTabDrafts(editorStore.get().tabs)
       editorStore.set({ tabs: [], active: null })
     }
 
@@ -444,47 +469,111 @@
       }))
     }
 
-    async function saveTab(path) {
+    async function saveTab(path, quiet) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
-      if (!tab) return
+      if (!tab) return false
       // An image or binary tab has no editable body; writing it back would
       // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
       if (tab.kind !== 'text' && tab.kind !== 'markdown') {
-        setMessage(t('msg.saveNotText', { name: tab.name }))
-        return
+        if (!quiet) setMessage(t('msg.saveNotText', { name: tab.name }))
+        return false
       }
       // A truncated tab only holds the head of the file; saving it would delete
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
-        setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
-        return
+        if (!quiet) setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
+        return false
       }
       // A GBK/UTF-16 file was decoded for display; writing UTF-8 back would
       // change the file's encoding behind the user's back.
       if (tab.encoding && tab.encoding !== 'utf-8') {
-        setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
-        return
+        if (!quiet) setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
+        return false
       }
       // The Host caps the request body at 9MB. JSON escaping can push an 8MB
       // file past that, and the user would only see an opaque "body too large"
       // after the save silently did nothing.
       if (JSON.stringify(tab.text).length > 9 * 1024 * 1024 - 4096) {
-        setMessage(t('msg.saveTooLarge', { name: tab.name }))
-        return
+        if (!quiet) setMessage(t('msg.saveTooLarge', { name: tab.name }))
+        return false
       }
+      const savingText = tab.text
       uiStore.set({ busy: true })
       try {
-        const data = await post({ path, text: tab.text, version: tab.version })
-        patchTab(path, (item) => ({ saved: item.text, version: data.version }))
-        setMessage(t('msg.saved', { name: tab.name }))
+        const data = await post({ path, text: savingText, version: tab.version })
+        // Only the exact text that was sent counts as saved. Typing during the
+        // request must leave the tab dirty instead of marking newer edits clean.
+        patchTab(path, (item) =>
+          item.text === savingText ? { saved: savingText, version: data.version, stale: false } : { version: data.version },
+        )
+        const now = editorStore.get().tabs.find((item) => item.path === path)
+        if (!isDirty(now)) removeDraft(uiStore.get().root || '', path)
+        if (!quiet) setMessage(t('msg.saved', { name: tab.name }))
+        return true
       } catch (error) {
         if (error.status === 409) {
           patchTab(path, () => ({ version: null }))
-          setMessage(t('msg.staleWarn', { name: tab.name }))
+          if (!quiet) setMessage(t('msg.staleWarn', { name: tab.name }))
         } else {
-          setMessage(t('msg.saveFailed', { error: error.message }))
+          if (!quiet) setMessage(t('msg.saveFailed', { error: error.message }))
         }
+        return false
       } finally {
         uiStore.set({ busy: false })
       }
+    }
+
+    async function saveAllTabs() {
+      const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
+      if (!dirty.length) {
+        setMessage(t('msg.noDirty'))
+        return { saved: 0, failed: 0 }
+      }
+      uiStore.set({ busy: true })
+      let saved = 0
+      let failed = 0
+      for (const tab of dirty) {
+        if (!isTextTab(tab) || !isWritable(tab)) {
+          failed += 1
+          continue
+        }
+        if (await saveTab(tab.path, true)) saved += 1
+        else failed += 1
+      }
+      uiStore.set({ busy: false })
+      setMessage(failed ? t('msg.saveAllPartial', { saved, failed }) : t('msg.saveAllDone', { saved }))
+      return { saved, failed }
+    }
+
+    // Discard only this tab's in-memory edits. If the disk moved underneath a
+    // dirty tab, prefer the real disk copy over the stale pre-edit baseline.
+    async function revertTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab || !isDirty(tab)) return false
+      if (!window.confirm(t('dialog.revertDirty', { name: tab.name }))) return false
+      const root = uiStore.get().root || ''
+      if (tab.stale) {
+        await reloadTab(path)
+        const now = editorStore.get().tabs.find((item) => item.path === path)
+        if (!isDirty(now)) removeDraft(root, path)
+        return true
+      }
+      patchTab(path, () => ({ text: tab.saved, stale: false }))
+      removeDraft(root, path)
+      setMessage(t('msg.reverted', { name: tab.name }))
+      return true
+    }
+
+    function requestLineReveal(path, line, col) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab || !isTextTab(tab)) return false
+      if (editorStore.get().active !== path) editorStore.set({ active: path })
+      if (tab.mode !== 'edit') patchTab(path, () => ({ mode: 'edit' }))
+      revealStore.set({
+        path,
+        line: Math.max(1, Math.floor(Number(line) || 1)),
+        col: Math.max(1, Math.floor(Number(col) || 1)),
+        nonce: (revealStore.get().nonce || 0) + 1,
+      })
+      return true
     }

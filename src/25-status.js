@@ -1,5 +1,5 @@
 // @section 25-status
-// @needs caretStore, editorStore, h, revStore, uiStore, undoStore
+// @needs caretStore, draftStore, editorStore, h, revStore, uiStore, undoStore
     const LANG_NAMES = {
       js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', jsx: 'JavaScript',
       ts: 'TypeScript', tsx: 'TypeScript', json: 'JSON', md: 'Markdown',
@@ -196,8 +196,10 @@
       const caret = useStore(caretStore)
       const build = useStore(revStore)
       const undo = useStore(undoStore)
+      const draft = useStore(draftStore, (s) => (s.error ? 'error' : s.savedAt ? 'saved' : ''))
       const tab = editor.tabs.find((item) => item.path === editor.active) || null
       const text = tab ? tab.text || '' : ''
+      const anyDirty = editor.tabs.some((item) => isDirty(item))
       // Only a text tab has a caret and a character count; a document tab
       // reports what it is and how big it is instead of "共 0 行".
       const info = !tab
@@ -214,6 +216,7 @@
                 langName(tab.path),
                 String(tab.encoding || 'utf-8').toUpperCase(),
                 t('status.indent'),
+                draft === 'saved' && anyDirty ? t('status.draftSaved') : '',
                 build.rev ? 'rev ' + build.rev : '',
               ].filter(Boolean),
             }
@@ -240,6 +243,7 @@
             tab.stale ? { text: t('tab.stale'), kind: 'warn' } : null,
             tab.truncated ? { text: t('tab.readOnly'), kind: 'error' } : null,
             tab.mode === 'preview' ? { text: t('tab.preview'), kind: 'muted' } : null,
+            draft === 'error' ? { text: t('tab.draftFailed'), kind: 'error' } : null,
           ].filter(Boolean)
         : []
       const left = info.left

@@ -14,7 +14,10 @@
       const shortcuts = [
         ['Ctrl+Shift+I', t('keys.toggle')],
         ['Ctrl+S', t('keys.save')],
+        ['Ctrl+Alt+S', t('keys.saveAll')],
         ['Ctrl+F', t('keys.find')],
+        ['Ctrl+H', t('keys.replace')],
+        ['Ctrl+G', t('keys.goto')],
         ['Ctrl+J', t('keys.terminal')],
         ['Ctrl+Alt+R', t('keys.reload')],
         ['Tab', t('keys.tab')],

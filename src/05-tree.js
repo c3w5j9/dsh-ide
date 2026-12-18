@@ -107,9 +107,10 @@
 
     // Reloads the tree while keeping the folders that were open. `keepExpanded`
     // overrides the remembered set (used when restoring a reloaded session).
-    async function refreshTree(keepExpanded) {
+    async function refreshTree(keepExpanded, options) {
       const root = uiStore.get().root
       if (!root) return
+      const silent = Boolean(options && options.silent)
       const base = keepExpanded && typeof keepExpanded === 'object' ? keepExpanded : treeStore.get().expanded
       const expanded = { ...base, [root]: true }
       treeGeneration += 1
@@ -118,7 +119,9 @@
         if (request.controller) request.controller.abort()
       }
       dirRequests.clear()
-      treeStore.set({ entries: {}, loading: {}, expanded })
+      // A silent revalidation keeps the existing rows on screen until fresh
+      // listings replace them; only an explicit/root-changing load clears first.
+      treeStore.set(silent ? { expanded } : { entries: {}, loading: {}, expanded })
       await loadDir(root, true)
       if (generation !== treeGeneration) return
       const extra = Object.keys(expanded).filter((dir) => dir !== root)

@@ -30,9 +30,15 @@
     "bytes": 2777
   },
   {
+    "name": "05b-drafts"
+  },
+  {
     "name": "06-editor",
     "lines": 387,
     "bytes": 15277
+  },
+  {
+    "name": "06a-edit-tools"
   },
   {
     "name": "07-search",

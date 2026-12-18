@@ -94,8 +94,22 @@
     // click instead of landing on an empty draft.
     const wsStore = createStore({ open: false, items: [], expanded: {} })
 
-    // In-file search (Ctrl+F inside the IDE).
-    const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
+    // In-file search & replace (Ctrl+F / Ctrl+H inside the IDE).
+    const findStore = createStore({
+      open: false,
+      query: '',
+      index: 0,
+      caseSensitive: false,
+      replacement: '',
+      replaceOpen: false,
+      tick: 0,
+    })
+    // Ctrl+G inline prompt and the cross-component "reveal this line" request
+    // used by go-to-line and clickable terminal paths.
+    const gotoStore = createStore({ open: false, value: '' })
+    const revealStore = createStore({ path: null, line: 1, col: 1, nonce: 0 })
+    // Last draft-backup outcome, summarised for the status bar.
+    const draftStore = createStore({ savedAt: 0, error: '' })
     const caretStore = createStore({ line: 1, col: 1, sel: 0 })
     // Last reversible deletion. The payload lives in the workspace trash on the
     // Host side; this only remembers which entry the user can still put back.

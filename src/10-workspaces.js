@@ -85,6 +85,7 @@
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
@@ -104,6 +105,7 @@
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
@@ -132,6 +134,7 @@
         return
       }
       closePicker()
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })

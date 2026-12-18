@@ -45,7 +45,7 @@
         // The conversation is meant to sit at the newest message on both sides of
         // the switch. Reparenting resets the scroller, so the bottom is re-applied
         // a few times to survive the layout passes that follow a mount.
-        const scrollToBottom = (node) => {
+        const scrollToBottom = (node, deferFirst) => {
           const apply = () => {
             if (!node || !node.isConnected) return
             // Never touch the composer's own draft scroller.
@@ -73,7 +73,10 @@
             if (!node.querySelectorAll) return
             for (const el of node.querySelectorAll('*')) scrollOne(el)
           }
-          apply()
+          // Attaching in the entry effect used to force a full layout read here
+          // before the first IDE frame could paint. The first pass is deferred to
+          // rAF; detaching on exit keeps its immediate pass.
+          if (!deferFirst) apply()
           if (stopped) return
           const frame = window.requestAnimationFrame(() => {
             frames.delete(frame)
@@ -124,7 +127,7 @@
           node.setAttribute('data-dsh-ide-moved', target.key)
           slot.appendChild(node)
           moved.set(target.key, { node, placeholder })
-          scrollToBottom(node)
+          scrollToBottom(node, true)
           if (DEBUG) report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }

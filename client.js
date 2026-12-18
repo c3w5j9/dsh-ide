@@ -85,15 +85,24 @@ window.__ModuleLoader__.load({
         'tab.toEdit': '切换到编辑',
         'tab.find': '文件内查找 (Ctrl+F)',
         'tab.save': '保存 (Ctrl+S)',
+        'tab.saveAll': '全部保存 (Ctrl+Alt+S)',
+        'tab.revert': '还原到已保存版本',
         'tab.dirty': '未保存',
         'tab.stale': '磁盘已变',
         'tab.readOnly': '只读',
         'tab.preview': '预览',
+        'tab.draftFailed': '草稿未备份',
         'tab.noFile': '未打开文件',
         'find.placeholder': '在文件内查找（Enter 下一个，Shift+Enter 上一个）',
         'find.prev': '上一个 (Shift+Enter)',
         'find.next': '下一个 (Enter)',
         'find.close': '关闭查找 (Esc)',
+        'find.toggleReplace': '查找与替换 (Ctrl+H)',
+        'find.replacePlaceholder': '替换为…（Enter 替换并找下一个）',
+        'find.replace': '替换',
+        'find.replaceAll': '全部替换',
+        'goto.placeholder': '跳到行[:列]，例如 120 或 120:8',
+        'goto.go': '跳转',
         'image.zoomOut': '缩小 (滚轮)',
         'image.zoomIn': '放大 (滚轮)',
         'image.fitHint': '适应窗口 (双击图片)',
@@ -122,6 +131,7 @@ window.__ModuleLoader__.load({
         'status.indent': '空格: 2',
         'status.busy': '处理中…',
         'status.plain': '纯文本',
+        'status.draftSaved': '草稿已备份',
         'welcome.pickFolder': '用顶栏选择一个文件夹',
         'welcome.emptyFolder': '这个文件夹还是空的。右侧输入第一条消息就会在这个目录里开始工作，也可以点上面的按钮换一个文件夹。',
         'welcome.pickFile': '从左侧选一个文件开始编辑，或者用下面的入口快速开始。',
@@ -134,6 +144,9 @@ window.__ModuleLoader__.load({
         'keys.toggle': '开关 IDE',
         'keys.save': '保存当前标签',
         'keys.find': '文件内查找',
+        'keys.replace': '文件内查找替换',
+        'keys.goto': '跳转到行:列',
+        'keys.saveAll': '保存全部改动',
         'keys.reload': '重载客户端',
         'keys.tab': '两格缩进',
         'keys.terminal': '开关编辑器下面的终端',
@@ -176,6 +189,9 @@ window.__ModuleLoader__.load({
         'dialog.closeDirty': '{name} 有未保存的改动，仍要关闭吗？',
         'dialog.closeTabsDirty': '{count} 个标签有未保存的修改，仍要关闭吗？',
         'dialog.exitDirty': '{count} 个文件有未保存的修改，仍要退出 IDE 吗？',
+        'dialog.reloadDirty': '{count} 个文件还有未保存的修改。草稿会自动备份，仍要重载吗？',
+        'dialog.reloadDraftFailed': '{count} 个草稿未能写入本地备份，重载后会丢失这些修改。仍要继续吗？',
+        'dialog.revertDirty': '放弃 {name} 中未保存的改动，还原到已保存版本？',
         'dialog.switchWorkspace': '切换工作区会关闭当前标签，未保存的改动会丢失。继续？',
         'dialog.switchSession': '切换会话会关闭当前标签，未保存的改动会丢失。继续？',
         'dialog.switchFolder': '切换目录会关闭当前标签，未保存的改动会丢失。继续？',
@@ -186,6 +202,15 @@ window.__ModuleLoader__.load({
         'dialog.remove': '删除 {name}？会移到回收站，30 秒内可撤销。',
         'msg.opening': '打开 {name} …',
         'msg.saved': '已保存 {name}',
+        'msg.draftRestored': '已从草稿恢复 {name} 的未保存修改（备份于 {time}）',
+        'msg.noDirty': '没有未保存的改动',
+        'msg.saveAllDone': '已保存 {saved} 个文件',
+        'msg.saveAllPartial': '已保存 {saved} 个文件，{failed} 个失败',
+        'msg.reverted': '已将 {name} 还原到已保存版本',
+        'msg.replacedOne': '已替换 1 处',
+        'msg.replacedAll': '已替换 {count} 处',
+        'msg.replaceNone': '没有可替换的匹配项',
+        'msg.gotoInvalid': '行号格式无效，请输入“行”或“行:列”',
         'msg.truncated': '文件较大，仅读取了前 {loaded}MB（共 {total}MB）',
         'msg.binaryHidden': '二进制文件不可见：{name}',
         'msg.legacyDoc': '{name} 是旧版二进制格式，无法预览（仅 .docx 可预览）',
@@ -282,15 +307,24 @@ window.__ModuleLoader__.load({
         'tab.toEdit': 'Switch to editing',
         'tab.find': 'Find in file (Ctrl+F)',
         'tab.save': 'Save (Ctrl+S)',
+        'tab.saveAll': 'Save all (Ctrl+Alt+S)',
+        'tab.revert': 'Revert to saved',
         'tab.dirty': 'Unsaved',
         'tab.stale': 'Changed on disk',
         'tab.readOnly': 'Read only',
         'tab.preview': 'Preview',
+        'tab.draftFailed': 'Draft not backed up',
         'tab.noFile': 'No file open',
         'find.placeholder': 'Find in file (Enter next, Shift+Enter previous)',
         'find.prev': 'Previous (Shift+Enter)',
         'find.next': 'Next (Enter)',
         'find.close': 'Close find (Esc)',
+        'find.toggleReplace': 'Find and replace (Ctrl+H)',
+        'find.replacePlaceholder': 'Replace with… (Enter replaces and finds next)',
+        'find.replace': 'Replace',
+        'find.replaceAll': 'Replace all',
+        'goto.placeholder': 'Go to line[:column], e.g. 120 or 120:8',
+        'goto.go': 'Go',
         'image.zoomOut': 'Zoom out (wheel)',
         'image.zoomIn': 'Zoom in (wheel)',
         'image.fitHint': 'Fit to window (double-click)',
@@ -319,6 +353,7 @@ window.__ModuleLoader__.load({
         'status.indent': 'Spaces: 2',
         'status.busy': 'Working…',
         'status.plain': 'Plain text',
+        'status.draftSaved': 'Draft backed up',
         'welcome.pickFolder': 'Pick a folder in the top bar',
         'welcome.emptyFolder': 'This folder is empty. Send the first message on the right to start working here, or pick another folder above.',
         'welcome.pickFile': 'Pick a file on the left, or start from one of the entries below.',
@@ -331,6 +366,9 @@ window.__ModuleLoader__.load({
         'keys.toggle': 'Toggle IDE',
         'keys.save': 'Save current tab',
         'keys.find': 'Find in file',
+        'keys.replace': 'Find and replace in file',
+        'keys.goto': 'Go to line:column',
+        'keys.saveAll': 'Save all changes',
         'keys.reload': 'Reload client',
         'keys.tab': 'Two-space indent',
         'keys.terminal': 'Toggle the terminal under the editor',
@@ -372,6 +410,9 @@ window.__ModuleLoader__.load({
         'dialog.closeDirty': '{name} has unsaved changes. Close it anyway?',
         'dialog.closeTabsDirty': '{count} tabs have unsaved changes. Close them anyway?',
         'dialog.exitDirty': '{count} files have unsaved changes. Leave the IDE anyway?',
+        'dialog.reloadDirty': '{count} files have unsaved changes. Drafts are backed up automatically; reload anyway?',
+        'dialog.reloadDraftFailed': '{count} draft(s) could not be written to local storage; reloading will lose those edits. Continue anyway?',
+        'dialog.revertDirty': 'Discard the unsaved changes in {name} and revert to the saved version?',
         'dialog.switchWorkspace': 'Switching workspaces closes the current tabs and discards unsaved changes. Continue?',
         'dialog.switchSession': 'Switching sessions closes the current tabs and discards unsaved changes. Continue?',
         'dialog.switchFolder': 'Switching folders closes the current tabs and discards unsaved changes. Continue?',
@@ -382,6 +423,15 @@ window.__ModuleLoader__.load({
         'dialog.remove': 'Delete {name}? It moves to the trash and stays undoable for 30 seconds.',
         'msg.opening': 'Opening {name} …',
         'msg.saved': 'Saved {name}',
+        'msg.draftRestored': 'Restored unsaved changes in {name} from a draft (backed up at {time})',
+        'msg.noDirty': 'Nothing to save',
+        'msg.saveAllDone': 'Saved {saved} file(s)',
+        'msg.saveAllPartial': 'Saved {saved} file(s), {failed} failed',
+        'msg.reverted': 'Reverted {name} to the saved version',
+        'msg.replacedOne': 'Replaced 1 match',
+        'msg.replacedAll': 'Replaced {count} matches',
+        'msg.replaceNone': 'No matches to replace',
+        'msg.gotoInvalid': 'Invalid line number; use "line" or "line:column"',
         'msg.truncated': 'Large file: only the first {loaded}MB of {total}MB was read',
         'msg.binaryHidden': 'Cannot show binary file: {name}',
         'msg.legacyDoc': '{name} uses the old binary format and cannot be previewed (only .docx)',
@@ -587,8 +637,22 @@ window.__ModuleLoader__.load({
     // click instead of landing on an empty draft.
     const wsStore = createStore({ open: false, items: [], expanded: {} })
 
-    // In-file search (Ctrl+F inside the IDE).
-    const findStore = createStore({ open: false, query: '', index: 0, caseSensitive: false })
+    // In-file search & replace (Ctrl+F / Ctrl+H inside the IDE).
+    const findStore = createStore({
+      open: false,
+      query: '',
+      index: 0,
+      caseSensitive: false,
+      replacement: '',
+      replaceOpen: false,
+      tick: 0,
+    })
+    // Ctrl+G inline prompt and the cross-component "reveal this line" request
+    // used by go-to-line and clickable terminal paths.
+    const gotoStore = createStore({ open: false, value: '' })
+    const revealStore = createStore({ path: null, line: 1, col: 1, nonce: 0 })
+    // Last draft-backup outcome, summarised for the status bar.
+    const draftStore = createStore({ savedAt: 0, error: '' })
     const caretStore = createStore({ line: 1, col: 1, sel: 0 })
     // Last reversible deletion. The payload lives in the workspace trash on the
     // Host side; this only remembers which entry the user can still put back.
@@ -646,6 +710,16 @@ window.__ModuleLoader__.load({
       return { left: left, right: right }
     }
 
+    // Run non-critical startup work only after the browser has painted and has
+    // idle time. The timeout keeps it bounded when the page stays busy.
+    function scheduleIdleTask(task, timeout) {
+      if (typeof window === 'undefined') return 0
+      if (typeof window.requestIdleCallback === 'function') {
+        return window.requestIdleCallback(() => task(), { timeout: timeout || 300 })
+      }
+      return window.setTimeout(task, 32)
+    }
+
     function persistLayout() {
       try {
         const ui = uiStore.get()
@@ -670,6 +744,7 @@ window.__ModuleLoader__.load({
     // The lowercase copy is only needed until the document text changes. A
     // query edit used to copy the entire file again (5-7 ms on a 1.7 MB tab)
     // even though the haystack was identical.
+    // >>> testable:find-replace
     let findLowerCache = { text: null, lower: '' }
     function lowerForFind(text) {
       if (findLowerCache.text === text) return findLowerCache.lower
@@ -678,13 +753,14 @@ window.__ModuleLoader__.load({
       return lower
     }
 
-    function findMatches(text, query, caseSensitive) {
+    function findMatches(text, query, caseSensitive, limit) {
       if (!query) return []
       const haystack = caseSensitive ? text : lowerForFind(text)
       const needle = caseSensitive ? query : query.toLowerCase()
       const hits = []
       let from = 0
-      while (hits.length < 2000) {
+      const cap = limit === undefined ? 2000 : limit
+      while (hits.length < cap) {
         const at = haystack.indexOf(needle, from)
         if (at < 0) break
         hits.push({ start: at, end: at + needle.length })
@@ -692,6 +768,42 @@ window.__ModuleLoader__.load({
       }
       return hits
     }
+
+    function replaceLiteralAt(text, hit, replacement) {
+      const insert = String(replacement === undefined || replacement === null ? '' : replacement)
+      if (!hit || !Number.isInteger(hit.start) || !Number.isInteger(hit.end)) return { text, count: 0, caret: 0 }
+      if (hit.start < 0 || hit.end < hit.start || hit.end > text.length) return { text, count: 0, caret: 0 }
+      return {
+        text: text.slice(0, hit.start) + insert + text.slice(hit.end),
+        count: 1,
+        caret: hit.start + insert.length,
+      }
+    }
+
+    function replaceAllLiteral(text, query, caseSensitive, replacement) {
+      if (!query) return { text, count: 0, caret: 0 }
+      // Stream through the haystack instead of materialising every hit: a 2 MB
+      // file where every character matches must not allocate millions of objects.
+      const haystack = caseSensitive ? text : lowerForFind(text)
+      const needle = caseSensitive ? query : query.toLowerCase()
+      const insert = String(replacement === undefined || replacement === null ? '' : replacement)
+      const parts = []
+      let cursor = 0
+      let from = 0
+      let count = 0
+      while (true) {
+        const at = haystack.indexOf(needle, from)
+        if (at < 0) break
+        parts.push(text.slice(cursor, at), insert)
+        cursor = at + needle.length
+        from = at + Math.max(needle.length, 1)
+        count += 1
+      }
+      if (!count) return { text, count: 0, caret: 0 }
+      parts.push(text.slice(cursor))
+      return { text: parts.join(''), count, caret: 0 }
+    }
+    // <<< testable:find-replace
 
     if (typeof window !== 'undefined') {
       restoreLayout()
@@ -884,9 +996,10 @@ window.__ModuleLoader__.load({
 
     // Reloads the tree while keeping the folders that were open. `keepExpanded`
     // overrides the remembered set (used when restoring a reloaded session).
-    async function refreshTree(keepExpanded) {
+    async function refreshTree(keepExpanded, options) {
       const root = uiStore.get().root
       if (!root) return
+      const silent = Boolean(options && options.silent)
       const base = keepExpanded && typeof keepExpanded === 'object' ? keepExpanded : treeStore.get().expanded
       const expanded = { ...base, [root]: true }
       treeGeneration += 1
@@ -895,12 +1008,201 @@ window.__ModuleLoader__.load({
         if (request.controller) request.controller.abort()
       }
       dirRequests.clear()
-      treeStore.set({ entries: {}, loading: {}, expanded })
+      // A silent revalidation keeps the existing rows on screen until fresh
+      // listings replace them; only an explicit/root-changing load clears first.
+      treeStore.set(silent ? { expanded } : { entries: {}, loading: {}, expanded })
       await loadDir(root, true)
       if (generation !== treeGeneration) return
       const extra = Object.keys(expanded).filter((dir) => dir !== root)
       if (extra.length) await loadDirs(extra, true, DIR_LOAD_CONCURRENCY)
     }
+
+    /* ---------------------------------------------------------- unsaved drafts */
+
+    // >>> testable:drafts
+    // Unsaved text is mirrored to localStorage while a tab is dirty. The file on
+    // disk is never touched here: this is only the crash / accidental reload net.
+    const DRAFT_PREFIX = 'dsh-ide:draft:v1:'
+    const DRAFT_MAX_CHARS = 2 * 1024 * 1024
+    const DRAFT_TOTAL_CHARS = 4 * 1024 * 1024
+    const DRAFT_MAX_ITEMS = 30
+    const DRAFT_DEBOUNCE_MS = 450
+    let draftTimer = 0
+    // Set only after an explicit reload confirmation so beforeunload does not
+    // ask the same question a second time.
+    let dirtyUnloadAllowed = false
+
+    function draftStorage() {
+      try {
+        return window.localStorage
+      } catch {
+        return null
+      }
+    }
+
+    function draftKey(root, path) {
+      return DRAFT_PREFIX + encodeURIComponent(String(root || '') + '\n' + String(path || ''))
+    }
+
+    function readDraft(root, path) {
+      const storage = draftStorage()
+      if (!storage || !root || !path) return null
+      try {
+        const raw = storage.getItem(draftKey(root, path))
+        if (!raw) return null
+        const draft = JSON.parse(raw)
+        if (!draft || typeof draft !== 'object' || typeof draft.text !== 'string') return null
+        if (draft.root !== root || draft.path !== path) return null
+        return draft
+      } catch {
+        return null
+      }
+    }
+
+    function removeDraft(root, path) {
+      const storage = draftStorage()
+      if (!storage || !root || !path) return
+      try {
+        storage.removeItem(draftKey(root, path))
+      } catch {
+        /* storage can be unavailable in private mode */
+      }
+    }
+
+    function listDrafts(storage) {
+      const rows = []
+      if (!storage) return rows
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index)
+        if (!key || !key.startsWith(DRAFT_PREFIX)) continue
+        try {
+          const raw = storage.getItem(key) || ''
+          const value = JSON.parse(raw)
+          if (value && typeof value === 'object') rows.push({ key, raw, value })
+        } catch {
+          /* ignore a malformed entry, it will not match any workspace */
+        }
+      }
+      return rows
+    }
+
+    function pruneDrafts(storage, keepKey, incomingChars) {
+      const rows = listDrafts(storage).filter((row) => row.key !== keepKey)
+      let total = incomingChars
+      let count = rows.length + 1
+      for (const row of rows) total += row.raw.length
+      rows.sort((left, right) => (Number(left.value.at) || 0) - (Number(right.value.at) || 0))
+      for (const row of rows) {
+        if (total <= DRAFT_TOTAL_CHARS && count <= DRAFT_MAX_ITEMS) break
+        storage.removeItem(row.key)
+        total -= row.raw.length
+        count -= 1
+      }
+    }
+
+    function writeDraft(tab, root) {
+      if (!root || !tab || typeof tab.path !== 'string' || !tab.path) return false
+      if (typeof tab.text !== 'string' || !isDirty(tab) || !isTextTab(tab) || !isWritable(tab)) {
+        removeDraft(root, tab.path)
+        return true
+      }
+      if (tab.text.length > DRAFT_MAX_CHARS) {
+        // An older, shorter draft is stale now: never resurrect it as if it were
+        // the latest edit, just decline this backup.
+        removeDraft(root, tab.path)
+        return false
+      }
+      const payload = JSON.stringify({
+        root,
+        path: tab.path,
+        text: tab.text,
+        version: tab.version || '',
+        at: Date.now(),
+      })
+      if (payload.length > DRAFT_MAX_CHARS) {
+        removeDraft(root, tab.path)
+        return false
+      }
+      const storage = draftStorage()
+      if (!storage) return false
+      const key = draftKey(root, tab.path)
+      try {
+        pruneDrafts(storage, key, payload.length)
+        storage.setItem(key, payload)
+        return true
+      } catch {
+        try {
+          storage.removeItem(key)
+        } catch {
+          /* nothing else to do */
+        }
+        return false
+      }
+    }
+
+    function flushDraftBackups() {
+      if (draftTimer) {
+        window.clearTimeout(draftTimer)
+        draftTimer = 0
+      }
+      const root = uiStore.get().root || ''
+      const tabs = editorStore.get().tabs || []
+      if (!root) {
+        draftStore.set({ savedAt: 0, error: '' })
+        return { saved: 0, failed: 0 }
+      }
+      const keep = new Set()
+      let saved = 0
+      let failed = 0
+      for (const tab of tabs) {
+        if (!tab || !isDirty(tab) || !isTextTab(tab) || !isWritable(tab) || typeof tab.text !== 'string') continue
+        keep.add(draftKey(root, tab.path))
+        if (writeDraft(tab, root)) saved += 1
+        else failed += 1
+      }
+      const storage = draftStorage()
+      if (storage) {
+        for (const row of listDrafts(storage)) {
+          if (!row.value || row.value.root !== root || keep.has(row.key)) continue
+          try {
+            storage.removeItem(row.key)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      draftStore.set({ savedAt: saved ? Date.now() : 0, error: failed ? 'failed' : '' })
+      return { saved, failed }
+    }
+
+    function scheduleDraftBackup() {
+      if (draftTimer) window.clearTimeout(draftTimer)
+      draftTimer = window.setTimeout(() => {
+        draftTimer = 0
+        flushDraftBackups()
+      }, DRAFT_DEBOUNCE_MS)
+    }
+
+    function cancelDraftBackup() {
+      if (draftTimer) window.clearTimeout(draftTimer)
+      draftTimer = 0
+    }
+
+    function discardTabDrafts(tabs, root) {
+      const workspace = root || uiStore.get().root || ''
+      if (!workspace || !Array.isArray(tabs)) return
+      for (const tab of tabs) {
+        if (tab && typeof tab.path === 'string') removeDraft(workspace, tab.path)
+      }
+    }
+
+    function dirtyTabCount() {
+      const tabs = editorStore.get().tabs || []
+      let count = 0
+      for (const tab of tabs) if (isDirty(tab)) count += 1
+      return count
+    }
+    // <<< testable:drafts
 
     /* ---------------------------------------------------------------- editor */
 
@@ -1290,14 +1592,36 @@ window.__ModuleLoader__.load({
           // eye button switching to the source.
           mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
         }
+        // A dirty buffer backed up before a crash or reload wins over the disk
+        // copy, but stays dirty (text !== saved). If the disk changed meanwhile,
+        // reuse the existing stale banner so saving cannot silently clobber it.
+        const root = uiStore.get().root || ''
+        const draft = readDraft(root, path)
+        let draftRestored = false
+        if (draft && isWritable(tab) && draft.text !== data.text) {
+          tab.text = draft.text
+          draftRestored = true
+          if (draft.version && draft.version !== data.version) tab.stale = true
+        }
+        if (draft && !draftRestored) removeDraft(root, path)
         editorStore.set((s) => ({ tabs: [...s.tabs.filter((item) => item.path !== path), tab], active: path }))
         // The encoding notice belongs to the banner and the status bar; a toast
         // here only repeated it in the error colour.
-        setMessage(
-          data.truncated
-            ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-            : '',
-        )
+        if (draftRestored) {
+          let when = ''
+          try {
+            when = new Date(draft.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          } catch {
+            when = ''
+          }
+          setMessage(t('msg.draftRestored', { name: nameOf(path), time: when }))
+        } else {
+          setMessage(
+            data.truncated
+              ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
+              : '',
+          )
+        }
       } catch (error) {
         setMessage(t('msg.openFailed', { error: error.message }))
       }
@@ -1306,6 +1630,7 @@ window.__ModuleLoader__.load({
     function closeTab(path) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
       if (isDirty(tab) && !window.confirm(t('dialog.closeDirty', { name: tab.name }))) return
+      if (tab) discardTabDrafts([tab])
       editorStore.set((s) => {
         const tabs = s.tabs.filter((item) => item.path !== path)
         const active = s.active === path ? (tabs.length ? tabs[tabs.length - 1].path : null) : s.active
@@ -1331,12 +1656,14 @@ window.__ModuleLoader__.load({
     function closeOtherTabs(keepPath) {
       const dirty = editorStore.get().tabs.filter((tab) => tab.path !== keepPath && isDirty(tab))
       if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      discardTabDrafts(editorStore.get().tabs.filter((tab) => tab.path !== keepPath))
       editorStore.set((state) => ({ tabs: state.tabs.filter((tab) => tab.path === keepPath), active: keepPath }))
     }
 
     function closeAllTabs() {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
       if (dirty.length && !window.confirm(t('dialog.closeTabsDirty', { count: dirty.length }))) return
+      discardTabDrafts(editorStore.get().tabs)
       editorStore.set({ tabs: [], active: null })
     }
 
@@ -1346,50 +1673,354 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    async function saveTab(path) {
+    async function saveTab(path, quiet) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
-      if (!tab) return
+      if (!tab) return false
       // An image or binary tab has no editable body; writing it back would
       // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
       if (tab.kind !== 'text' && tab.kind !== 'markdown') {
-        setMessage(t('msg.saveNotText', { name: tab.name }))
-        return
+        if (!quiet) setMessage(t('msg.saveNotText', { name: tab.name }))
+        return false
       }
       // A truncated tab only holds the head of the file; saving it would delete
       // everything past MAX_READ_BYTES, so the write is refused outright.
       if (tab.truncated) {
-        setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
-        return
+        if (!quiet) setMessage(t('msg.truncatedLocked', { name: tab.name, loaded: (tab.loaded / 1048576).toFixed(1) }))
+        return false
       }
       // A GBK/UTF-16 file was decoded for display; writing UTF-8 back would
       // change the file's encoding behind the user's back.
       if (tab.encoding && tab.encoding !== 'utf-8') {
-        setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
-        return
+        if (!quiet) setMessage(t('msg.encodingReadOnly', { encoding: tab.encoding }))
+        return false
       }
       // The Host caps the request body at 9MB. JSON escaping can push an 8MB
       // file past that, and the user would only see an opaque "body too large"
       // after the save silently did nothing.
       if (JSON.stringify(tab.text).length > 9 * 1024 * 1024 - 4096) {
-        setMessage(t('msg.saveTooLarge', { name: tab.name }))
-        return
+        if (!quiet) setMessage(t('msg.saveTooLarge', { name: tab.name }))
+        return false
       }
+      const savingText = tab.text
       uiStore.set({ busy: true })
       try {
-        const data = await post({ path, text: tab.text, version: tab.version })
-        patchTab(path, (item) => ({ saved: item.text, version: data.version }))
-        setMessage(t('msg.saved', { name: tab.name }))
+        const data = await post({ path, text: savingText, version: tab.version })
+        // Only the exact text that was sent counts as saved. Typing during the
+        // request must leave the tab dirty instead of marking newer edits clean.
+        patchTab(path, (item) =>
+          item.text === savingText ? { saved: savingText, version: data.version, stale: false } : { version: data.version },
+        )
+        const now = editorStore.get().tabs.find((item) => item.path === path)
+        if (!isDirty(now)) removeDraft(uiStore.get().root || '', path)
+        if (!quiet) setMessage(t('msg.saved', { name: tab.name }))
+        return true
       } catch (error) {
         if (error.status === 409) {
           patchTab(path, () => ({ version: null }))
-          setMessage(t('msg.staleWarn', { name: tab.name }))
+          if (!quiet) setMessage(t('msg.staleWarn', { name: tab.name }))
         } else {
-          setMessage(t('msg.saveFailed', { error: error.message }))
+          if (!quiet) setMessage(t('msg.saveFailed', { error: error.message }))
         }
+        return false
       } finally {
         uiStore.set({ busy: false })
       }
     }
+
+    async function saveAllTabs() {
+      const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
+      if (!dirty.length) {
+        setMessage(t('msg.noDirty'))
+        return { saved: 0, failed: 0 }
+      }
+      uiStore.set({ busy: true })
+      let saved = 0
+      let failed = 0
+      for (const tab of dirty) {
+        if (!isTextTab(tab) || !isWritable(tab)) {
+          failed += 1
+          continue
+        }
+        if (await saveTab(tab.path, true)) saved += 1
+        else failed += 1
+      }
+      uiStore.set({ busy: false })
+      setMessage(failed ? t('msg.saveAllPartial', { saved, failed }) : t('msg.saveAllDone', { saved }))
+      return { saved, failed }
+    }
+
+    // Discard only this tab's in-memory edits. If the disk moved underneath a
+    // dirty tab, prefer the real disk copy over the stale pre-edit baseline.
+    async function revertTab(path) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab || !isDirty(tab)) return false
+      if (!window.confirm(t('dialog.revertDirty', { name: tab.name }))) return false
+      const root = uiStore.get().root || ''
+      if (tab.stale) {
+        await reloadTab(path)
+        const now = editorStore.get().tabs.find((item) => item.path === path)
+        if (!isDirty(now)) removeDraft(root, path)
+        return true
+      }
+      patchTab(path, () => ({ text: tab.saved, stale: false }))
+      removeDraft(root, path)
+      setMessage(t('msg.reverted', { name: tab.name }))
+      return true
+    }
+
+    function requestLineReveal(path, line, col) {
+      const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab || !isTextTab(tab)) return false
+      if (editorStore.get().active !== path) editorStore.set({ active: path })
+      if (tab.mode !== 'edit') patchTab(path, () => ({ mode: 'edit' }))
+      revealStore.set({
+        path,
+        line: Math.max(1, Math.floor(Number(line) || 1)),
+        col: Math.max(1, Math.floor(Number(col) || 1)),
+        nonce: (revealStore.get().nonce || 0) + 1,
+      })
+      return true
+    }
+
+    /* --------------------------------------------------- navigation & links */
+
+    // >>> testable:edit-tools
+    function parseGotoSpec(raw, maxLine) {
+      const value = String(raw === undefined || raw === null ? '' : raw).trim()
+      if (!value) return null
+      const match = /^:?(\d+)(?:\s*[:：,]\s*(\d+))?$/.exec(value)
+      if (!match) return null
+      const line = Number(match[1])
+      const col = match[2] === undefined ? 1 : Number(match[2])
+      if (!Number.isSafeInteger(line) || !Number.isSafeInteger(col) || line < 1 || col < 1) return null
+      const cap = Number.isFinite(maxLine) && maxLine > 0 ? Math.floor(maxLine) : line
+      return { line: Math.min(line, cap), col }
+    }
+
+    // Converts a 1-based line/column to a textarea selection offset. The column
+    // is clamped to the end of that line; an out-of-range line lands at EOF.
+    function lineColumnToOffset(text, line, col) {
+      const source = String(text || '')
+      const targetLine = Math.max(1, Math.floor(Number(line) || 1))
+      let index = 0
+      let current = 1
+      while (current < targetLine) {
+        const nl = source.indexOf('\n', index)
+        if (nl < 0) return source.length
+        index = nl + 1
+        current += 1
+      }
+      let end = source.indexOf('\n', index)
+      if (end < 0) end = source.length
+      if (end > index && source.charCodeAt(end - 1) === 13) end -= 1
+      const column = Math.max(1, Math.floor(Number(col) || 1))
+      return index + Math.min(column - 1, end - index)
+    }
+
+    function looksLikeTerminalPath(path) {
+      if (/^file:\/\//i.test(path)) return true
+      if (/^[A-Za-z]:[\\/]/.test(path)) return true
+      if (/[\\/]/.test(path)) return true
+      return /\.[A-Za-z][A-Za-z0-9_+-]*$/.test(path)
+    }
+
+    // `path:line`, `path:line:col`, Windows drive letters and file:// URLs.
+    // Times like 12:34 and URL ports like example.com:8080 are rejected unless
+    // the part before the suffix really looks like a path.
+    function parseTerminalLocation(raw) {
+      let value = String(raw === undefined || raw === null ? '' : raw).trim()
+      if (value.length >= 2) {
+        const first = value[0]
+        if ((first === '"' || first === "'") && value[value.length - 1] === first) value = value.slice(1, -1)
+      }
+      if (!value) return null
+      let match = /^(.+):(\d+):(\d+)$/.exec(value)
+      let path
+      let line
+      let col
+      if (match) {
+        path = match[1]
+        line = Number(match[2])
+        col = Number(match[3])
+      } else {
+        match = /^(.+):(\d+)$/.exec(value)
+        if (!match) return null
+        path = match[1]
+        line = Number(match[2])
+        col = 1
+      }
+      if (!path || !Number.isSafeInteger(line) || !Number.isSafeInteger(col) || line < 1 || col < 1) return null
+      if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(path) && !/^file:\/\//i.test(path)) return null
+      if (!looksLikeTerminalPath(path)) return null
+      return { path, line, col }
+    }
+
+    // Scan one terminal row. Double/single quoted paths may contain spaces; raw
+    // tokens cover the common compiler and stack-trace shapes. Trailing
+    // punctuation from `(path:line:col),` is trimmed before parsing.
+    function findTerminalLinks(text) {
+      const source = String(text || '')
+      const links = []
+      const occupied = []
+      const quotes = /(['"])([^'"\r\n]+)\1/g
+      let quoted
+      while ((quoted = quotes.exec(source))) {
+        const content = quoted[2]
+        const start = quoted.index + 1
+        const end = start + content.length
+        const loc = parseTerminalLocation(content)
+        if (!loc) continue
+        links.push({ ...loc, start, end })
+        occupied.push([start, end])
+      }
+      const tokens = /[^\s"'`<>]+/g
+      let token
+      while ((token = tokens.exec(source))) {
+        const raw = token[0]
+        let lead = 0
+        while (lead < raw.length && '([{'.includes(raw[lead])) lead += 1
+        let trail = raw.length
+        while (trail > lead && ')]}>,.;:'.includes(raw[trail - 1])) trail -= 1
+        if (trail <= lead) continue
+        const start = token.index + lead
+        const end = token.index + trail
+        if (occupied.some(([from, to]) => start < to && end > from)) continue
+        if (links.some((link) => start < link.end && end > link.start)) continue
+        const loc = parseTerminalLocation(raw.slice(lead, trail))
+        if (!loc) continue
+        links.push({ ...loc, start, end })
+      }
+      links.sort((left, right) => left.start - right.start)
+      return links
+    }
+
+    function normalizeTerminalPath(path, sep) {
+      const raw = String(path || '')
+      const clean = (input, absolute) => {
+        const parts = []
+        for (const part of String(input).split(/[\\/]+/)) {
+          if (!part || part === '.') continue
+          if (part === '..') {
+            if (parts.length && parts[parts.length - 1] !== '..') parts.pop()
+            else if (!absolute) parts.push('..')
+          } else {
+            parts.push(part)
+          }
+        }
+        return parts
+      }
+      if (sep === '\\') {
+        const drive = /^[A-Za-z]:/.exec(raw)
+        if (drive) {
+          const rest = raw.slice(2)
+          const absolute = /^[\\/]/.test(rest)
+          return drive[0] + (absolute ? '\\' : '') + clean(rest, absolute).join('\\')
+        }
+        if (raw.startsWith('\\\\')) return '\\\\' + clean(raw.slice(2), true).join('\\')
+        const absolute = raw.startsWith('\\')
+        return (absolute ? '\\' : '') + clean(raw, absolute).join('\\')
+      }
+      const absolute = raw.startsWith('/')
+      return (absolute ? '/' : '') + clean(raw, absolute).join('/')
+    }
+
+    // Relative terminal paths are resolved against the workspace root (not the
+    // shell's current directory, which xterm does not expose portably).
+    function resolveTerminalTarget(rawPath, root) {
+      let path = String(rawPath || '').trim()
+      if (!path) return ''
+      if (/^file:\/\//i.test(path)) {
+        try {
+          const url = new URL(path)
+          let pathname = decodeURIComponent(url.pathname)
+          if (url.hostname && url.hostname !== 'localhost') pathname = '//' + url.hostname + pathname
+          if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1)
+          path = pathname
+        } catch {
+          return path
+        }
+      }
+      const base = String(root || '')
+      const windows = /^[A-Za-z]:[\\/]/.test(base) || base.includes('\\')
+      if (windows && path.startsWith('//')) path = '\\\\' + path.slice(2)
+      if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) return normalizeTerminalPath(path, '\\')
+      if (path.startsWith('/')) return normalizeTerminalPath(path, '/')
+      if (!base) return windows ? normalizeTerminalPath(path, '\\') : normalizeTerminalPath(path, '/')
+      if (windows) return normalizeTerminalPath(base.replace(/[\\/]+$/, '') + '\\' + path.replace(/\//g, '\\'), '\\')
+      return normalizeTerminalPath(base.replace(/[\\/]+$/, '') + '/' + path.replace(/\\/g, '/'), '/')
+    }
+
+    // Map a terminal buffer line to text plus the 1-based cell column of every
+    // character, so wide (CJK) characters keep xterm link ranges aligned.
+    function terminalLineText(line) {
+      if (!line) return { text: '', columns: [] }
+      const width = typeof line.length === 'number' ? line.length : 0
+      if (width > 0 && typeof line.getCell === 'function') {
+        let text = ''
+        const columns = []
+        for (let col = 0; col < width; col += 1) {
+          let cell = null
+          try {
+            cell = line.getCell(col)
+          } catch {
+            cell = null
+          }
+          if (!cell) continue
+          let chars = ''
+          try {
+            chars = typeof cell.getChars === 'function' ? cell.getChars() : ''
+          } catch {
+            chars = ''
+          }
+          if (!chars) continue
+          for (let index = 0; index < chars.length; index += 1) {
+            text += chars[index]
+            columns.push(col + 1)
+          }
+        }
+        return { text, columns }
+      }
+      let plain = ''
+      try {
+        plain = typeof line.translateToString === 'function' ? line.translateToString(true) : ''
+      } catch {
+        plain = ''
+      }
+      const columns = []
+      for (let index = 0; index < plain.length; index += 1) columns.push(index + 1)
+      return { text: plain, columns }
+    }
+
+    function createTerminalLinkProvider(term, onActivate) {
+      return {
+        provideLinks(rowNumber, callback) {
+          let line = null
+          try {
+            line = term.buffer.active.getLine(rowNumber - 1)
+          } catch {
+            line = null
+          }
+          if (!line) {
+            callback(undefined)
+            return
+          }
+          const row = terminalLineText(line)
+          const links = []
+          for (const hit of findTerminalLinks(row.text)) {
+            const startX = row.columns[hit.start]
+            const endX = row.columns[hit.end - 1]
+            if (!startX || !endX) continue
+            links.push({
+              text: row.text.slice(hit.start, hit.end),
+              range: { start: { x: startX, y: rowNumber }, end: { x: endX, y: rowNumber } },
+              activate: () => onActivate(hit),
+            })
+          }
+          callback(links.length ? links : undefined)
+        },
+      }
+    }
+    // <<< testable:edit-tools
 
     /* ----------------------------------------------------------------- search */
 
@@ -1573,7 +2204,6 @@ window.__ModuleLoader__.load({
       } catch {
         /* private mode */
       }
-      treeStore.set({ entries: {}, loading: {}, expanded: {} })
       try {
         const info = await get('session', { sessionId: sid || '' })
         // `resolved: false` means the Host fell back to its own process.cwd():
@@ -1597,7 +2227,18 @@ window.__ModuleLoader__.load({
         uiStore.set({ root })
         setMessage('')
         const restore = saved && saved.root === root ? saved : null
-        await refreshTree(restore ? restore.expanded : null)
+        const tree = treeStore.get()
+        const cachedTree = previous.root === root && Boolean(tree.entries && Object.prototype.hasOwnProperty.call(tree.entries, root))
+        if (cachedTree) {
+          // Re-entering the same workspace shows the already-loaded tree at once;
+          // a silent revalidation runs after the entry frames have painted.
+          scheduleIdleTask(() => {
+            if (!uiStore.get().open || uiStore.get().root !== root) return
+            void refreshTree(treeStore.get().expanded, { silent: true })
+          }, 600)
+        } else {
+          await refreshTree(restore ? restore.expanded : null)
+        }
         if (restore) {
           if (!editorStore.get().tabs.length) await restoreTabs(restore)
           if (typeof restore.treeScroll === 'number' && restore.treeScroll > 0) {
@@ -1606,8 +2247,13 @@ window.__ModuleLoader__.load({
               if (node) node.scrollTop = restore.treeScroll
             }, 160)
           }
-        } else {
-          await expandFirstLevel(root)
+        } else if (!cachedTree) {
+          // Root rows are enough for the first painted frame; expanding up to 12
+          // child folders is background work, not part of the click's critical path.
+          scheduleIdleTask(() => {
+            if (!uiStore.get().open || uiStore.get().root !== root) return
+            void expandFirstLevel(root)
+          }, 300)
         }
         // Keep the stored snapshot in step with what is on screen right now, so
         // a reload lands on the same workspace even after a switch.
@@ -1763,6 +2409,7 @@ window.__ModuleLoader__.load({
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
@@ -1782,6 +2429,7 @@ window.__ModuleLoader__.load({
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
@@ -1810,6 +2458,7 @@ window.__ModuleLoader__.load({
         return
       }
       closePicker()
+      discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
@@ -2238,6 +2887,8 @@ window.__ModuleLoader__.load({
           bytes: data.bytes || 0,
           stale: false,
         }))
+        // Reloading explicitly discards the buffer (and any draft of it).
+        removeDraft(uiStore.get().root || '', path)
         setMessage(t('msg.reloaded', { name: nameOf(path) }))
       } catch (error) {
         setMessage(t('msg.reloadFailed', { error: error.message }))
@@ -2437,7 +3088,7 @@ window.__ModuleLoader__.load({
         // The conversation is meant to sit at the newest message on both sides of
         // the switch. Reparenting resets the scroller, so the bottom is re-applied
         // a few times to survive the layout passes that follow a mount.
-        const scrollToBottom = (node) => {
+        const scrollToBottom = (node, deferFirst) => {
           const apply = () => {
             if (!node || !node.isConnected) return
             // Never touch the composer's own draft scroller.
@@ -2465,7 +3116,10 @@ window.__ModuleLoader__.load({
             if (!node.querySelectorAll) return
             for (const el of node.querySelectorAll('*')) scrollOne(el)
           }
-          apply()
+          // Attaching in the entry effect used to force a full layout read here
+          // before the first IDE frame could paint. The first pass is deferred to
+          // rAF; detaching on exit keeps its immediate pass.
+          if (!deferFirst) apply()
           if (stopped) return
           const frame = window.requestAnimationFrame(() => {
             frames.delete(frame)
@@ -2516,7 +3170,7 @@ window.__ModuleLoader__.load({
           node.setAttribute('data-dsh-ide-moved', target.key)
           slot.appendChild(node)
           moved.set(target.key, { node, placeholder })
-          scrollToBottom(node)
+          scrollToBottom(node, true)
           if (DEBUG) report('chat-attached', target.key + ' ' + describeEl(node))
           return true
         }
@@ -2869,6 +3523,9 @@ window.__ModuleLoader__.load({
         minus: 'M5 12h14',
         refresh: 'M20 12a8 8 0 11-2.3-5.6M20 4v5h-5',
         save: 'M5 4h11l3 3v13H5zM8 4v6h7V4M8 20v-6h8v6',
+        saveAll: 'M4 4h10l3 3v9H4zM8 4v5h6V4M7 19h12v-8M7 21h12',
+        revert: 'M9 7L4 12l5 5M4 12h10a5 5 0 010 10h-2',
+        goto: 'M5 12h14M13 6l6 6-6 6',
         close: 'M6 6l12 12M18 6L6 18',
         columns: 'M4 5h16v14H4zM10 5v14M15 5v14',
         search: 'M11 18a7 7 0 100-14 7 7 0 000 14zM16.5 16.5L21 21',
@@ -2947,6 +3604,7 @@ window.__ModuleLoader__.load({
     // The entry button has to look exactly like the app's own header chips, so
     // its colour, radius, height and font come from a live reference element
     // (the 创造模式 chip first, then the "更多操作" button) instead of a guess.
+
     /* ------------------------------------------------------------- documents */
 
     // PDF goes straight to the renderer's own viewer: /raw already answers with
@@ -4308,6 +4966,8 @@ window.__ModuleLoader__.load({
       // on every save/open, and re-rendering the whole editor for a status line was
       // pure waste.
       const find = useStore(findStore)
+      const goto = useStore(gotoStore)
+      const reveal = useStore(revealStore)
       const tab = state.tabs.find((item) => item.path === state.active) || null
       const textareaRef = React.useRef(null)
       const gutterRef = React.useRef(null)
@@ -4639,6 +5299,58 @@ window.__ModuleLoader__.load({
         findStore.set({ index: (current + delta + total) % total })
       }
 
+      const replaceCurrentMatch = () => {
+        if (!tab || !isTextTab(tab) || !isWritable(tab) || !matches.length) return
+        const hit = matches[current]
+        if (!hit) return
+        const result = replaceLiteralAt(tab.text, hit, find.replacement || '')
+        if (!result.count) return
+        patchTab(tab.path, () => ({ text: result.text, mode: 'edit' }))
+        const remaining = findMatches(result.text, find.query, find.caseSensitive)
+        let next = 0
+        if (remaining.length) {
+          const after = remaining.findIndex((item) => item.start >= result.caret)
+          next = after >= 0 ? after : 0
+        }
+        findStore.set({ index: next, tick: (find.tick || 0) + 1 })
+        setMessage(t('msg.replacedOne'))
+      }
+
+      const replaceEveryMatch = () => {
+        if (!tab || !isTextTab(tab) || !isWritable(tab) || !find.query) return
+        const result = replaceAllLiteral(tab.text, find.query, find.caseSensitive, find.replacement || '')
+        if (!result.count) {
+          setMessage(t('msg.replaceNone'))
+          return
+        }
+        patchTab(tab.path, () => ({ text: result.text, mode: 'edit' }))
+        findStore.set({ index: 0, tick: (find.tick || 0) + 1 })
+        setMessage(t('msg.replacedAll', { count: result.count }))
+      }
+
+      const submitGoto = () => {
+        if (!tab || !isTextTab(tab)) {
+          gotoStore.set({ open: false, value: '' })
+          return
+        }
+        const docNow = buildDocument(tab)
+        const target = parseGotoSpec(goto.value, Math.max(1, docNow.lineCount))
+        if (!target) {
+          setMessage(t('msg.gotoInvalid'))
+          return
+        }
+        gotoStore.set({ open: false, value: '' })
+        requestLineReveal(tab.path, target.line, target.col)
+      }
+
+      const closeFind = () => {
+        findStore.set({ open: false })
+        // Returning focus to the editor is done explicitly on close. The match
+        // reveal effect deliberately never focuses the textarea: doing that when
+        // the query changed stole focus from the find box after the first letter.
+        if (textareaRef.current) textareaRef.current.focus()
+      }
+
       // Reveal the current hit inside the textarea (edit mode).
       React.useEffect(() => {
         if (!tab || tab.mode !== 'edit' || !matches.length) return
@@ -4646,7 +5358,6 @@ window.__ModuleLoader__.load({
         if (!node) return
         const hit = matches[current]
         if (!hit) return
-        node.focus()
         node.setSelectionRange(hit.start, hit.end)
         // Non-plain documents already carry their line starts: binary search instead
         // of allocating and splitting the whole prefix on every hit navigation.
@@ -4664,7 +5375,29 @@ window.__ModuleLoader__.load({
         const target = Math.max(0, lineIndex * 20 - Math.round(node.clientHeight / 2))
         node.scrollTop = target
         syncScrollLayers(node)
-      }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length])
+      }, [current, find.query, find.caseSensitive, tab && tab.path, tab && tab.mode, matches.length, find.tick])
+
+      // Shared by Ctrl+G and clickable terminal paths: select the requested
+      // position once the target tab (and its textarea) is mounted.
+      React.useEffect(() => {
+        if (!reveal || !reveal.path || !tab || tab.path !== reveal.path || tab.mode !== 'edit') return
+        const node = textareaRef.current
+        if (!node) return
+        const docNow = buildDocument(tab)
+        const line = Math.min(Math.max(1, Math.floor(Number(reveal.line) || 1)), Math.max(1, docNow.lineCount))
+        const offset = lineColumnToOffset(tab.text, line, reveal.col)
+        node.focus()
+        try {
+          node.setSelectionRange(offset, offset)
+        } catch {
+          /* some inputs refuse a selection */
+        }
+        const target = Math.max(0, (line - 1) * EDITOR_LINE_H - Math.round(node.clientHeight / 2 - EDITOR_LINE_H / 2))
+        node.scrollTop = target
+        syncScrollLayers(node)
+        updateCaret(node, tab)
+        revealStore.set({ path: null })
+      }, [reveal.nonce, reveal.path, tab && tab.path, tab && tab.mode, tab && tab.text])
 
       // Hits are bucketed per line once, instead of being filtered for every
       // rendered line: 2000 hits across 20000 lines used to mean 40 million
@@ -5041,6 +5774,7 @@ window.__ModuleLoader__.load({
         }
       }, [editing, plainMode, winKey, totalWindowLines])
 
+      const canReplace = Boolean(tab && isTextTab(tab) && isWritable(tab) && find.query)
       const findBar =
         find.open && isTextTab(tab)
           ? h(
@@ -5061,7 +5795,7 @@ window.__ModuleLoader__.load({
                   } else if (event.key === 'Escape') {
                     event.preventDefault()
                     event.stopPropagation()
-                    findStore.set({ open: false })
+                    closeFind()
                   }
                 },
               }),
@@ -5090,14 +5824,125 @@ window.__ModuleLoader__.load({
                 'button',
                 {
                   type: 'button',
+                  className: 'dide-find-toggle' + (find.replaceOpen ? ' is-on' : ''),
+                  title: t('find.toggleReplace'),
+                  'aria-pressed': find.replaceOpen ? 'true' : 'false',
+                  onClick: () => {
+                    const next = !find.replaceOpen
+                    findStore.set({ replaceOpen: next })
+                    if (next) {
+                      window.requestAnimationFrame(() => {
+                        const input = document.querySelector('.dide-replace .dide-find-input')
+                        if (input && typeof input.focus === 'function') input.focus()
+                      })
+                    }
+                  },
+                },
+                t('find.replace'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
                   className: 'dide-icon-btn',
                   title: t('find.close'),
-                  onClick: () => findStore.set({ open: false }),
+                  onClick: closeFind,
                 },
                 h(Icon, { name: 'close' }),
               ),
             )
           : null
+
+      const replaceRow =
+        find.open && find.replaceOpen && isTextTab(tab)
+          ? h(
+              'div',
+              { className: 'dide-find dide-replace' },
+              h('input', {
+                className: 'dide-find-input',
+                placeholder: t('find.replacePlaceholder'),
+                value: find.replacement || '',
+                disabled: !canReplace,
+                onChange: (event) => findStore.set({ replacement: event.target.value }),
+                onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    replaceCurrentMatch()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    closeFind()
+                  }
+                },
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-find-btn',
+                  disabled: !canReplace || !matches.length,
+                  onClick: replaceCurrentMatch,
+                },
+                t('find.replace'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-find-btn',
+                  disabled: !canReplace || !matches.length,
+                  onClick: replaceEveryMatch,
+                },
+                t('find.replaceAll'),
+              ),
+            )
+          : null
+
+      const gotoBar =
+        goto.open && isTextTab(tab)
+          ? h(
+              'div',
+              { className: 'dide-find dide-goto' },
+              h(Icon, { name: 'goto' }),
+              h('input', {
+                className: 'dide-find-input dide-goto-input',
+                autoFocus: true,
+                spellCheck: false,
+                placeholder: t('goto.placeholder'),
+                value: goto.value,
+                onChange: (event) => gotoStore.set({ value: event.target.value }),
+                onKeyDown: (event) => {
+                  if (isComposingEvent(event)) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    submitGoto()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    gotoStore.set({ open: false, value: '' })
+                    if (textareaRef.current) textareaRef.current.focus()
+                  }
+                },
+              }),
+              h('button', { type: 'button', className: 'dide-find-btn', onClick: submitGoto }, t('goto.go')),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dide-icon-btn',
+                  title: t('common.cancel'),
+                  onClick: () => {
+                    gotoStore.set({ open: false, value: '' })
+                    if (textareaRef.current) textareaRef.current.focus()
+                  },
+                },
+                h(Icon, { name: 'close' }),
+              ),
+            )
+          : null
+
+      const toolBars = findBar || replaceRow || gotoBar ? h('div', { className: 'dide-find-wrap' }, gotoBar, findBar, replaceRow) : null
 
       return h(
         'div',
@@ -5208,9 +6053,33 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: 'save' }),
                 )
               : null,
+            tab && isTextTab(tab) && isWritable(tab) && isDirty(tab)
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn',
+                    title: t('tab.revert'),
+                    onClick: () => void revertTab(tab.path),
+                  },
+                  h(Icon, { name: 'revert' }),
+                )
+              : null,
+            state.tabs.some((item) => isDirty(item) && isTextTab(item) && isWritable(item))
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dide-icon-btn',
+                    title: t('tab.saveAll'),
+                    onClick: () => void saveAllTabs(),
+                  },
+                  h(Icon, { name: 'saveAll' }),
+                )
+              : null,
           ),
         ),
-        findBar,
+        toolBars,
         tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
         tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
         tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
@@ -5473,7 +6342,10 @@ window.__ModuleLoader__.load({
       const shortcuts = [
         ['Ctrl+Shift+I', t('keys.toggle')],
         ['Ctrl+S', t('keys.save')],
+        ['Ctrl+Alt+S', t('keys.saveAll')],
         ['Ctrl+F', t('keys.find')],
+        ['Ctrl+H', t('keys.replace')],
+        ['Ctrl+G', t('keys.goto')],
         ['Ctrl+J', t('keys.terminal')],
         ['Ctrl+Alt+R', t('keys.reload')],
         ['Tab', t('keys.tab')],
@@ -5567,6 +6439,7 @@ window.__ModuleLoader__.load({
       )
     }
     // Canvas text never resolves var(), so the stack is inlined here too.
+
     const MINIMAP_FONT = "'Cascadia Code', Consolas, 'Microsoft YaHei', monospace"
 
     let currentTheme = 'dark'
@@ -6223,8 +7096,10 @@ window.__ModuleLoader__.load({
       const caret = useStore(caretStore)
       const build = useStore(revStore)
       const undo = useStore(undoStore)
+      const draft = useStore(draftStore, (s) => (s.error ? 'error' : s.savedAt ? 'saved' : ''))
       const tab = editor.tabs.find((item) => item.path === editor.active) || null
       const text = tab ? tab.text || '' : ''
+      const anyDirty = editor.tabs.some((item) => isDirty(item))
       // Only a text tab has a caret and a character count; a document tab
       // reports what it is and how big it is instead of "共 0 行".
       const info = !tab
@@ -6241,6 +7116,7 @@ window.__ModuleLoader__.load({
                 langName(tab.path),
                 String(tab.encoding || 'utf-8').toUpperCase(),
                 t('status.indent'),
+                draft === 'saved' && anyDirty ? t('status.draftSaved') : '',
                 build.rev ? 'rev ' + build.rev : '',
               ].filter(Boolean),
             }
@@ -6267,6 +7143,7 @@ window.__ModuleLoader__.load({
             tab.stale ? { text: t('tab.stale'), kind: 'warn' } : null,
             tab.truncated ? { text: t('tab.readOnly'), kind: 'error' } : null,
             tab.mode === 'preview' ? { text: t('tab.preview'), kind: 'muted' } : null,
+            draft === 'error' ? { text: t('tab.draftFailed'), kind: 'error' } : null,
           ].filter(Boolean)
         : []
       const left = info.left
@@ -6699,6 +7576,17 @@ window.__ModuleLoader__.load({
       setMessage(t('msg.locateFailed', { path }))
     }
 
+    function reloadClient() {
+      const count = dirtyTabCount()
+      if (count && !window.confirm(t('dialog.reloadDirty', { count }))) return false
+      const backup = flushDraftBackups()
+      if (backup.failed > 0 && !window.confirm(t('dialog.reloadDraftFailed', { count: backup.failed }))) return false
+      saveIdeState()
+      dirtyUnloadAllowed = true
+      window.location.reload()
+      return true
+    }
+
     const MemoRootPath = React.memo(RootPath)
     const MemoChatPane = React.memo(ChatPane)
     const MemoFilePane = React.memo(FilePane)
@@ -6720,16 +7608,51 @@ window.__ModuleLoader__.load({
       const refsRef = React.useRef({})
       const mainRef = React.useRef(null)
       const [mainWidth, setMainWidth] = React.useState(0)
+      // Enter the IDE in painted stages instead of mounting every heavy pane in
+      // the click's first commit. 0 = shell, 1 = files, 2 = editor, 3 = chat,
+      // 4 = terminal. Each step waits for two frames: the first lets the browser
+      // paint what is already mounted, the second commits the next panel.
+      const [stage, setStage] = React.useState(0)
       // Dragging a divider means the user picked widths on purpose; the automatic
       // rule steps back until the window itself is resized again.
       const [manual, setManual] = React.useState(false)
       const measuredRef = React.useRef(0)
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
-      useChatRelocation(open, sessionId, refsRef)
+      useChatRelocation(open && stage >= 3, sessionId, refsRef)
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
+
+      React.useEffect(() => {
+        if (!open) {
+          if (stage !== 0) setStage(0)
+          return undefined
+        }
+        if (stage >= 4) return undefined
+        let cancelled = false
+        let first = 0
+        let second = 0
+        const raf =
+          typeof window.requestAnimationFrame === 'function'
+            ? window.requestAnimationFrame.bind(window)
+            : (fn) => window.setTimeout(fn, 16)
+        const cancel =
+          typeof window.cancelAnimationFrame === 'function'
+            ? window.cancelAnimationFrame.bind(window)
+            : window.clearTimeout.bind(window)
+        first = raf(() => {
+          if (cancelled) return
+          second = raf(() => {
+            if (!cancelled) setStage((value) => Math.min(4, value + 1))
+          })
+        })
+        return () => {
+          cancelled = true
+          if (first) cancel(first)
+          if (second) cancel(second)
+        }
+      }, [open, stage])
 
       React.useEffect(() => {
         if (!open) return undefined
@@ -6849,6 +7772,11 @@ window.__ModuleLoader__.load({
           // Esc used to close the whole mode, which made an accidental keypress
           // look like the IDE "disappeared". Closing is now explicit only.
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            if (event.altKey) {
+              event.preventDefault()
+              void saveAllTabs()
+              return
+            }
             const active = activeTab()
             if (active) {
               event.preventDefault()
@@ -6857,7 +7785,7 @@ window.__ModuleLoader__.load({
           }
           if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === 'r') {
             event.preventDefault()
-            window.location.reload()
+            reloadClient()
             return
           }
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
@@ -6865,6 +7793,27 @@ window.__ModuleLoader__.load({
             if (isTextTab(activeTab())) {
               event.preventDefault()
               findStore.set({ open: true })
+            }
+          }
+          if (combo && !event.altKey && event.key.toLowerCase() === 'h') {
+            const active = activeTab()
+            if (active && isTextTab(active)) {
+              event.preventDefault()
+              findStore.set({ open: true, replaceOpen: true })
+              window.requestAnimationFrame(() => {
+                const selector = findStore.get().query ? '.dide-replace .dide-find-input' : '.dide-find-wrap .dide-find-input'
+                const input = document.querySelector(selector)
+                if (input && typeof input.focus === 'function') input.focus()
+              })
+            }
+          }
+          if (combo && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'g') {
+            const active = activeTab()
+            if (active && isTextTab(active)) {
+              event.preventDefault()
+              if (active.mode !== 'edit') patchTab(active.path, () => ({ mode: 'edit' }))
+              const at = caretStore.get()
+              gotoStore.set({ open: true, value: String(at.line || 1) + ':' + String(at.col || 1) })
             }
           }
           if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'e') {
@@ -6880,15 +7829,31 @@ window.__ModuleLoader__.load({
           }
         }
         window.addEventListener('keydown', onKey, true)
-        // A reload (Ctrl+Alt+R or a crash) must land back in the same place too.
-        window.addEventListener('beforeunload', saveIdeState)
+        // Save both the view snapshot and unsaved drafts. A real browser
+        // refresh/close with dirty tabs asks first; our explicit reload helper
+        // has already asked and set dirtyUnloadAllowed.
+        const onBeforeUnload = (event) => {
+          saveIdeState()
+          flushDraftBackups()
+          if (dirtyTabCount() > 0 && !dirtyUnloadAllowed) {
+            event.preventDefault()
+            event.returnValue = ''
+            return ''
+          }
+          return undefined
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
         return () => {
           window.removeEventListener('keydown', onKey, true)
-          window.removeEventListener('beforeunload', saveIdeState)
+          window.removeEventListener('beforeunload', onBeforeUnload)
         }
       }, [open])
 
       if (!open) return null
+      const showFiles = stage >= 1
+      const showEditor = stage >= 2
+      const showChat = stage >= 3
+      const showTerminal = stage >= 4
 
       return h(
         'div',
@@ -6927,7 +7892,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'dide-top-btn',
               title: t('topbar.reloadHint'),
-              onClick: () => window.location.reload(),
+              onClick: () => reloadClient(),
             },
             t('topbar.reload'),
           ),
@@ -6941,11 +7906,17 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(MemoFilePane)),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, showFiles ? h(MemoFilePane) : null),
           h(Resizer, { side: 'left', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(MemoEditorPane), h(MemoTerminalDrawer), h(MemoStatusBar)),
+          h(
+            'div',
+            { className: 'dide-pane dide-pane-mid' },
+            showEditor ? h(MemoEditorPane) : null,
+            showTerminal ? h(MemoTerminalDrawer) : null,
+            showEditor ? h(MemoStatusBar) : null,
+          ),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(MemoChatPane, { contentRef, composerRef })),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, showChat ? h(MemoChatPane, { contentRef, composerRef }) : null),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),
@@ -7073,6 +8044,10 @@ window.__ModuleLoader__.load({
     const TERM_KEY = 'dsh-ide:terminal'
     const TERM_MIN = 96
     const TERM_DEFAULT = 220
+    // While a terminal is active and visible its read request long-polls at this
+    // host cap. Output (including the echo of what was just typed) wakes it at
+    // once instead of waiting for the next polling tick.
+    const TERM_POLL_WAIT_MS = 1500
 
     const TERM_SAVED = (() => {
       try {
@@ -7233,6 +8208,20 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Clicking `path:line[:col]` in terminal output opens the file in the editor
+    // and puts the caret on that position. Absolute paths may live in another
+    // registered workspace; relative paths resolve against the IDE workspace root.
+    async function openTerminalLocation(hit) {
+      const loc = hit && hit.path ? hit : parseTerminalLocation(hit && hit.text)
+      if (!loc) return
+      const target = resolveTerminalTarget(loc.path, uiStore.get().root || '')
+      if (!target) return
+      await openPathFromSession(target)
+      const tabs = editorStore.get().tabs
+      const tab = tabs.find((item) => item.path === target) || tabs.find((item) => item.path.toLowerCase() === target.toLowerCase())
+      if (tab && isTextTab(tab)) requestLineReveal(tab.path, loc.line, loc.col)
+    }
+
     // One live session: its own pty, its own xterm, its own host element. Hidden
     // sessions keep their process - only an explicit close ends one.
     function createTerminalSession(node, id, onState) {
@@ -7251,6 +8240,18 @@ window.__ModuleLoader__.load({
       const fit = new window.FitAddon.FitAddon()
       term.loadAddon(fit)
       term.open(node)
+      let linkProvider = null
+      try {
+        if (typeof term.registerLinkProvider === 'function') {
+          linkProvider = term.registerLinkProvider(
+            createTerminalLinkProvider(term, (hit) => {
+              void openTerminalLocation(hit)
+            }),
+          )
+        }
+      } catch {
+        /* links are an enhancement; the terminal still works without them */
+      }
       const session = { id, term, fit, source: null, disposed: false, ptyId: null }
       session.kickPending = false
       session.kick = () => {}
@@ -7285,16 +8286,26 @@ window.__ModuleLoader__.load({
         onState('starting', '')
         measure()
         const started = await send('pty-open', { cwd, cols: term.cols, rows: term.rows })
-        if (!started || !started.id || session.disposed) return
+        if (!started || !started.id) return
+        if (session.disposed) {
+          // The drawer unmounted or the workspace changed while pty-open was in
+          // flight: close the shell the Host just allocated instead of leaking it.
+          void postTo('pty-close', { id: started.id }).catch(() => {})
+          return
+        }
         session.ptyId = started.id
         session.shell = started.shell || 'shell'
+        // Capability flag from the Host. A newer client can briefly run against
+        // the previous Host bundle (client HMR before app restart); that Host
+        // ignores `wait`, so fall back to the old adaptive polling instead of
+        // spinning at the 10ms long-poll re-arm delay.
+        session.longPoll = started.longPoll === true
         lastCols = term.cols
         lastRows = term.rows
         onState('live', session.shell)
-        // Poll instead of stream: an ordinary request per tick, drained in order.
-        // Adaptive timing keeps a busy visible terminal responsive without
-        // hammering the Host while it is idle, hidden behind another tab, or while
-        // the drawer/page is hidden.
+        // The active visible terminal keeps one bounded long-poll in flight, so
+        // output arrives as soon as the Host receives it. Hidden sessions keep the
+        // cheap low-frequency polling: the Host buffers their output anyway.
         let offset = 0
         let received = 0
         let polling = 0
@@ -7305,7 +8316,8 @@ window.__ModuleLoader__.load({
           const state = termStore.get()
           if (!state.open) return 650
           if (state.activeId !== session.id) return 350
-          return hadData ? 50 : 200
+          if (!session.longPoll) return hadData ? 50 : 200
+          return hadData ? 0 : 10
         }
         const schedulePoll = (delay) => {
           if (session.disposed || pollClosed) return
@@ -7322,7 +8334,13 @@ window.__ModuleLoader__.load({
           let hadData = false
           let stop = false
           try {
-            const data = await get('pty-read', { id, offset })
+            const stateNow = termStore.get()
+            const activeNow =
+              (typeof document === 'undefined' || !document.hidden) &&
+              stateNow.open &&
+              stateNow.activeId === session.id
+            const wait = activeNow && session.longPoll ? TERM_POLL_WAIT_MS : 0
+            const data = await get('pty-read', { id, offset, wait })
             if (session.disposed || session.ptyId !== id) {
               stop = true
             } else if (data) {
@@ -7369,7 +8387,8 @@ window.__ModuleLoader__.load({
         }
         void poll()
         // Input is coalesced per frame: a held key should not cost one request per
-        // character.
+        // character. Wake the pending read before sending (so an idle long-poll is
+        // already waiting) and once more after the write as a race-proof follow-up.
         let pending = ''
         let scheduled = 0
         const flush = () => {
@@ -7377,11 +8396,14 @@ window.__ModuleLoader__.load({
           if (!pending || !session.ptyId) return
           const data = pending
           pending = ''
-          void send('pty-input', { id: session.ptyId, data })
+          session.kick()
+          void send('pty-input', { id: session.ptyId, data }).then(() => {
+            if (!session.disposed) session.kick()
+          })
         }
         term.onData((data) => {
           pending += data
-          if (!scheduled) scheduled = window.setTimeout(flush, 16)
+          if (!scheduled) scheduled = window.setTimeout(flush, 8)
         })
         term.onResize(({ cols, rows }) => {
           if (session.disposed) return
@@ -7435,6 +8457,13 @@ window.__ModuleLoader__.load({
         if (refitFrame) window.cancelAnimationFrame(refitFrame)
         refitFrame = 0
         if (session.ptyId) void postTo('pty-close', { id: session.ptyId }).catch(() => {})
+        if (linkProvider && typeof linkProvider.dispose === 'function') {
+          try {
+            linkProvider.dispose()
+          } catch {
+            /* already released with the terminal */
+          }
+        }
         try {
           term.dispose()
         } catch {
@@ -7446,6 +8475,7 @@ window.__ModuleLoader__.load({
 
     function TerminalDrawer() {
       const term = useStore(termStore)
+      const workspaceRoot = useStore(uiStore, (s) => s.root)
       const bodyRef = React.useRef(null)
       // id -> { session, host } - DOM nodes are created imperatively because xterm
       // owns its host element once mounted.
@@ -7453,6 +8483,9 @@ window.__ModuleLoader__.load({
       // Plain DOM text, updated from the poll loop: a byte counter in React state
       // would re-render the drawer sixteen times a second.
       const diagRef = React.useRef(null)
+      // Invalidates a spawn that is still waiting for a laid-out drawer when the
+      // workspace changes or the drawer unmounts before its rAF chain finishes.
+      const spawnTokenRef = React.useRef(0)
 
       const activate = React.useCallback((id) => {
         termStore.set({ activeId: id })
@@ -7468,6 +8501,12 @@ window.__ModuleLoader__.load({
       }, [])
 
       const spawn = React.useCallback(() => {
+        const token = ++spawnTokenRef.current
+        const cwd = uiStore.get().root || ''
+        if (!cwd) {
+          setMessage(t('msg.noSessionRoot'))
+          return
+        }
         // xterm measures its cell from the container when it opens; a box that has
         // no size yet would poison that measurement for good (xterm.js#494). Wait
         // for a laid-out drawer instead - but never forever: a box that stays empty
@@ -7477,6 +8516,7 @@ window.__ModuleLoader__.load({
         // retries on its own.
         const DEADLINE = 60
         const attempt = (frames) => {
+          if (token !== spawnTokenRef.current) return
           const body = bodyRef.current
           if (!body) return
           if (!body.offsetWidth || !body.offsetHeight) {
@@ -7520,7 +8560,7 @@ window.__ModuleLoader__.load({
           liveRef.current.set(id, { session, host })
           termStore.set({ sessions: [...termStore.get().sessions, { id, title: '', phase: 'starting', detail: '' }] })
           activate(id)
-          void session.start(uiStore.get().root || '')
+          void session.start(cwd)
         }
         attempt(0)
       }, [activate])
@@ -7545,32 +8585,66 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!term.open) return undefined
         let cancelled = false
-        loadXterm()
-          .then(() => {
-            if (!cancelled) {
-              setReady(true)
-              if (termStore.get().loadError) termStore.set({ loadError: '' })
-            }
-          })
-          .catch((error) => {
-            if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
-          })
+        let idleId = 0
+        let timer = 0
+        const begin = () => {
+          idleId = 0
+          timer = 0
+          if (cancelled) return
+          loadXterm()
+            .then(() => {
+              if (!cancelled) {
+                setReady(true)
+                if (termStore.get().loadError) termStore.set({ loadError: '' })
+              }
+            })
+            .catch((error) => {
+              if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
+            })
+        }
+        // Do not load xterm and spawn PowerShell in the same commit that mounts
+        // the IDE shell. An already-open drawer catches up on the next idle slot.
+        if (typeof window.requestIdleCallback === 'function') {
+          idleId = window.requestIdleCallback(begin, { timeout: 350 })
+        } else {
+          timer = window.setTimeout(begin, 32)
+        }
         return () => {
           cancelled = true
+          if (idleId && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(idleId)
+          if (timer) window.clearTimeout(timer)
         }
       }, [term.open])
       React.useEffect(() => () => {
+        spawnTokenRef.current += 1
         for (const entry of liveRef.current.values()) entry.session.dispose()
         liveRef.current.clear()
         if (bodyRef.current) bodyRef.current.textContent = ''
         termStore.set({ sessions: [], activeId: null })
       }, [])
 
+      // A shell belongs to the workspace it was opened in. Switching folders
+      // disposes the old PTYs and, if the drawer is visible, starts a fresh shell
+      // in the new root; when the drawer is closed the next open does the same.
+      const previousRootRef = React.useRef(workspaceRoot)
       React.useEffect(() => {
-        if (!ready || !term.open) return undefined
+        const previous = previousRootRef.current
+        previousRootRef.current = workspaceRoot
+        if (previous === workspaceRoot) return
+        spawnTokenRef.current += 1
+        for (const entry of liveRef.current.values()) entry.session.dispose()
+        liveRef.current.clear()
+        if (bodyRef.current) bodyRef.current.textContent = ''
+        termStore.set({ sessions: [], activeId: null, noBox: false })
+        // The mount/ready effect below depends on workspaceRoot too and will
+        // schedule exactly one replacement shell when the drawer is visible.
+      }, [workspaceRoot])
+
+      React.useEffect(() => {
+        if (!ready || !term.open || !workspaceRoot) return undefined
         if (!liveRef.current.size) spawn()
         return undefined
-      }, [ready, term.open, spawn])
+      }, [ready, term.open, workspaceRoot, spawn])
 
       // Follow the app theme: the palette is read off the rendered surface, so a
       // light theme or a themed accent shows up here without a reload.
@@ -7898,6 +8972,22 @@ window.__ModuleLoader__.load({
 .dide-find-input{flex:1 1 240px;width:auto;min-width:80px;padding:4px 8px;border-radius:5px;font-size:12px;font-family:inherit;
   border:1px solid var(--dide-border);background:transparent;outline:none;color:var(--dide-label)}
 .dide-find-input:focus{border-color:var(--dide-accent)}
+.dide-find-input:disabled{opacity:.55}
+.dide-find-wrap{display:flex;flex-direction:column;flex:none;width:100%;background:var(--dide-surface-2);
+  border-bottom:1px solid var(--dide-border)}
+.dide-find-wrap > .dide-find{border-bottom:none;background:transparent}
+.dide-find-wrap > .dide-find + .dide-find{border-top:1px solid var(--dide-border)}
+.dide-replace{padding-left:34px}
+.dide-find-toggle{padding:3px 8px;border-radius:5px;border:1px solid transparent;background:transparent;
+  color:var(--dide-label-3);font-family:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}
+.dide-find-toggle:hover{background:var(--dide-hover);color:var(--dide-label)}
+.dide-find-toggle.is-on{color:var(--dide-accent);border-color:var(--dide-accent);
+  background:color-mix(in srgb,var(--dide-accent) 14%,transparent)}
+.dide-find-btn{padding:3px 9px;border-radius:5px;border:1px solid var(--dide-border);background:transparent;
+  color:var(--dide-label-2);font-family:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}
+.dide-find-btn:hover:not(:disabled){background:var(--dide-hover);color:var(--dide-label)}
+.dide-find-btn:disabled{opacity:.45;cursor:default}
+.dide-goto-input{flex:1 1 260px;max-width:360px}
 .dide-find-count{font-size:11.5px;color:var(--dide-label-3);min-width:46px;text-align:right;font-variant-numeric:tabular-nums}
 .dide-find-case{display:inline-flex;align-items:center;gap:3px;font-size:11px;cursor:pointer;color:var(--dide-label-3)}
 .dide-find-case input{margin:0}
@@ -8402,6 +9492,14 @@ window.__ModuleLoader__.load({
           // Watch open tabs for on-disk changes (agent edits) while the IDE runs.
           startFileWatch()
           ctx.effect(() => () => window.clearInterval(watchTimer))
+
+          // Debounced localStorage draft backup. Every edit schedules one flush;
+          // saves, reverts and confirmed tab closes remove their entries.
+          const stopDraftBackup = editorStore.subscribe(scheduleDraftBackup)
+          ctx.effect(() => () => {
+            stopDraftBackup()
+            cancelDraftBackup()
+          })
 
           // Console escape hatch, so the IDE is reachable even if a host build
           // renames the header seat.

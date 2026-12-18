@@ -1,5 +1,5 @@
 // @section 27b-terminal
-// @needs API, React, h, uiStore
+// @needs API, React, editorStore, h, uiStore
     /* --------------------------------------------------------------- terminal */
 
     // A terminal **inside** the editor column: the drawer renders its own xterm and
@@ -15,6 +15,10 @@
     const TERM_KEY = 'dsh-ide:terminal'
     const TERM_MIN = 96
     const TERM_DEFAULT = 220
+    // While a terminal is active and visible its read request long-polls at this
+    // host cap. Output (including the echo of what was just typed) wakes it at
+    // once instead of waiting for the next polling tick.
+    const TERM_POLL_WAIT_MS = 1500
 
     const TERM_SAVED = (() => {
       try {
@@ -175,6 +179,20 @@
       }
     }
 
+    // Clicking `path:line[:col]` in terminal output opens the file in the editor
+    // and puts the caret on that position. Absolute paths may live in another
+    // registered workspace; relative paths resolve against the IDE workspace root.
+    async function openTerminalLocation(hit) {
+      const loc = hit && hit.path ? hit : parseTerminalLocation(hit && hit.text)
+      if (!loc) return
+      const target = resolveTerminalTarget(loc.path, uiStore.get().root || '')
+      if (!target) return
+      await openPathFromSession(target)
+      const tabs = editorStore.get().tabs
+      const tab = tabs.find((item) => item.path === target) || tabs.find((item) => item.path.toLowerCase() === target.toLowerCase())
+      if (tab && isTextTab(tab)) requestLineReveal(tab.path, loc.line, loc.col)
+    }
+
     // One live session: its own pty, its own xterm, its own host element. Hidden
     // sessions keep their process - only an explicit close ends one.
     function createTerminalSession(node, id, onState) {
@@ -193,6 +211,18 @@
       const fit = new window.FitAddon.FitAddon()
       term.loadAddon(fit)
       term.open(node)
+      let linkProvider = null
+      try {
+        if (typeof term.registerLinkProvider === 'function') {
+          linkProvider = term.registerLinkProvider(
+            createTerminalLinkProvider(term, (hit) => {
+              void openTerminalLocation(hit)
+            }),
+          )
+        }
+      } catch {
+        /* links are an enhancement; the terminal still works without them */
+      }
       const session = { id, term, fit, source: null, disposed: false, ptyId: null }
       session.kickPending = false
       session.kick = () => {}
@@ -227,16 +257,26 @@
         onState('starting', '')
         measure()
         const started = await send('pty-open', { cwd, cols: term.cols, rows: term.rows })
-        if (!started || !started.id || session.disposed) return
+        if (!started || !started.id) return
+        if (session.disposed) {
+          // The drawer unmounted or the workspace changed while pty-open was in
+          // flight: close the shell the Host just allocated instead of leaking it.
+          void postTo('pty-close', { id: started.id }).catch(() => {})
+          return
+        }
         session.ptyId = started.id
         session.shell = started.shell || 'shell'
+        // Capability flag from the Host. A newer client can briefly run against
+        // the previous Host bundle (client HMR before app restart); that Host
+        // ignores `wait`, so fall back to the old adaptive polling instead of
+        // spinning at the 10ms long-poll re-arm delay.
+        session.longPoll = started.longPoll === true
         lastCols = term.cols
         lastRows = term.rows
         onState('live', session.shell)
-        // Poll instead of stream: an ordinary request per tick, drained in order.
-        // Adaptive timing keeps a busy visible terminal responsive without
-        // hammering the Host while it is idle, hidden behind another tab, or while
-        // the drawer/page is hidden.
+        // The active visible terminal keeps one bounded long-poll in flight, so
+        // output arrives as soon as the Host receives it. Hidden sessions keep the
+        // cheap low-frequency polling: the Host buffers their output anyway.
         let offset = 0
         let received = 0
         let polling = 0
@@ -247,7 +287,8 @@
           const state = termStore.get()
           if (!state.open) return 650
           if (state.activeId !== session.id) return 350
-          return hadData ? 50 : 200
+          if (!session.longPoll) return hadData ? 50 : 200
+          return hadData ? 0 : 10
         }
         const schedulePoll = (delay) => {
           if (session.disposed || pollClosed) return
@@ -264,7 +305,13 @@
           let hadData = false
           let stop = false
           try {
-            const data = await get('pty-read', { id, offset })
+            const stateNow = termStore.get()
+            const activeNow =
+              (typeof document === 'undefined' || !document.hidden) &&
+              stateNow.open &&
+              stateNow.activeId === session.id
+            const wait = activeNow && session.longPoll ? TERM_POLL_WAIT_MS : 0
+            const data = await get('pty-read', { id, offset, wait })
             if (session.disposed || session.ptyId !== id) {
               stop = true
             } else if (data) {
@@ -311,7 +358,8 @@
         }
         void poll()
         // Input is coalesced per frame: a held key should not cost one request per
-        // character.
+        // character. Wake the pending read before sending (so an idle long-poll is
+        // already waiting) and once more after the write as a race-proof follow-up.
         let pending = ''
         let scheduled = 0
         const flush = () => {
@@ -319,11 +367,14 @@
           if (!pending || !session.ptyId) return
           const data = pending
           pending = ''
-          void send('pty-input', { id: session.ptyId, data })
+          session.kick()
+          void send('pty-input', { id: session.ptyId, data }).then(() => {
+            if (!session.disposed) session.kick()
+          })
         }
         term.onData((data) => {
           pending += data
-          if (!scheduled) scheduled = window.setTimeout(flush, 16)
+          if (!scheduled) scheduled = window.setTimeout(flush, 8)
         })
         term.onResize(({ cols, rows }) => {
           if (session.disposed) return
@@ -377,6 +428,13 @@
         if (refitFrame) window.cancelAnimationFrame(refitFrame)
         refitFrame = 0
         if (session.ptyId) void postTo('pty-close', { id: session.ptyId }).catch(() => {})
+        if (linkProvider && typeof linkProvider.dispose === 'function') {
+          try {
+            linkProvider.dispose()
+          } catch {
+            /* already released with the terminal */
+          }
+        }
         try {
           term.dispose()
         } catch {
@@ -388,6 +446,7 @@
 
     function TerminalDrawer() {
       const term = useStore(termStore)
+      const workspaceRoot = useStore(uiStore, (s) => s.root)
       const bodyRef = React.useRef(null)
       // id -> { session, host } - DOM nodes are created imperatively because xterm
       // owns its host element once mounted.
@@ -395,6 +454,9 @@
       // Plain DOM text, updated from the poll loop: a byte counter in React state
       // would re-render the drawer sixteen times a second.
       const diagRef = React.useRef(null)
+      // Invalidates a spawn that is still waiting for a laid-out drawer when the
+      // workspace changes or the drawer unmounts before its rAF chain finishes.
+      const spawnTokenRef = React.useRef(0)
 
       const activate = React.useCallback((id) => {
         termStore.set({ activeId: id })
@@ -410,6 +472,12 @@
       }, [])
 
       const spawn = React.useCallback(() => {
+        const token = ++spawnTokenRef.current
+        const cwd = uiStore.get().root || ''
+        if (!cwd) {
+          setMessage(t('msg.noSessionRoot'))
+          return
+        }
         // xterm measures its cell from the container when it opens; a box that has
         // no size yet would poison that measurement for good (xterm.js#494). Wait
         // for a laid-out drawer instead - but never forever: a box that stays empty
@@ -419,6 +487,7 @@
         // retries on its own.
         const DEADLINE = 60
         const attempt = (frames) => {
+          if (token !== spawnTokenRef.current) return
           const body = bodyRef.current
           if (!body) return
           if (!body.offsetWidth || !body.offsetHeight) {
@@ -462,7 +531,7 @@
           liveRef.current.set(id, { session, host })
           termStore.set({ sessions: [...termStore.get().sessions, { id, title: '', phase: 'starting', detail: '' }] })
           activate(id)
-          void session.start(uiStore.get().root || '')
+          void session.start(cwd)
         }
         attempt(0)
       }, [activate])
@@ -487,32 +556,66 @@
       React.useEffect(() => {
         if (!term.open) return undefined
         let cancelled = false
-        loadXterm()
-          .then(() => {
-            if (!cancelled) {
-              setReady(true)
-              if (termStore.get().loadError) termStore.set({ loadError: '' })
-            }
-          })
-          .catch((error) => {
-            if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
-          })
+        let idleId = 0
+        let timer = 0
+        const begin = () => {
+          idleId = 0
+          timer = 0
+          if (cancelled) return
+          loadXterm()
+            .then(() => {
+              if (!cancelled) {
+                setReady(true)
+                if (termStore.get().loadError) termStore.set({ loadError: '' })
+              }
+            })
+            .catch((error) => {
+              if (!cancelled) termStore.set({ loadError: String(error && error.message ? error.message : error) })
+            })
+        }
+        // Do not load xterm and spawn PowerShell in the same commit that mounts
+        // the IDE shell. An already-open drawer catches up on the next idle slot.
+        if (typeof window.requestIdleCallback === 'function') {
+          idleId = window.requestIdleCallback(begin, { timeout: 350 })
+        } else {
+          timer = window.setTimeout(begin, 32)
+        }
         return () => {
           cancelled = true
+          if (idleId && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(idleId)
+          if (timer) window.clearTimeout(timer)
         }
       }, [term.open])
       React.useEffect(() => () => {
+        spawnTokenRef.current += 1
         for (const entry of liveRef.current.values()) entry.session.dispose()
         liveRef.current.clear()
         if (bodyRef.current) bodyRef.current.textContent = ''
         termStore.set({ sessions: [], activeId: null })
       }, [])
 
+      // A shell belongs to the workspace it was opened in. Switching folders
+      // disposes the old PTYs and, if the drawer is visible, starts a fresh shell
+      // in the new root; when the drawer is closed the next open does the same.
+      const previousRootRef = React.useRef(workspaceRoot)
       React.useEffect(() => {
-        if (!ready || !term.open) return undefined
+        const previous = previousRootRef.current
+        previousRootRef.current = workspaceRoot
+        if (previous === workspaceRoot) return
+        spawnTokenRef.current += 1
+        for (const entry of liveRef.current.values()) entry.session.dispose()
+        liveRef.current.clear()
+        if (bodyRef.current) bodyRef.current.textContent = ''
+        termStore.set({ sessions: [], activeId: null, noBox: false })
+        // The mount/ready effect below depends on workspaceRoot too and will
+        // schedule exactly one replacement shell when the drawer is visible.
+      }, [workspaceRoot])
+
+      React.useEffect(() => {
+        if (!ready || !term.open || !workspaceRoot) return undefined
         if (!liveRef.current.size) spawn()
         return undefined
-      }, [ready, term.open, spawn])
+      }, [ready, term.open, workspaceRoot, spawn])
 
       // Follow the app theme: the palette is read off the rendered surface, so a
       // light theme or a themed accent shows up here without a reload.

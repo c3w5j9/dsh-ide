@@ -1,5 +1,5 @@
 // @section 29-apply
-// @needs DEBUG, clientCtx, revStore, uiStore, watchTimer
+// @needs DEBUG, clientCtx, editorStore, revStore, uiStore, watchTimer
     /* ------------------------------------------------------------------ apply */
 
     return {
@@ -60,6 +60,14 @@
           // Watch open tabs for on-disk changes (agent edits) while the IDE runs.
           startFileWatch()
           ctx.effect(() => () => window.clearInterval(watchTimer))
+
+          // Debounced localStorage draft backup. Every edit schedules one flush;
+          // saves, reverts and confirmed tab closes remove their entries.
+          const stopDraftBackup = editorStore.subscribe(scheduleDraftBackup)
+          ctx.effect(() => () => {
+            stopDraftBackup()
+            cancelDraftBackup()
+          })
 
           // Console escape hatch, so the IDE is reachable even if a host build
           // renames the header seat.

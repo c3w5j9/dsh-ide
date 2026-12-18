@@ -1,5 +1,5 @@
 // @section 27-popups
-// @needs DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, React, currentTheme, findStore, h, menuStore, paletteStore, uiStore
+// @needs DEBUG, DEFAULT_LEFT, DEFAULT_RIGHT, React, caretStore, currentTheme, dirtyUnloadAllowed, findStore, gotoStore, h, menuStore, paletteStore, uiStore
     /* ------------------------------------------------------ popups & palette */
 
     function ContextMenu() {
@@ -171,6 +171,17 @@
       setMessage(t('msg.locateFailed', { path }))
     }
 
+    function reloadClient() {
+      const count = dirtyTabCount()
+      if (count && !window.confirm(t('dialog.reloadDirty', { count }))) return false
+      const backup = flushDraftBackups()
+      if (backup.failed > 0 && !window.confirm(t('dialog.reloadDraftFailed', { count: backup.failed }))) return false
+      saveIdeState()
+      dirtyUnloadAllowed = true
+      window.location.reload()
+      return true
+    }
+
     const MemoRootPath = React.memo(RootPath)
     const MemoChatPane = React.memo(ChatPane)
     const MemoFilePane = React.memo(FilePane)
@@ -192,16 +203,51 @@
       const refsRef = React.useRef({})
       const mainRef = React.useRef(null)
       const [mainWidth, setMainWidth] = React.useState(0)
+      // Enter the IDE in painted stages instead of mounting every heavy pane in
+      // the click's first commit. 0 = shell, 1 = files, 2 = editor, 3 = chat,
+      // 4 = terminal. Each step waits for two frames: the first lets the browser
+      // paint what is already mounted, the second commits the next panel.
+      const [stage, setStage] = React.useState(0)
       // Dragging a divider means the user picked widths on purpose; the automatic
       // rule steps back until the window itself is resized again.
       const [manual, setManual] = React.useState(false)
       const measuredRef = React.useRef(0)
       refsRef.current.content = contentRef
       refsRef.current.composer = composerRef
-      useChatRelocation(open, sessionId, refsRef)
+      useChatRelocation(open && stage >= 3, sessionId, refsRef)
       const [theme, setTheme] = React.useState(readTheme)
 
       currentTheme = theme
+
+      React.useEffect(() => {
+        if (!open) {
+          if (stage !== 0) setStage(0)
+          return undefined
+        }
+        if (stage >= 4) return undefined
+        let cancelled = false
+        let first = 0
+        let second = 0
+        const raf =
+          typeof window.requestAnimationFrame === 'function'
+            ? window.requestAnimationFrame.bind(window)
+            : (fn) => window.setTimeout(fn, 16)
+        const cancel =
+          typeof window.cancelAnimationFrame === 'function'
+            ? window.cancelAnimationFrame.bind(window)
+            : window.clearTimeout.bind(window)
+        first = raf(() => {
+          if (cancelled) return
+          second = raf(() => {
+            if (!cancelled) setStage((value) => Math.min(4, value + 1))
+          })
+        })
+        return () => {
+          cancelled = true
+          if (first) cancel(first)
+          if (second) cancel(second)
+        }
+      }, [open, stage])
 
       React.useEffect(() => {
         if (!open) return undefined
@@ -321,6 +367,11 @@
           // Esc used to close the whole mode, which made an accidental keypress
           // look like the IDE "disappeared". Closing is now explicit only.
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            if (event.altKey) {
+              event.preventDefault()
+              void saveAllTabs()
+              return
+            }
             const active = activeTab()
             if (active) {
               event.preventDefault()
@@ -329,7 +380,7 @@
           }
           if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === 'r') {
             event.preventDefault()
-            window.location.reload()
+            reloadClient()
             return
           }
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
@@ -337,6 +388,27 @@
             if (isTextTab(activeTab())) {
               event.preventDefault()
               findStore.set({ open: true })
+            }
+          }
+          if (combo && !event.altKey && event.key.toLowerCase() === 'h') {
+            const active = activeTab()
+            if (active && isTextTab(active)) {
+              event.preventDefault()
+              findStore.set({ open: true, replaceOpen: true })
+              window.requestAnimationFrame(() => {
+                const selector = findStore.get().query ? '.dide-replace .dide-find-input' : '.dide-find-wrap .dide-find-input'
+                const input = document.querySelector(selector)
+                if (input && typeof input.focus === 'function') input.focus()
+              })
+            }
+          }
+          if (combo && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'g') {
+            const active = activeTab()
+            if (active && isTextTab(active)) {
+              event.preventDefault()
+              if (active.mode !== 'edit') patchTab(active.path, () => ({ mode: 'edit' }))
+              const at = caretStore.get()
+              gotoStore.set({ open: true, value: String(at.line || 1) + ':' + String(at.col || 1) })
             }
           }
           if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'e') {
@@ -352,15 +424,31 @@
           }
         }
         window.addEventListener('keydown', onKey, true)
-        // A reload (Ctrl+Alt+R or a crash) must land back in the same place too.
-        window.addEventListener('beforeunload', saveIdeState)
+        // Save both the view snapshot and unsaved drafts. A real browser
+        // refresh/close with dirty tabs asks first; our explicit reload helper
+        // has already asked and set dirtyUnloadAllowed.
+        const onBeforeUnload = (event) => {
+          saveIdeState()
+          flushDraftBackups()
+          if (dirtyTabCount() > 0 && !dirtyUnloadAllowed) {
+            event.preventDefault()
+            event.returnValue = ''
+            return ''
+          }
+          return undefined
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
         return () => {
           window.removeEventListener('keydown', onKey, true)
-          window.removeEventListener('beforeunload', saveIdeState)
+          window.removeEventListener('beforeunload', onBeforeUnload)
         }
       }, [open])
 
       if (!open) return null
+      const showFiles = stage >= 1
+      const showEditor = stage >= 2
+      const showChat = stage >= 3
+      const showTerminal = stage >= 4
 
       return h(
         'div',
@@ -399,7 +487,7 @@
               type: 'button',
               className: 'dide-top-btn',
               title: t('topbar.reloadHint'),
-              onClick: () => window.location.reload(),
+              onClick: () => reloadClient(),
             },
             t('topbar.reload'),
           ),
@@ -413,11 +501,17 @@
         h(
           'div',
           { className: 'dide-main' + (compact ? ' dide-main-compact' : ''), ref: mainRef },
-          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, h(MemoFilePane)),
+          h('div', { className: 'dide-pane dide-pane-left', style: { width: paneLeft + 'px' } }, showFiles ? h(MemoFilePane) : null),
           h(Resizer, { side: 'left', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-mid' }, h(MemoEditorPane), h(MemoTerminalDrawer), h(MemoStatusBar)),
+          h(
+            'div',
+            { className: 'dide-pane dide-pane-mid' },
+            showEditor ? h(MemoEditorPane) : null,
+            showTerminal ? h(MemoTerminalDrawer) : null,
+            showEditor ? h(MemoStatusBar) : null,
+          ),
           h(Resizer, { side: 'right', onGrab: grab }),
-          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, h(MemoChatPane, { contentRef, composerRef })),
+          h('div', { className: 'dide-pane dide-pane-right', style: { width: paneRight + 'px' } }, showChat ? h(MemoChatPane, { contentRef, composerRef }) : null),
         ),
         h(FolderPicker),
         h(WorkspaceMenu),
