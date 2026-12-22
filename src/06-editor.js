@@ -174,12 +174,19 @@
       let lineCount = text ? 1 : 0
       let longest = 0
       let lineStart = 0
+      // Line starts are cheap (one number per line) and let the wrapped-text
+      // reader slice a visible line on demand. plainMode previously kept no
+      // line table at all, which forced any virtualised plain renderer to
+      // split the whole document again.
+      const starts = []
+      if (text) starts.push(0)
       for (let index = 0; index < text.length; index += 1) {
         if (text.charCodeAt(index) !== 10) continue
         const length = index - lineStart
         if (length > longest) longest = length
         lineCount += 1
         lineStart = index + 1
+        starts.push(lineStart)
       }
       if (text && text.length - lineStart > longest) longest = text.length - lineStart
 
@@ -195,15 +202,8 @@
       )
 
       let rows = []
-      let starts = []
       if (!plainMode && text) {
         rows = text.split('\n')
-        starts = new Array(rows.length)
-        let at = 0
-        for (let index = 0; index < rows.length; index += 1) {
-          starts[index] = at
-          at += rows[index].length + 1
-        }
       }
       const doc = { text, rows, starts, plainMode, longest, lineCount: Math.max(rows.length || lineCount, 1) }
 
@@ -214,6 +214,20 @@
       }
       return doc
     }
+
+    // >>> testable:doc-line
+    // One line's text for either document flavour. Highlighted documents keep
+    // their split rows; plainMode keeps only line starts and slices the line on
+    // demand, so a 40k-line log never becomes 40k strings just to draw a screen.
+    function docLineText(doc, index) {
+      if (!doc || index < 0) return ''
+      if (doc.rows && index < doc.rows.length) return doc.rows[index]
+      if (!doc.starts || doc.starts[index] === undefined) return ''
+      const start = doc.starts[index]
+      const end = index + 1 < doc.starts.length ? doc.starts[index + 1] - 1 : doc.text.length
+      return doc.text.slice(start, Math.max(start, end))
+    }
+    // <<< testable:doc-line
 
     async function openFile(path) {
       const state = editorStore.get()

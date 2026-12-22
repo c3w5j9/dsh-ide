@@ -1,5 +1,5 @@
 // @section 20-treeview
-// @needs React, editorStore, h, searchStore, treeStore, uiStore
+// @needs React, editRequestStore, editorStore, h, searchStore, treeStore, uiStore
     const FILE_COLORS = {
       py: '#3572a5',
       js: '#e0c53c',
@@ -162,26 +162,18 @@
       revealRange(hit.path, start + offset, start + offset + Math.max(1, length))
     }
 
-    // The textarea only exists after React renders the tab (and possibly after a
-    // mode switch), so the range is applied on the next frames.
+    // The editor opens in its native-scrolling reading surface. Asking for an
+    // exact selection switches that tab into the textarea editing surface and
+    // the editor applies the range once it is mounted.
     function revealRange(path, start, end) {
-      let tries = 10
-      const attempt = () => {
-        const state = editorStore.get()
-        if (state.active !== path) return
-        const node = document.querySelector('.dide-textarea')
-        if (!node) {
-          tries -= 1
-          if (tries > 0) window.requestAnimationFrame(attempt)
-          return
-        }
-        node.focus()
-        node.setSelectionRange(start, end)
-        const text = node.value || ''
-        const line = text.slice(0, start).split('\n').length
-        node.scrollTop = Math.max(0, (line - 1) * 20 - Math.round(node.clientHeight / 2))
-      }
-      window.requestAnimationFrame(attempt)
+      const safeStart = Math.max(0, Number(start) || 0)
+      const safeEnd = Math.max(safeStart, Number(end) || 0)
+      editRequestStore.set({
+        path,
+        start: safeStart,
+        end: safeEnd,
+        nonce: (editRequestStore.get().nonce || 0) + 1,
+      })
     }
 
     // Expand every folder between the workspace root and the file, then bring its

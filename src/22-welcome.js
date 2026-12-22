@@ -18,6 +18,7 @@
         ['Ctrl+F', t('keys.find')],
         ['Ctrl+H', t('keys.replace')],
         ['Ctrl+G', t('keys.goto')],
+        ['F12', t('keys.gotoDef')],
         ['Ctrl+J', t('keys.terminal')],
         ['Ctrl+Alt+R', t('keys.reload')],
         ['Tab', t('keys.tab')],

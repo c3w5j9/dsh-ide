@@ -207,6 +207,7 @@
   font-family:var(--dide-mono);font-size:12.5px;line-height:20px;
   text-rendering:optimizeSpeed;font-variant-ligatures:none;
   color:var(--dide-label-3);user-select:none}
+.dide-gutter-inner{will-change:transform}
 .dide-gutter-line{height:20px}
 .dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
@@ -218,9 +219,36 @@
 .dide-code > .dide-hl:not(.dide-hl-plain){padding:0}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
-.dide-hl-move{width:max-content;min-width:100%;padding:8px 12px;box-sizing:border-box;white-space:pre}
+.dide-hl-move{width:max-content;min-width:100%;padding:8px 12px;box-sizing:border-box;white-space:pre;will-change:transform}
 .dide-hl-line{height:20px;white-space:pre}
 .dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
+/* Reading surface: one native scroller. Only the visible band of rows is in
+   the DOM and the content's vertical padding stands in for every row outside
+   it, so the compositor scrolls already-painted rows without waiting for a
+   scroll handler to move a second layer. Same font metrics as the textarea. */
+.dide-read{grid-area:1/1;min-width:0;min-height:0;overflow:auto;position:relative;background:transparent;outline:none;
+  font-family:var(--dide-mono);font-size:12.5px;line-height:20px;tab-size:2;white-space:pre;
+  text-rendering:optimizeSpeed;font-variant-ligatures:none;color:var(--dide-label);
+  contain:layout paint style;overscroll-behavior:contain}
+.dide-read-content{width:max-content;box-sizing:border-box;padding:8px 12px;white-space:pre}
+.dide-read-row{height:20px;white-space:pre}
+.dide-textarea-hidden{display:none}
+.dide-code > .dide-textarea.dide-textarea-visible{color:var(--dide-label);-webkit-text-fill-color:currentColor}
+/* Editor scrollbars are the scrollers' own native bars: the browser paints and
+   drags the thumb with the scroll offset, so it can never step or oscillate
+   behind the content. They live in the 10px gutter the JS rail used to own
+   (the rail is no longer rendered in the editor), are quiet until the pane is
+   hovered or focused, and match the minimap's palette. */
+.dide-read::-webkit-scrollbar,.dide-textarea::-webkit-scrollbar{width:10px;height:0}
+.dide-read::-webkit-scrollbar-track,.dide-textarea::-webkit-scrollbar-track{background:transparent}
+.dide-read::-webkit-scrollbar-corner,.dide-textarea::-webkit-scrollbar-corner{background:transparent}
+.dide-read::-webkit-scrollbar-thumb,.dide-textarea::-webkit-scrollbar-thumb{
+  background:transparent;border:2px solid transparent;border-radius:6px;background-clip:padding-box}
+.dide-read:hover::-webkit-scrollbar-thumb,.dide-read:focus::-webkit-scrollbar-thumb,
+.dide-textarea:hover::-webkit-scrollbar-thumb,.dide-textarea:focus::-webkit-scrollbar-thumb{
+  background:var(--dide-rail-fill-live);border:2px solid transparent;background-clip:padding-box}
+.dide-read::-webkit-scrollbar-thumb:hover,.dide-textarea::-webkit-scrollbar-thumb:hover{
+  background:var(--dide-rail-edge-live)}
 .dide-banner-quiet{color:var(--dide-label-3)}
 .dide-textarea{color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--dide-label)}
 .dide-textarea::selection{background:color-mix(in srgb,var(--dide-accent) 34%,transparent)}
@@ -233,12 +261,16 @@
 .dide-root[data-dide-theme="dark"]{
   --dide-tk-str:#ce9178;--dide-tk-com:#6a9955;--dide-tk-num:#b5cea8;--dide-tk-kw:#c586c0;
   --dide-tk-fn:#dcdcaa;--dide-tk-tag:#569cd6;--dide-tk-attr:#9cdcfe;--dide-tk-var:#9cdcfe;
+  --dide-tk-type:#4ec9b0;--dide-tk-builtin:#4fc1ff;--dide-tk-const:#569cd6;--dide-tk-prop:#9cdcfe;
+  --dide-tk-meta:#dcdcaa;
   --dide-rail-fill:rgba(226,230,236,.10);--dide-rail-edge:rgba(226,230,236,.22);
   --dide-rail-fill-live:rgba(226,230,236,.18);--dide-rail-edge-live:rgba(226,230,236,.30)
 }
 .dide-root[data-dide-theme="light"]{
   --dide-tk-str:#a31515;--dide-tk-com:#008000;--dide-tk-num:#098658;--dide-tk-kw:#af00db;
   --dide-tk-fn:#795e26;--dide-tk-tag:#800000;--dide-tk-attr:#e50000;--dide-tk-var:#0070c1;
+  --dide-tk-type:#267f99;--dide-tk-builtin:#0070c1;--dide-tk-const:#0000ff;--dide-tk-prop:#001080;
+  --dide-tk-meta:#795e26;
   --dide-rail-fill:rgba(60,66,78,.09);--dide-rail-edge:rgba(60,66,78,.22);
   --dide-rail-fill-live:rgba(60,66,78,.16);--dide-rail-edge-live:rgba(60,66,78,.30)
 }
@@ -246,6 +278,9 @@
 .dide-tk-num{color:var(--dide-tk-num)}.dide-tk-kw{color:var(--dide-tk-kw)}
 .dide-tk-fn{color:var(--dide-tk-fn)}.dide-tk-tag{color:var(--dide-tk-tag)}
 .dide-tk-attr{color:var(--dide-tk-attr)}.dide-tk-var{color:var(--dide-tk-var)}
+.dide-tk-type{color:var(--dide-tk-type)}.dide-tk-builtin{color:var(--dide-tk-builtin)}
+.dide-tk-const{color:var(--dide-tk-const)}.dide-tk-prop{color:var(--dide-tk-prop)}
+.dide-tk-meta{color:var(--dide-tk-meta)}
 .dide-chat{display:flex;flex-direction:column;min-height:0;flex:1;position:relative}
 .dide-chat-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;padding-top:2px}
 .dide-chat-foot{flex:none;display:flex;flex-direction:column;min-height:0;
@@ -311,8 +346,6 @@
 /* The divider hairline sits on the mid pane's edge, so the scrollbar rail ends
    where the line begins instead of leaving a 3px gap. */
 .dide-resizer-right .dide-resizer-grip{margin:0 auto 0 0}
-.dide-textarea{scrollbar-width:none}
-.dide-textarea::-webkit-scrollbar{width:0;height:0}
 .dide-image-wrap{flex:1;min-height:0;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;
   background-image:
     linear-gradient(45deg,var(--dide-check) 25%,transparent 25%,transparent 75%,var(--dide-check) 75%),

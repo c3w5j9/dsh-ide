@@ -178,10 +178,15 @@ function sheetOf(name) {
 
 // Walks the sheet the way a CSS parser does: strings and comments are opaque, and a
 // `{` seen while a declaration list is open means a rule got nested into a rule.
+// Group at-rules (@supports / @media / ...) and @keyframes are the deliberate
+// exceptions: they own nested rule blocks, so track what kind of block each
+// brace opened instead of treating every depth > 0 brace as an error.
+const GROUP_AT_RULE = /^@(?:supports|media|layer|container|scope|document)\b/i
+const KEYFRAMES_AT_RULE = /^@(?:-webkit-)?keyframes\b/i
 function scanSheet(label, text) {
   const problems = []
   const rules = []
-  let depth = 0
+  const stack = []
   let buffer = ''
   let quote = null
   let comment = false
@@ -209,24 +214,34 @@ function scanSheet(label, text) {
       continue
     }
     if (ch === '{') {
-      if (depth === 0) rules.push(buffer.trim().replace(/\s+/g, ' '))
-      else problems.push(`${label}: a block opens inside the declaration list of "${buffer.trim().split(/[;\n]/).pop().trim()}"`)
+      const prelude = buffer.trim().replace(/\s+/g, ' ')
+      const parent = stack[stack.length - 1]
+      if (!parent) {
+        rules.push(prelude)
+        stack.push(KEYFRAMES_AT_RULE.test(prelude) ? 'keyframes' : GROUP_AT_RULE.test(prelude) ? 'group' : 'rule')
+      } else if (parent === 'group') {
+        rules.push(prelude)
+        if (prelude.startsWith('@')) stack.push(KEYFRAMES_AT_RULE.test(prelude) ? 'keyframes' : GROUP_AT_RULE.test(prelude) ? 'group' : 'rule')
+        else stack.push('rule')
+      } else if (parent === 'keyframes') {
+        stack.push('keyframe')
+      } else {
+        problems.push(`${label}: a block opens inside the declaration list of "${buffer.trim().split(/[;\n]/).pop().trim()}"`)
+        stack.push('rule')
+      }
       buffer = ''
-      depth += 1
       continue
     }
     if (ch === '}') {
-      depth -= 1
-      if (depth < 0) {
+      if (!stack.length) {
         problems.push(`${label}: unmatched "}"`)
-        depth = 0
-      }
+      } else stack.pop()
       buffer = ''
       continue
     }
     buffer += ch
   }
-  if (depth !== 0) problems.push(`${label}: ${depth} unclosed block(s)`)
+  if (stack.length !== 0) problems.push(`${label}: ${stack.length} unclosed block(s)`)
   return { rules, problems }
 }
 

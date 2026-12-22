@@ -2,6 +2,7 @@
 // @needs React
     /* ------------------------------------------------------------------ store */
 
+    // >>> testable:store-hook
     function createStore(initial) {
       let state = initial
       const listeners = new Set()
@@ -22,36 +23,39 @@
     // (the tree root, the status message, the search overlay flag) pass a
     // selector so unrelated writes - especially a divider drag updating left /
     // right on every frame - do not re-render their whole subtree.
+    // Snapshot tracking must never be refreshed silently: the store can change
+    // after this render returned but before React runs the effect that
+    // subscribes. Updating the snapshot there without a forced render left a
+    // pane showing the previous value forever (the first-open empty tree was
+    // exactly this: root was null when FilePane rendered, arrived before the
+    // effect, and the pane never heard about it).
     function useStore(store, select) {
       const [, force] = React.useReducer((x) => x + 1, 0)
       const selectRef = React.useRef(select)
       selectRef.current = select
-      const snapshotRef = React.useRef(undefined)
-      const hasSnapshot = React.useRef(false)
       const read = () => {
         const pick = selectRef.current
         return pick ? pick(store.get()) : store.get()
       }
-      if (!hasSnapshot.current) {
-        snapshotRef.current = read()
-        hasSnapshot.current = true
-      }
+      const value = read()
+      // What this render actually painted. A store write that lands between
+      // render and subscription is caught by the effect's first sync().
+      const renderedRef = React.useRef(value)
+      renderedRef.current = value
       React.useEffect(() => {
-        snapshotRef.current = read()
-        return store.subscribe(() => {
+        const sync = () => {
           const next = read()
-          if (selectRef.current) {
-            if (Object.is(next, snapshotRef.current)) return
-            snapshotRef.current = next
-            force()
-            return
-          }
-          snapshotRef.current = next
+          if (Object.is(next, renderedRef.current)) return
+          renderedRef.current = next
           force()
-        })
+        }
+        const unsubscribe = store.subscribe(sync)
+        sync()
+        return unsubscribe
       }, [store])
-      return read()
+      return value
     }
+    // <<< testable:store-hook
 
     // The bundle revision this page actually loaded. Shown in the status bar so
     // "did my edit land?" is answerable without a restart or a screenshot.
@@ -104,6 +108,10 @@
       replaceOpen: false,
       tick: 0,
     })
+    // A content-search hit asks the editor to enter edit mode and select an
+    // exact range. The editor surface owns when that is applied; the tree only
+    // records the request so no DOM polling is needed.
+    const editRequestStore = createStore({ path: null, start: 0, end: 0, nonce: 0 })
     // Ctrl+G inline prompt and the cross-component "reveal this line" request
     // used by go-to-line and clickable terminal paths.
     const gotoStore = createStore({ open: false, value: '' })

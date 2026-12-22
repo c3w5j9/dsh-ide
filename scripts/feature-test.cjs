@@ -356,6 +356,881 @@ const guards = [
 ]
 for (const [name, ok] of guards) check(name, ok)
 
+console.log('\n--- store subscription hook ---')
+// The store hook subscribes in an effect, which runs after render. A write
+// that lands in between must still schedule a render; otherwise the pane stays
+// frozen on the value it painted before the write. This mini renderer models
+// exactly that ordering: render -> store write -> flush effects -> settle.
+const buildStoreHook = new Function('React', slice('store-hook') + '\nreturn { createStore, useStore }')
+function mountStoreHook(initial, select) {
+  const hooks = []
+  let cursor = 0
+  let dirty = false
+  let renders = 0
+  let pendingEffects = []
+  let mounted = true
+  let output
+  const React = {
+    useReducer(reducer, initialArg) {
+      const at = cursor++
+      if (!hooks[at]) hooks[at] = { state: initialArg }
+      const slot = hooks[at]
+      return [
+        slot.state,
+        (action) => {
+          slot.state = reducer(slot.state, action)
+          dirty = true
+        },
+      ]
+    },
+    useRef(initialArg) {
+      const at = cursor++
+      if (!hooks[at]) hooks[at] = { current: initialArg }
+      return hooks[at]
+    },
+    useEffect(fn, deps) {
+      const at = cursor++
+      if (!hooks[at]) hooks[at] = { deps: null, cleanup: null }
+      const slot = hooks[at]
+      const changed = !slot.deps || !deps || deps.some((dep, index) => !Object.is(dep, slot.deps[index]))
+      if (!changed) return
+      slot.deps = deps
+      pendingEffects.push({ slot, fn })
+    },
+  }
+  const { createStore, useStore } = buildStoreHook(React)
+  const store = createStore(initial)
+  const render = () => {
+    cursor = 0
+    dirty = false
+    pendingEffects = []
+    renders += 1
+    output = useStore(store, select)
+  }
+  const settle = () => {
+    let guard = 0
+    while (mounted && guard < 50) {
+      guard += 1
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const entry of effects) {
+        if (typeof entry.slot.cleanup === 'function') entry.slot.cleanup()
+        const cleanup = entry.fn()
+        entry.slot.cleanup = typeof cleanup === 'function' ? cleanup : null
+      }
+      if (dirty) {
+        render()
+        continue
+      }
+      if (!pendingEffects.length) break
+    }
+  }
+  const unmount = () => {
+    mounted = false
+    for (const slot of hooks) {
+      if (slot && typeof slot.cleanup === 'function') slot.cleanup()
+    }
+  }
+  render()
+  return {
+    get value() {
+      return output
+    },
+    get renders() {
+      return renders
+    },
+    store,
+    settle,
+    unmount,
+  }
+}
+{
+  const pane = mountStoreHook({ open: false, root: null }, (s) => s.root)
+  check('store hook renders the initial selected value', pane.value === null && pane.renders === 1)
+  // The first open: open flips first, the root arrives before the effect that
+  // subscribes has run. The pane must not be left on "unbound" forever.
+  pane.store.set({ open: true })
+  pane.store.set({ root: 'D:\\repo' })
+  pane.settle()
+  check('root written between render and subscription reaches the pane', pane.value === 'D:\\repo', `value=${JSON.stringify(pane.value)} renders=${pane.renders}`)
+  check('the late write forces one extra render', pane.renders === 2, String(pane.renders))
+
+  pane.store.set({ root: 'D:\\other' })
+  pane.settle()
+  check('later selected changes still re-render', pane.value === 'D:\\other' && pane.renders === 3, `value=${pane.value} renders=${pane.renders}`)
+
+  pane.store.set({ open: false, message: 'unrelated' })
+  pane.settle()
+  check('unrelated writes do not re-render a selected pane', pane.value === 'D:\\other' && pane.renders === 3, `renders=${pane.renders}`)
+
+  pane.unmount()
+  pane.store.set({ root: 'D:\\after-unmount' })
+  pane.settle()
+  check('unmount removes the subscription', pane.value === 'D:\\other' && pane.renders === 3, `value=${pane.value} renders=${pane.renders}`)
+}
+{
+  const whole = mountStoreHook({ root: null, left: 268 })
+  whole.store.set({ root: 'D:\\repo' })
+  whole.settle()
+  check('selector-less subscribers also catch writes before subscribing', whole.value.root === 'D:\\repo' && whole.renders === 2, `value=${JSON.stringify(whole.value)} renders=${whole.renders}`)
+}
+
+console.log('\n--- language highlighting & go-to-definition ---')
+const lang = load('language', {}, [
+  'languageOfPath',
+  'highlightModelFor',
+  'highlightPartsFor',
+  'findDefinitionAt',
+  'hlTokenAt',
+  'hlImportBindings',
+  'hlImportCandidateFiles',
+  'hlDefinitionNamed',
+  'hlRowHtml',
+])
+function modelText(model) {
+  return model.lines.map((parts) => parts.map((p) => (typeof p === 'string' ? p : p.text)).join('')).join('\n')
+}
+function idents(model, text, role, kind) {
+  return model.idents.filter(
+    (t) => t.text === text && (role === undefined || t.role === role) && (kind === undefined || t.kind === kind),
+  )
+}
+function jump(model, source, needle, from) {
+  const at = source.indexOf(needle, from || 0)
+  if (at < 0) return null
+  return lang.findDefinitionAt(model, at)
+}
+{
+  const cases = [
+    ['src/app.TSX', 'ts'],
+    ['scripts/run.mjs', 'js'],
+    ['main.py', 'python'],
+    ['Main.java', 'java'],
+    ['engine.c', 'c'],
+    ['engine.cpp', 'cpp'],
+    ['App.cs', 'csharp'],
+    ['main.go', 'go'],
+    ['lib.rs', 'rust'],
+    ['index.html', 'html'],
+    ['theme.scss', 'scss'],
+    ['data.jsonc', 'json'],
+    ['compose.yaml', 'yaml'],
+    ['settings.ps1', 'powershell'],
+    ['query.sql', 'sql'],
+    ['notes.txt', 'plain'],
+  ]
+  const wrong = cases.filter(([path, want]) => lang.languageOfPath(path) !== want)
+  check('language detection covers the bundled language families', wrong.length === 0, JSON.stringify(wrong))
+}
+{
+  const source = [
+    "import { readFile } from 'node:fs'",
+    'const MAX_COUNT = 10',
+    'let total = 0',
+    'function addItem(item, quantity = 1) {',
+    '  total += quantity',
+    '  console.log(item, total)',
+    '  return total',
+    '}',
+    'const multiply = (a, b) => a * b',
+    'const product = multiply(2, 3)',
+    'console.log(MAX_COUNT, product)',
+    'class Cart {',
+    '  constructor(name) {',
+    '    this.name = name',
+    '  }',
+    '  add(item) {',
+    '    return addItem(item)',
+    '  }',
+    '}',
+    'const cart = new Cart("main")',
+    "cart.add('apple')",
+    '',
+  ].join('\n')
+  const model = lang.highlightModelFor(source, 'js')
+  check('JS model round-trips every character', modelText(model) === source)
+  check('JS declaration names and roles are recognised',
+    idents(model, 'addItem', 'def', 'function').length === 1 &&
+    idents(model, 'item', 'def', 'param').length === 2 &&
+    idents(model, 'quantity', 'def', 'param').length === 1 &&
+    idents(model, 'multiply', 'def', 'function').length === 1 &&
+    idents(model, 'Cart', 'def', 'type').length === 1 &&
+    idents(model, 'add', 'def', 'function').length === 1,
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  check('JS members and calls get function/property/builtin classes',
+    idents(model, 'log', 'ref', 'function').length >= 2 &&
+    idents(model, 'name', 'def', 'property').length === 1 &&
+    idents(model, 'add', 'ref', 'function').length === 1 &&
+    model.idents.some((t) => t.text === 'console' && t.cls === 'builtin'),
+  )
+  const call = jump(model, source, 'addItem(item)', source.indexOf('return addItem'))
+  check('JS call jumps to its function declaration', call && call.name === 'addItem' && call.line === 4 && call.kind === 'function', JSON.stringify(call && { line: call.line, kind: call.kind }))
+  const param = jump(model, source, 'item', source.indexOf('console.log(item'))
+  check('JS parameter use resolves inside its own function', param && param.line === 4 && param.kind === 'param', JSON.stringify(param && { line: param.line, kind: param.kind }))
+  const total = jump(model, source, 'total +=', 0)
+  check('JS local variable resolves to its let binding', total && total.line === 3 && total.kind === 'variable', JSON.stringify(total && { line: total.line }))
+  const arrow = jump(model, source, 'multiply(2, 3)', 0)
+  check('JS arrow function assigned to const is jumpable', arrow && arrow.line === 9 && arrow.kind === 'function', JSON.stringify(arrow && { line: arrow.line, kind: arrow.kind }))
+  const constant = jump(model, source, 'MAX_COUNT', source.lastIndexOf('MAX_COUNT'))
+  check('JS constant reference resolves to its const declaration', constant && constant.line === 2 && constant.kind === 'variable', JSON.stringify(constant && { line: constant.line }))
+  const method = jump(model, source, 'add', source.lastIndexOf("cart.add"))
+  check('JS method call resolves to the class method', method && method.line === 16 && method.kind === 'function', JSON.stringify(method && { line: method.line }))
+  const field = jump(model, source, 'name', source.indexOf('this.name') + 6)
+  check('JS this.field resolves to its assigned property definition', field && field.line === 14 && field.kind === 'property', JSON.stringify(field && { line: field.line, kind: field.kind }))
+  check('JS keywords/literals are not jump targets', lang.findDefinitionAt(model, source.indexOf('console')) === null && lang.findDefinitionAt(model, source.indexOf('return')) === null)
+  const classes = new Set(model.lines.flatMap((parts) => parts.filter((p) => typeof p === 'object').map((p) => p.cls)))
+  check('JS parts carry keyword, string, function, variable, property and type colours', ['kw', 'str', 'fn', 'var', 'prop', 'type'].every((c) => classes.has(c)), [...classes].join(','))
+  check('line-local fallback still highlights a standalone snippet', lang.highlightPartsFor('function hi(name) { return name }', 'js').some((p) => p.cls === 'fn') && lang.highlightPartsFor('function hi(name) { return name }', 'js').some((p) => p.cls === 'kw'))
+}
+{
+  const source = [
+    'import os',
+    'from pathlib import Path',
+    'MAX_SIZE = 4',
+    '',
+    'class Store:',
+    '    def __init__(self, name):',
+    '        self.name = name',
+    '        self.items = []',
+    '',
+    '    def add(self, item, count=1):',
+    '        total = count + len(self.items)',
+    '        for index, value in enumerate(self.items):',
+    '            print(value)',
+    '        return total',
+    '',
+    'def main():',
+    '    s = Store("x")',
+    '    s.add("apple")',
+    '    return s',
+    '',
+  ].join('\n')
+  const model = lang.highlightModelFor(source, 'python')
+  check('Python model round-trips', modelText(model) === source)
+  check('Python def/class/params/self attributes are classified',
+    idents(model, 'Store', 'def', 'type').length === 1 &&
+    idents(model, '__init__', 'def', 'function').length === 1 &&
+    idents(model, 'name', 'def', 'param').length === 1 &&
+    idents(model, 'self', 'def', 'param').length === 2 &&
+    idents(model, 'items', 'def', 'property').length === 1 &&
+    idents(model, 'item', 'def', 'param').length === 1 &&
+    idents(model, 'total', 'def', 'variable').length === 1 &&
+    idents(model, 'MAX_SIZE', 'def', 'variable').length === 1 &&
+    idents(model, 'MAX_SIZE', 'def', 'variable')[0].cls === 'const',
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const addCall = jump(model, source, 'add("apple")', 0)
+  check('Python method call jumps to the method', addCall && addCall.line === 10 && addCall.kind === 'function', JSON.stringify(addCall && { line: addCall.line }))
+  const itemUse = jump(model, source, 'item', source.indexOf('count +') - 40)
+  check('Python parameter use inside method resolves', itemUse && itemUse.line === 10 && itemUse.kind === 'param', JSON.stringify(itemUse && { line: itemUse.line, kind: itemUse.kind }))
+  const attr = jump(model, source, 'items', source.indexOf('len(self.items)') + 8)
+  check('Python self.attr resolves to its assignment', attr && attr.line === 8 && attr.kind === 'property', JSON.stringify(attr && { line: attr.line, kind: attr.kind }))
+  const klass = jump(model, source, 'Store("x")', 0)
+  check('Python class instantiation jumps to the class', klass && klass.line === 5 && klass.kind === 'type', JSON.stringify(klass && { line: klass.line, kind: klass.kind }))
+  const builtin = jump(model, source, 'print(value)', 0)
+  check('Python builtins resolve to nothing in the same file', builtin === null)
+  const classes = new Set(model.lines.flatMap((parts) => parts.filter((p) => typeof p === 'object').map((p) => p.cls)))
+  check('Python highlights decorator-free defs, builtins, properties and variables', ['kw', 'str', 'fn', 'var', 'prop', 'type', 'builtin', 'const'].every((c) => classes.has(c)), [...classes].join(','))
+}
+{
+  const js = '/* block start\n * still comment\n */\nconst text = `line one\n${"code"} line two`\nfunction real() { return 1 }\n'
+  const model = lang.highlightModelFor(js, 'js')
+  check('JS block comments and template literals keep state across lines', model.lines[1].every((p) => typeof p === 'object' && p.cls === 'com') && model.lines[3].some((p) => p.cls === 'kw') && model.lines[4].every((p) => typeof p === 'object' && p.cls === 'str'))
+  check('JS multiline states still round-trip', modelText(model) === js)
+  check('JS function after stateful tokens is still a definition', idents(model, 'real', 'def', 'function').length === 1)
+}
+{
+  const source = [
+    'package main',
+    'import "fmt"',
+    'type Point struct {',
+    '\tX int',
+    '\tY int',
+    '}',
+    'func add(a int, b int) int {',
+    '\treturn a + b',
+    '}',
+    'func (p *Point) Move(dx, dy int) int {',
+    '\tvalue := add(p.X, dx)',
+    '\ttotal := value + dy',
+    '\tfmt.Println(total)',
+    '\treturn total',
+    '}',
+    '',
+  ].join('\n')
+  const model = lang.highlightModelFor(source, 'go')
+  check('Go model round-trips', modelText(model) === source)
+  check('Go func, receiver, params, struct fields and := locals are classified',
+    idents(model, 'add', 'def', 'function').length === 1 &&
+    idents(model, 'Move', 'def', 'function').length === 1 &&
+    idents(model, 'p', 'def', 'param').length === 1 &&
+    idents(model, 'dx', 'def', 'param').length === 1 &&
+    idents(model, 'value', 'def', 'variable').length === 1 &&
+    idents(model, 'total', 'def', 'variable').length === 1 &&
+    idents(model, 'X', 'def', 'property').length === 1,
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const local = jump(model, source, 'total', source.indexOf('fmt.Println'))
+  check('Go := local resolves inside its function', local && local.line === 12 && local.kind === 'variable', JSON.stringify(local && { line: local.line }))
+  const field = jump(model, source, 'X', source.indexOf('p.X') + 2)
+  check('Go struct field access resolves to its declaration', field && field.line === 4 && field.kind === 'property', JSON.stringify(field && { line: field.line, kind: field.kind }))
+  const call = jump(model, source, 'add', source.indexOf('add(p.X'))
+  check('Go function call jumps to func', call && call.line === 7 && call.kind === 'function', JSON.stringify(call && { line: call.line }))
+}
+{
+  const source = [
+    'struct Point {',
+    '    x: i32,',
+    '    y: i32,',
+    '}',
+    'fn add(a: i32, b: i32) -> i32 {',
+    '    let sum = a + b;',
+    '    sum',
+    '}',
+    'impl Point {',
+    '    fn move_by(&self, dx: i32) -> i32 {',
+    '        let total = add(self.x, dx);',
+    '        println!("{}", total);',
+    '        total',
+    '    }',
+    '}',
+    '',
+  ].join('\n')
+  const model = lang.highlightModelFor(source, 'rust')
+  check('Rust model round-trips', modelText(model) === source)
+  check('Rust fn, fields, let locals, lifetimes/keywords and macros are classified',
+    idents(model, 'add', 'def', 'function').length === 1 &&
+    idents(model, 'move_by', 'def', 'function').length === 1 &&
+    idents(model, 'sum', 'def', 'variable').length === 1 &&
+    idents(model, 'total', 'def', 'variable').length === 1 &&
+    idents(model, 'x', 'def', 'property').length === 1 &&
+    idents(model, 'dx', 'def', 'param').length === 1 &&
+    model.idents.some((t) => t.text === 'println' && t.cls === 'builtin') &&
+    model.idents.some((t) => t.text === 'i32' && t.cls === 'type'),
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const local = jump(model, source, 'total', source.indexOf('println!'))
+  check('Rust let local resolves', local && local.line === 11 && local.kind === 'variable', JSON.stringify(local && { line: local.line }))
+  const field = jump(model, source, 'x', source.indexOf('self.x') + 5)
+  check('Rust self.field resolves to struct field', field && field.line === 2 && field.kind === 'property', JSON.stringify(field && { line: field.line, kind: field.kind }))
+  const fn = jump(model, source, 'add', source.indexOf('add(self.x'))
+  check('Rust function call resolves to fn', fn && fn.line === 5 && fn.kind === 'function', JSON.stringify(fn && { line: fn.line }))
+  const lifetime = lang.highlightModelFor("fn pick<'a>(x: &'a str) -> &'a str { x }", 'rust')
+  check('Rust lifetimes stay separate from char literals', lifetime.lines[0].some((p) => typeof p === 'object' && p.text === "'a") && modelText(lifetime) === "fn pick<'a>(x: &'a str) -> &'a str { x }")
+}
+{
+  const source = [
+    'public class Greeter {',
+    '    private String prefix = "Hi";',
+    '    public Greeter(String prefix) {',
+    '        this.prefix = prefix;',
+    '    }',
+    '    public String greet(String name) throws Exception {',
+    '        String message = prefix + name;',
+    '        return helper(message);',
+    '    }',
+    '    private String helper(String text) {',
+    '        return text.trim();',
+    '    }',
+    '}',
+    '',
+  ].join('\n')
+  const model = lang.highlightModelFor(source, 'java')
+  check('Java model round-trips', modelText(model) === source)
+  check('Java class/fields/constructor/methods/params are classified',
+    idents(model, 'Greeter', 'def', 'type').length === 1 &&
+    idents(model, 'Greeter', 'def', 'function').length === 1 &&
+    idents(model, 'prefix', 'def', 'property').length === 1 &&
+    idents(model, 'prefix', 'def', 'param').length === 1 &&
+    idents(model, 'greet', 'def', 'function').length === 1 &&
+    idents(model, 'message', 'def', 'variable').length === 1 &&
+    idents(model, 'helper', 'def', 'function').length === 1 &&
+    model.idents.some((t) => t.text === 'String' && t.cls === 'type'),
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const helper = jump(model, source, 'helper(message)', 0)
+  check('Java helper call resolves to its method', helper && helper.line === 10 && helper.kind === 'function', JSON.stringify(helper && { line: helper.line }))
+  const field = jump(model, source, 'prefix', source.indexOf('prefix + name'))
+  check('Java field use is not shadowed by another method parameter', field && field.line === 2 && field.kind === 'property', JSON.stringify(field && { line: field.line, kind: field.kind }))
+  const trim = jump(model, source, 'text.trim', 0)
+  check('Java variable use resolves to its local declaration', trim && trim.line === 10 && trim.kind === 'param', JSON.stringify(trim && { line: trim.line, kind: trim.kind }))
+}
+{
+  const source = '#include <vector>\nint add(int a, int b) { return a + b; }\nint main() {\n  std::vector<int> values;\n  const char *label = "sum";\n  int total = add(1, 2);\n  return total;\n}\n'
+  const model = lang.highlightModelFor(source, 'cpp')
+  check('C++ model round-trips', modelText(model) === source)
+  check('C++ preprocessor, template type, pointer declarator and function are classified',
+    model.lines[0].every((p) => typeof p === 'object' && p.cls === 'meta') &&
+    idents(model, 'add', 'def', 'function').length === 1 &&
+    idents(model, 'values', 'def', 'variable').length === 1 &&
+    idents(model, 'label', 'def', 'variable').length === 1 &&
+    idents(model, 'total', 'def', 'variable').length === 1 &&
+    model.idents.some((t) => t.text === 'vector' && t.cls === 'type'),
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const add = jump(model, source, 'add(1, 2)', 0)
+  check('C++ function call jumps to its definition', add && add.line === 2 && add.kind === 'function', JSON.stringify(add && { line: add.line }))
+  const total = jump(model, source, 'total', source.indexOf('return total'))
+  check('C++ local resolves inside main', total && total.line === 6 && total.kind === 'variable', JSON.stringify(total && { line: total.line }))
+  const ct = lang.highlightModelFor('int main() {\n  const char *p = NULL;\n  return 0;\n}\n', 'c')
+  check('C uses its own keyword/type table', ct.idents.some((t) => t.text === 'NULL' && t.literal === true) && idents(ct, 'p', 'def', 'variable').length === 1)
+}
+{
+  const source = '<!DOCTYPE html>\n<!-- card -->\n<div id="card" class="card wide" data-count=\'2\'>\n  <h1 class="title">Hello &amp; welcome</h1>\n  <img src="a.png" alt="x" />\n  <script>const notHighlightedAsJs = 1</script>\n</div>\n'
+  const model = lang.highlightModelFor(source, 'html')
+  check('markup model round-trips', modelText(model) === source)
+  const flat = model.lines.flat()
+  const objs = flat.filter((p) => typeof p === 'object')
+  check('markup highlights doctype, comments, tags, attributes, values and entities',
+    objs.some((p) => p.cls === 'meta' && p.text.startsWith('<!DOCTYPE')) &&
+    objs.some((p) => p.cls === 'com' && p.text.includes('card')) &&
+    objs.filter((p) => p.cls === 'tag').map((p) => p.text).join(',') === 'div,h1,h1,img,script,script,div' &&
+    objs.some((p) => p.cls === 'attr' && p.text === 'data-count') &&
+    objs.some((p) => p.cls === 'str' && p.text === '"card wide"') &&
+    objs.some((p) => p.cls === 'num' && p.text === '&amp;'),
+    objs.map((p) => p.cls + ':' + p.text).join(' | '),
+  )
+}
+{
+  const source = ':root {\n  --main-color: #336699;\n  --gap: 10px;\n}\n.card, #hero > a:hover {\n  display: flex;\n  margin: calc(var(--gap) * 2);\n  color: var(--main-color);\n  background-color: rgb(10, 20, 30) !important;\n  font-size: 14px;\n}\n'
+  const model = lang.highlightModelFor(source, 'css')
+  check('CSS model round-trips', modelText(model) === source)
+  check('CSS selects properties, functions, variables, units, colours and selectors',
+    idents(model, 'main-color', 'def', 'property').length === 1 &&
+    idents(model, 'gap', 'ref', 'property').length === 1 &&
+    idents(model, 'calc', 'ref', 'function').length === 1 &&
+    idents(model, 'display', 'def', undefined).length === 0 &&
+    model.idents.some((t) => t.text === 'display' && t.cls === 'prop') &&
+    model.idents.some((t) => t.text === 'font-size' && t.cls === 'prop') &&
+    model.idents.some((t) => t.text === 'px' && t.cls === 'num') &&
+    model.idents.some((t) => t.text === 'card' && t.cls === 'tag') &&
+    model.lines[1].some((p) => typeof p === 'object' && p.cls === 'num' && p.text === '#336699'),
+    JSON.stringify(model.idents.map((t) => `${t.text}:${t.cls}:${t.role || ''}`)),
+  )
+  const ref = jump(model, source, 'main-color', source.lastIndexOf('main-color'))
+  check('SCSS/CSS custom property reference resolves to its definition', ref && ref.line === 2 && ref.kind === 'property', JSON.stringify(ref && { line: ref.line }))
+}
+{
+  const json = '{\n  "name": "dsh-ide",\n  "version": 1,\n  "private": true,\n  "items": [1, 2, null]\n}\n'
+  const jm = lang.highlightModelFor(json, 'json')
+  const jobjs = jm.lines.flat().filter((p) => typeof p === 'object')
+  check('JSON keys are properties while string values stay strings', jobjs.filter((p) => p.cls === 'prop').map((p) => p.text).join(',') === '"name","version","private","items"' && jobjs.some((p) => p.cls === 'str' && p.text === '"dsh-ide"') && jobjs.some((p) => p.cls === 'num' && p.text === '1'))
+  check('JSON round-trips', modelText(jm) === json)
+  const yaml = 'name: dsh-ide\nenabled: true\nscripts:\n  - name: build\n    run: pnpm build\nnested:\n  key-with-dash: "value"\n'
+  const ym = lang.highlightModelFor(yaml, 'yaml')
+  check('YAML keys (including dashed/list keys) are properties and booleans are constants',
+    idents(ym, 'key-with-dash', 'def', 'property').length === 1 &&
+    idents(ym, 'name', 'def', 'property').length === 2 &&
+    ym.idents.some((t) => t.text === 'true' && t.cls === 'const' && t.literal) &&
+    modelText(ym) === yaml,
+    JSON.stringify(ym.idents.map((t) => `${t.text}:${t.cls}:${t.role || ''}`)),
+  )
+}
+{
+  const source = '#!/usr/bin/env bash\nAPP_NAME="dsh"\ngreet() {\n  local target="$1"\n  backup=$target\n  echo "$target from ${APP_NAME}"\n}\nfunction deploy {\n  for host in web1 web2; do\n    greet "$host"\n  done\n}\ndeploy\n'
+  const model = lang.highlightModelFor(source, 'shell')
+  check('shell model round-trips', modelText(model) === source)
+  check('shell functions, locals, assignments and loop variables are classified',
+    idents(model, 'APP_NAME', 'def', 'variable').length === 1 &&
+    idents(model, 'greet', 'def', 'function').length === 1 &&
+    idents(model, 'target', 'def', 'variable').length === 1 &&
+    idents(model, 'deploy', 'def', 'function').length === 1 &&
+    idents(model, 'host', 'def', 'variable').length === 1 &&
+    idents(model, 'greet', 'ref', 'function').length === 1 &&
+    model.idents.some((t) => t.text === 'echo' && t.cls === 'builtin'),
+    JSON.stringify(model.idents.map((t) => `${t.text}:${t.cls}:${t.role || ''}`)),
+  )
+  const call = jump(model, source, 'greet "$host"', 0)
+  check('shell function call resolves to its declaration', call && call.line === 3 && call.kind === 'function', JSON.stringify(call && { line: call.line }))
+  const target = lang.findDefinitionAt(model, source.indexOf('$target', source.indexOf('backup=')) + 1)
+  check('shell $variable resolves to its assignment', target && target.line === 4 && target.kind === 'variable', JSON.stringify(target && { line: target.line }))
+}
+{
+  const ps = 'function Get-Total {\n  param($first, [int]$second)\n  $sum = $first + $second\n  Write-Host $sum\n  return $sum\n}\nGet-Total 1 2\n'
+  const model = lang.highlightModelFor(ps, 'powershell')
+  check('PowerShell round-trips and classifies functions/params/variables/cmdlets',
+    modelText(model) === ps &&
+    idents(model, 'Get-Total', 'def', 'function').length === 1 &&
+    idents(model, '$first', 'def', 'param').length === 1 &&
+    idents(model, '$sum', 'def', 'variable').length === 1 &&
+    model.idents.some((t) => t.text === 'Write-Host' && t.cls === 'builtin'),
+    JSON.stringify(model.idents.map((t) => `${t.text}:${t.cls}:${t.role || ''}`)),
+  )
+  const call = jump(model, ps, 'Get-Total', ps.lastIndexOf('Get-Total'))
+  check('PowerShell user command resolves to function', call && call.line === 1 && call.kind === 'function', JSON.stringify(call && { line: call.line }))
+}
+{
+  const sql = "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(80));\nSELECT count(*), u.name FROM users u WHERE u.id = 1 AND u.name IS NOT NULL;\nCREATE FUNCTION total_price(qty INT) RETURNS INT AS $$ BEGIN RETURN qty; END; $$ LANGUAGE plpgsql;\nSELECT total_price(2);\n"
+  const model = lang.highlightModelFor(sql, 'sql')
+  check('SQL round-trips and is case-insensitive for keywords/types/functions',
+    modelText(model) === sql &&
+    model.idents.some((t) => t.text.toLowerCase() === 'select' && t.cls === 'kw') &&
+    model.idents.some((t) => t.text.toLowerCase() === 'varchar' && t.cls === 'type') &&
+    model.idents.some((t) => t.text.toLowerCase() === 'count' && t.cls === 'builtin') &&
+    idents(model, 'users', 'def', 'type').length === 1 &&
+    idents(model, 'total_price', 'def', 'function').length === 1,
+    JSON.stringify(model.definitions.map((t) => `${t.text}:${t.kind}`)),
+  )
+  const fn = jump(model, sql, 'total_price', sql.lastIndexOf('total_price'))
+  check('SQL user function call resolves to CREATE FUNCTION name', fn && fn.line === 3 && fn.kind === 'function', JSON.stringify(fn && { line: fn.line }))
+}
+{
+  const big = new Array(1200).fill(0).map((_, i) => `let value${i} = ${i + 1}`).join('\n')
+  const t0 = Date.now()
+  const model = lang.highlightModelFor(big, 'js')
+  const elapsed = Date.now() - t0
+  check('1200-line JS document tokenises within a sane startup budget', model.lines.length === 1200 && elapsed < 2500 && idents(model, 'value1199', 'def', 'variable').length === 1, `${elapsed}ms`)
+  check('model cache returns the identical object for unchanged text and language', lang.highlightModelFor(big, 'js') === model)
+}
+{
+  const bindings = lang.hlImportBindings(
+    "import React, { useState as state, useEffect } from 'react'\nimport * as path from './path-utils'\nconst { readFile: read, join } = require('node:fs')\nconst lib = require('../lib/helpers')\nexport function local() {}\n",
+    'ts',
+  )
+  const want = (local, source, imported) =>
+    bindings.get(local) && bindings.get(local).source === source && bindings.get(local).imported === imported
+  check('JS/TS import bindings cover default, aliased named, namespace and require forms',
+    want('React', 'react', 'default') &&
+    want('state', 'react', 'useState') &&
+    want('useEffect', 'react', 'useEffect') &&
+    want('path', './path-utils', '*') &&
+    want('read', 'node:fs', 'readFile') &&
+    want('join', 'node:fs', 'join') &&
+    want('lib', '../lib/helpers', 'default') &&
+    bindings.size === 7,
+    JSON.stringify([...bindings.entries()]),
+  )
+  const py = lang.hlImportBindings('from .utils import helper as h, SIZE\nfrom . import models\nimport pkg.sub as s\nfrom pkg.core import (\n  Engine,\n  run as start,\n)\n', 'python')
+  const pyWant = (local, source, imported) => py.get(local) && py.get(local).source === source && py.get(local).imported === imported
+  check('Python import bindings cover relative, parenthesised and aliased forms',
+    pyWant('h', '.utils', 'helper') &&
+    pyWant('SIZE', '.utils', 'SIZE') &&
+    pyWant('models', '.', 'models') &&
+    pyWant('s', 'pkg.sub', '*') &&
+    pyWant('Engine', 'pkg.core', 'Engine') &&
+    pyWant('start', 'pkg.core', 'run'),
+    JSON.stringify([...py.entries()]),
+  )
+  const jsCandidates = lang.hlImportCandidateFiles('D:\\proj\\src\\main.ts', './utils', 'ts', 'D:\\proj', 'utils')
+  check('TS relative import candidates resolve extension and index files',
+    jsCandidates.includes('D:\\proj\\src\\utils.ts') &&
+    jsCandidates.includes('D:\\proj\\src\\utils.tsx') &&
+    jsCandidates.includes('D:\\proj\\src\\utils\\index.ts') &&
+    lang.hlImportCandidateFiles('D:\\proj\\src\\main.js', 'react', 'js', 'D:\\proj', 'x').length === 0,
+    JSON.stringify(jsCandidates),
+  )
+  const pyCandidates = lang.hlImportCandidateFiles('/proj/app/main.py', '.utils', 'python', '/proj', 'utils')
+  const pyRoot = lang.hlImportCandidateFiles('/proj/app/main.py', 'pkg.utils', 'python', '/proj', 'utils')
+  check('Python import candidates resolve relative and workspace-root modules',
+    pyCandidates.includes('/proj/app/utils.py') &&
+    pyCandidates.includes('/proj/app/utils/__init__.py') &&
+    pyRoot.includes('/proj/pkg/utils.py') &&
+    pyRoot.includes('/proj/pkg/utils/__init__.py'),
+    JSON.stringify({ pyCandidates, pyRoot }),
+  )
+  const target = lang.highlightModelFor('export function helper(value: number) {\n  return value + 1\n}\nexport const VERSION = 1\n', 'ts')
+  const def = lang.hlDefinitionNamed(target, 'helper', 'function')
+  check('named definition lookup returns a cross-file target position', def && def.line === 1 && def.col === 17 && def.kind === 'function', JSON.stringify(def))
+  check('named definition lookup returns null for a missing export', lang.hlDefinitionNamed(target, 'absent', null) === null)
+  const imported = lang.highlightModelFor('from .utils import helper\n', 'python')
+  const binding = imported.definitions.find((d) => d.text === 'helper')
+  check('Python import bindings are marked as import definitions, not real local functions', binding && binding.kind === 'import', binding && binding.kind)
+  const rowParts = lang.highlightModelFor('const tag = "<b>&"\n', 'js').lines[0]
+  const rowHtml = lang.hlRowHtml(rowParts)
+  check('fast row HTML escapes source markup and uses themed token classes',
+    rowHtml === '<span class="dide-tk-kw">const</span> <span class="dide-tk-var">tag</span> = <span class="dide-tk-str">"&lt;b&gt;&amp;"</span>',
+    rowHtml,
+  )
+  check('row HTML is cached on the tokenised line', lang.hlRowHtml(rowParts) === rowHtml && rowParts.html === rowHtml)
+  check('scroll hot path uses cached innerHTML rows and idle row prefetch',
+    /row\.innerHTML = hlRowHtml\(prepared !== undefined \? prepared : highlightParts\(text, language\)\)/.test(code) &&
+      /const EDITOR_PREFETCH_AHEAD = 320/.test(code) &&
+      /window\.requestIdleCallback\(step, \{ timeout: 180 \}\)/.test(code) &&
+      /scheduleRowPrefetch\(rowNodes, gutterNodes, first, last, totalWindowLines\)/.test(code) &&
+      /cancelRowPrefetch\(\)/.test(code),
+  )
+  check('prefetch stays directional, yields during gestures and minimap skips idle scroll redraws',
+    /const EDITOR_PREFETCH_AHEAD = 320/.test(code) &&
+      /const EDITOR_PREFETCH_BACK = 96/.test(code) &&
+      /const EDITOR_WINDOW_OVERSCAN = 64/.test(code) &&
+      /const EDITOR_WINDOW_HYST = 24/.test(code) &&
+      /Math\.max\(16, EDITOR_SCROLL_QUIET_MS - sinceScroll\)/.test(code) &&
+      /const direction = scrollDirRef\.current < 0 \? -1 : 1/.test(code) &&
+      /const phases = direction < 0 \? \[before, after\] : \[after, before\]/.test(code) &&
+      /scrollDirRef\.current = top > prevTop \? 1 : -1/.test(code) &&
+      /if \(!force && !minimapHoverRef\.current && !minimapDragRef\.current\) return/.test(code) &&
+      /syncMinimap\(node, true\)/.test(code),
+  )
+}
+
+console.log('\n--- incremental scroll window ---')
+{
+  const slide = load('window-slide', {}, ['slideLayerWindow']).slideLayerWindow
+  class MiniNode {
+    constructor(tag, doc) {
+      this.tagName = tag
+      this.ownerDocument = doc
+      this.childNodes = []
+      this.parentNode = null
+      this.style = { height: '' }
+    }
+    get firstChild() { return this.childNodes[0] || null }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null }
+    get nextSibling() {
+      if (!this.parentNode) return null
+      const list = this.parentNode.childNodes
+      return list[list.indexOf(this) + 1] || null
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null
+      const list = this.parentNode.childNodes
+      const at = list.indexOf(this)
+      return at > 0 ? list[at - 1] : null
+    }
+    appendChild(node) {
+      if (node.isFragment) {
+        const kids = node.childNodes.slice()
+        for (const kid of kids) { kid.parentNode = null; this.appendChild(kid) }
+        node.childNodes.length = 0
+        return node
+      }
+      if (node.parentNode) node.parentNode.removeChild(node)
+      node.parentNode = this
+      this.childNodes.push(node)
+      return node
+    }
+    insertBefore(node, before) {
+      if (node.isFragment) {
+        const kids = node.childNodes.slice()
+        node.childNodes.length = 0
+        for (const kid of kids) { kid.parentNode = null; this.insertBefore(kid, before) }
+        return node
+      }
+      if (!before) return this.appendChild(node)
+      if (node === before) return node
+      if (node.parentNode) node.parentNode.removeChild(node)
+      const at = this.childNodes.indexOf(before)
+      if (at < 0) throw new Error('insertBefore: reference is not a child')
+      this.childNodes.splice(at, 0, node)
+      node.parentNode = this
+      return node
+    }
+    removeChild(node) {
+      const at = this.childNodes.indexOf(node)
+      if (at < 0) throw new Error('removeChild: not a child')
+      this.childNodes.splice(at, 1)
+      node.parentNode = null
+      return node
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.childNodes) child.parentNode = null
+      this.childNodes = []
+      for (const node of nodes) this.appendChild(node)
+    }
+  }
+  class MiniDocument {
+    createElement(tag) { return new MiniNode(tag, this) }
+    createDocumentFragment() {
+      const node = new MiniNode('#fragment', this)
+      node.isFragment = true
+      return node
+    }
+  }
+  const doc = new MiniDocument()
+  const total = 1200
+  const nodes = new Map()
+  const nodeAt = (index) => {
+    if (!nodes.has(index)) {
+      const node = doc.createElement('div')
+      node.rowIndex = index
+      nodes.set(index, node)
+    }
+    return nodes.get(index)
+  }
+  const mount = (container, first, last) => {
+    container.replaceChildren()
+    for (let index = first; index < last; index += 1) container.appendChild(nodeAt(index))
+  }
+  const expected = (first, last) => {
+    const list = []
+    for (let index = first; index < last; index += 1) list.push('row:' + index)
+    return list.join('|')
+  }
+  const matches = (container, first, last) => {
+    const got = container.childNodes.map((n) => 'row:' + n.rowIndex)
+    return got.join('|') === expected(first, last) &&
+      new Set(container.childNodes).size === container.childNodes.length &&
+      container.childNodes.every((n) => n.parentNode === container)
+  }
+  const container = doc.createElement('div')
+  let first = 0
+  let last = 220
+  mount(container, first, last)
+  let allOk = matches(container, first, last)
+  const moves = [
+    [70, 290], [170, 390], [350, 580], [500, 740], [690, 920], [850, 1080],
+    [950, 1120], [1000, 1200], [1050, 1200], [1000, 1180], [900, 1100],
+    [700, 920], [500, 720], [300, 520], [100, 320], [0, 220], [0, 150],
+    [10, 170], [0, 160], [40, 200],
+  ]
+  const failures = []
+  for (const [nextFirst, nextLast] of moves) {
+    const moved = slide(container, first, last, nextFirst, nextLast, total, nodeAt, doc)
+    if (!moved || !matches(container, nextFirst, nextLast)) failures.push(`${first}-${last} -> ${nextFirst}-${nextLast} moved=${moved}`)
+    first = nextFirst
+    last = nextLast
+  }
+  check('downward, upward and edge-clamped slides keep exact row order in the virtual viewport', allOk && failures.length === 0, failures.join('; '))
+  // Hundreds of small wheel-size moves in both directions, including bouncing
+  // around the top and bottom clamps.
+  mount(container, 0, 220)
+  first = 0
+  last = 220
+  let cursor = 0
+  let stressOk = true
+  for (let step = 0; step < 400; step += 1) {
+    cursor = Math.max(0, Math.min(total - 180, cursor + ((step % 37 < 23) ? 7 : -11)))
+    const nextFirst = cursor
+    const nextLast = Math.min(total, cursor + 220)
+    const overlap = nextFirst < last && nextLast > first
+    if (!overlap) continue
+    const moved = slide(container, first, last, nextFirst, nextLast, total, nodeAt, doc)
+    if (!moved) {
+      // A direction reversal inside the same frame can be an expansion on both
+      // sides; the real painter falls back to a full rebuild there.
+      mount(container, nextFirst, nextLast)
+    }
+    if (!matches(container, nextFirst, nextLast)) { stressOk = false; break }
+    first = nextFirst
+    last = nextLast
+  }
+  check('400 mixed-direction wheel moves never corrupt the mounted window', stressOk)
+  // A discontiguous jump or an expansion on both sides is rejected before any
+  // DOM mutation so the fallback can rebuild safely.
+  mount(container, 100, 300)
+  const before = container.childNodes.map((n) => 'r' + n.rowIndex).join('|')
+  const jump = slide(container, 100, 300, 400, 600, total, nodeAt, doc)
+  const expand = slide(container, 100, 300, 50, 350, total, nodeAt, doc)
+  const after = container.childNodes.map((n) => 'r' + n.rowIndex).join('|')
+  check('discontiguous and two-sided moves fall back without touching the DOM', jump === false && expand === false && before === after)
+  check('row nodes are reused across slides instead of recreated', nodes.get(150) === nodeAt(150) && container.childNodes.some((n) => n.rowIndex === 150))
+  check('painter uses incremental slide before falling back to full rebuild',
+    /const moveOk = slideLayerWindow\(/.test(code) &&
+      /slid = slideLayerWindow\(/.test(code) &&
+      /if \(slid\) \{/.test(code) &&
+      /const stale = direction > 0 \? prefetch\.afterEnd < last \+ 32/.test(code) &&
+      /if \(!prefetch\.active \|\| prefetch\.dir !== direction \|\| stale\)/.test(code) &&
+      /first = Math\.max\(0, firstVisible - EDITOR_WINDOW_OVERSCAN\)/.test(code) &&
+      !/nearEdge/.test(code),
+  )
+  check('highlight and gutter are transform-positioned virtual viewports (no spacer or scrollTop sync)',
+    /function slideLayerWindow\(container, oldFirst, oldLast, newFirst, newLast, total, nodeAt, doc\)/.test(code) &&
+      /container\.childNodes\.length !== oldLast - oldFirst/.test(code) &&
+      /const localTop = top - first \* EDITOR_LINE_H/.test(code) &&
+      /const moveNext = 'translate3d\(' \+ -left \+ 'px,' \+ -localTop \+ 'px,0\)'/.test(code) &&
+      /const gutterNext = 'translate3d\(0px,' \+ -localTop \+ 'px,0\)'/.test(code) &&
+      !/highlight\.scrollTop = top/.test(code.slice(code.indexOf('const paintLayers ='), code.indexOf('paintLayersRef.current = paintLayers'))) &&
+      /\.dide-gutter-inner\{will-change:transform\}/.test(code) &&
+      /\.dide-hl-move\{[^}]*will-change:transform/.test(code),
+  )
+}
+
+console.log('\n--- native reading surface ---')
+{
+  const reader = load('reader-window', {}, ['readerWindowFor'])
+  const start = reader.readerWindowFor(0, 800, 10000, null)
+  check('first paint mounts visible rows plus overscan, not the document',
+    start.first === 0 && start.last > 40 && start.last <= 45 + 2 * 64 + 2 && start.needsUpdate === true,
+    JSON.stringify(start))
+  const inside = reader.readerWindowFor(400, 800, 10000, start)
+  check('wheel steps inside the band do no DOM work (hysteresis keeps the window)',
+    inside.first === start.first && inside.last === start.last && inside.needsUpdate === false,
+    JSON.stringify(inside))
+  check('top and bottom edges count as slack instead of recentring every wheel step',
+    reader.readerWindowFor(20, 800, 10000, start).needsUpdate === false,
+    JSON.stringify(reader.readerWindowFor(20, 800, 10000, start)))
+  const nearEdge = reader.readerWindowFor(1600, 800, 10000, start)
+  check('approaching an edge recentres the band instead of sliding every frame',
+    nearEdge.needsUpdate === true && nearEdge.first === 15 && nearEdge.last === 184,
+    JSON.stringify(nearEdge))
+  const bottom = reader.readerWindowFor(999999, 800, 10000, nearEdge)
+  check('bottom clamps to the last row and keeps total height stable',
+    bottom.last === 10000 && bottom.first === 10000 - 1 - 64 && bottom.needsUpdate === true,
+    JSON.stringify(bottom))
+  check('a further wheel step at the bottom keeps the same tail band',
+    reader.readerWindowFor(999999, 800, 10000, bottom).needsUpdate === false)
+  const small = reader.readerWindowFor(0, 800, 12, null)
+  check('short files mount every row and never overflow',
+    small.first === 0 && small.last === 12 && reader.readerWindowFor(0, 800, 12, small).needsUpdate === false)
+
+  const line = load('doc-line', {}, ['docLineText'])
+  const normal = { text: 'a\nbb\nccc', rows: ['a', 'bb', 'ccc'], starts: [0, 2, 5] }
+  const plain = { text: 'a\nbb\nccc\n', rows: [], starts: [0, 2, 5, 9] }
+  check('docLineText serves highlighted rows and slices plainMode lines on demand',
+    line.docLineText(normal, 1) === 'bb' && line.docLineText(plain, 1) === 'bb' && line.docLineText(plain, 3) === '' &&
+      line.docLineText(plain, 99) === '' && line.docLineText({ text: 'x', rows: [], starts: [] }, 0) === '')
+
+  check('reading surface is one native scroller with padding placeholders',
+    /className: 'dide-read'/.test(code) &&
+      /content\.style\.paddingTop = 8 \+ first \* READER_ROW_H/.test(code) &&
+      /content\.style\.paddingBottom = 8 \+ Math\.max\(0, total - last\) \* READER_ROW_H/.test(code) &&
+      /\.dide-read\{grid-area:1\/1;[^}]*overflow:auto/.test(code) &&
+      !/readerRef\.current\.scrollTop\s*=/.test(code.slice(code.indexOf('const paintReader'), code.indexOf('readerPaintRef.current = paintReader'))) &&
+      /const win = readerWindowFor\(top, box\.clientHeight, total, st\)/.test(code) &&
+      /if \(win\.needsUpdate && !st\.pending\)/.test(code),
+  )
+  check('textarea stays mounted for undo history but is hidden while reading',
+    /' dide-textarea-hidden'/.test(code) &&
+      /\.dide-textarea-hidden\{display:none\}/.test(code) &&
+      /if \(!editingRef\.current\) return/.test(code) &&
+      /if \(findStore\.get\(\)\.open \|\| gotoStore\.get\(\)\.open\) return/.test(code) &&
+      /className: 'dide-read'/.test(code),
+  )
+  check('plainMode drops the second full-text layer and lets the textarea show its own text',
+    /editing && !plainMode\s*\?\s*h\(\s*'pre'/.test(code) &&
+      /' dide-textarea-visible'/.test(code) &&
+      /\.dide-code > \.dide-textarea\.dide-textarea-visible\{color:var\(--dide-label\);-webkit-text-fill-color:currentColor\}/.test(code) &&
+      !/dide-hl dide-hl-plain/.test(code),
+  )
+  check('whole-document tokenisation is deferred to idle and skipped during scrolling',
+    /requestIdleCallback\(run, \{ timeout: 1400 \}\)/.test(code) &&
+      /delay = window\.setTimeout\(schedule, 260\)/.test(code) &&
+      /const quietFor = nowMs\(\) - scrollPulseRef\.current/.test(code) &&
+      /if \(quietFor < EDITOR_SCROLL_QUIET_MS\)/.test(code) &&
+      /modelCacheRef\.current = \{ doc: doc, language: language, model: model \}/.test(code) &&
+      /bumpLanguageModel\(\)/.test(code),
+  )
+  check('editing surface only recentres on an edge (hysteresis), keeping the prefetch handoff',
+    /firstVisible >= w\.first \+ EDITOR_WINDOW_HYST/.test(code) &&
+      /lastVisible <= w\.last - EDITOR_WINDOW_HYST/.test(code) &&
+      /const moveOk = slideLayerWindow\(/.test(code) &&
+      /scheduleRowPrefetch\(rowNodes, gutterNodes, first, last, totalWindowLines\)/.test(code),
+  )
+  check('clicking reading text enters editing with the exact caret; losing focus returns to reading',
+    /const hit = readerAt\(node, event\.clientX, event\.clientY\)/.test(code) &&
+      /beginEditAt\(hit\)/.test(code) &&
+      /const readerAt = \(scroller, clientX, clientY\) =>/.test(code) &&
+      /caretRangeFromPoint/.test(code) &&
+      /leaveEditing\(\)/.test(code) &&
+      /editRequestStore\.set\(\{ path: null \}\)/.test(code) &&
+      /const editRequestStore = createStore\(\{ path: null, start: 0, end: 0, nonce: 0 \}\)/.test(code),
+  )
+  check('editor scrollbar is the scroller native bar in the 10px gutter, not a JS-synced thumb',
+    /\.dide-read::-webkit-scrollbar,\.dide-textarea::-webkit-scrollbar\{width:10px;height:0\}/.test(code) &&
+      /\.dide-read::-webkit-scrollbar-thumb,\.dide-textarea::-webkit-scrollbar-thumb\{[^}]*border:2px solid transparent;border-radius:6px;background-clip:padding-box/.test(code) &&
+      /\.dide-read:hover::-webkit-scrollbar-thumb,\.dide-read:focus::-webkit-scrollbar-thumb/.test(code) &&
+      /\.dide-read::-webkit-scrollbar-thumb:hover,\.dide-textarea::-webkit-scrollbar-thumb:hover/.test(code) &&
+      !/\.dide-read\{[^}]*scrollbar-width:none/.test(code) &&
+      !/scroll-timeline-name:--dide-scroll/.test(code) &&
+      !/dide-vscroll-follow/.test(code) &&
+      !/timeline-scope:--dide-scroll/.test(code) &&
+      !/h\(VScroll, \{[^}]*readerRef/.test(code) &&
+      /h\(VScroll, \{ targetRef: treeRef, flag: root \|\| '' \}\)/.test(code) &&
+      /thumb\.style\.transform = 'translateY\(' \+ top \+ 'px\)'/.test(code),
+  )
+}
+
 console.log(`\nfeature tests: ${passed} passed, ${failures.length} failed`)
 if (failures.length) {
   for (const name of failures) console.log('  failed: ' + name)

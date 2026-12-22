@@ -1,5 +1,141 @@
 # 版本变更
 
+## 0.27.2 · 2026-12-22
+
+滚动条改回浏览器原生滚动条（仅样式化），彻底移除 JS 同步滑块与 CSS 滚动时间线两种自绘方案。
+
+| 改动 | 说明 |
+| --- | --- |
+| 为什么撤掉 0.27.1 的滚动时间线 | 0.27.1 用 `animation-timeline: --dide-scroll` 让合成器驱动 `.dide-vscroll-thumb`，在无头/桌面 Edge 的合成测试里位置误差为 0，但真实 Electron 里滑块会随滚动上下抖动（自绘滑块要么靠主线程 scroll 事件写 transform → 落后/跳步，要么靠滚动时间线 → 与实际滚动 offset 不同源时来回抖，二者都不如把位置交给浏览器）。 |
+| 原生滚动条 | 编辑器不再渲染 `.dide-vscroll`；`.dide-read` 与 `.dide-textarea` 上的 `::-webkit-scrollbar` 被样式化为 10px 宽、圆角 6px 的灰条（`border:2px solid transparent;background-clip:padding-box`，可见填充宽度与旧滑块相同），取代旧 rail 让出的 10px 列，文字宽度与原来一致。滑块默认透明，`:hover` / `:focus` 时显现、`:hover` 加深（与 minimap 同一套 `--dide-rail-*` 配色）。滑块的位置、拖动、与内容同步全部由浏览器原生滚动条实现，不再有 `.dide-vscroll-thumb` 的 JS 写入或 CSS 动画。 |
+| 清理 | 删除 `timeline-scope` / `scroll-timeline-name` / `dide-vscroll-follow` 关键帧 / `SCROLL_TIMELINE_OK` 与 `--dide-thumb-travel`；`VScroll` 组件只保留给左侧文件树（维持原 rAF translateY 逻辑，并保留文档变化时重新测量几何的刷新）。 |
+| 验证 | feature-test 177 passed（守卫改为检查原生滚动条样式、无时间线/无自绘滑块、编辑器不渲染 VScroll）。无头 Edge 真实 `EditorPane` DOM：阅读态 `.dide-read` 的 `offsetWidth - clientWidth = 10`、`scrollbar-width: auto`、`clientWidth 1276`，滚动 160 次滚轮 0 帧 >25ms（p90 8.4ms、max 12.5ms）；点击进编辑态后 `textarea` 同样保留 10px 原生滚动条并可通过在右侧拖动原生滑块滚动（scrollTop 0 → 128144）；输入、选区、失焦回阅读态均无异常。 |
+
+## 0.27.1 · 2026-12-22
+
+右侧灰色滚动条滑块改为合成器逐帧跟随，不再在平滑滚动手势里一格一格地跳。
+
+| 改动 | 说明 |
+| --- | --- |
+| 问题 | 0.27.0 的阅读态由浏览器原生平滑滚动驱动，但 `.dide-vscroll-thumb` 的位置仍由主线程在 `scroll` 事件后的 rAF 里写 `translateY(scrollTop / max * travel)`。`scroll` 事件按主线程帧率派发/合并，与合成器的平滑滚动动画不同频，于是内容在连续下滚时，滑块看起来是一步一步跳着走。 |
+| 滚动时间线 | `.dide-edit-wrap` 声明 `timeline-scope: --dide-scroll`；阅读态 `.dide-read` 与编辑态 `.dide-textarea`（textarea 本身也是滚动容器）都声明 `scroll-timeline-name: --dide-scroll; scroll-timeline-axis: block`；`.dide-vscroll-thumb` 改为 `animation: dide-vscroll-follow linear both; animation-timeline: --dide-scroll`，关键帧在 `translateY(0px)` 与 `translateY(var(--dide-thumb-travel, 0px))` 之间线性插值。滑块 transform 由合成器按滚动进度驱动，与内容同一帧，滚动过程中主线程零 transform 写入。 |
+| 几何量 | VScroll 的 rAF paint 仍负责显隐（`is-live` + 2.6s 淡出）、thumb 高度和 `--dide-thumb-travel = clientHeight - thumbHeight`，仅在尺寸/文档变化时更新；`props.version` 变化时重新测量并按需刷新高度（打字导致行数变化时滑块长度保持正确）。拖拽 seek 仍改 `node.scrollTop`，滑块由时间线跟随。 |
+| 兜底 | 动画规则包裹在 `@supports (animation-timeline: --dide-scroll) and (timeline-scope: --dide-scroll)` 中；运行时 `SCROLL_TIMELINE_OK` 为假时继续走原来的 rAF `translateY`，不影响旧引擎。 |
+| 验证 | feature-test 177 passed（新增时间线守卫）。无头 Edge 真实 `EditorPane` DOM 集成（870KB 高亮文件）：滑块计算样式 `animation-name: dide-vscroll-follow`、`animation-timeline: --dide-scroll`、`--dide-thumb-travel: 837px`；模拟逐帧平滑滚动 20 帧，滑块位置与 `scrollTop / max * travel` 最大误差 0.000px；阅读态 div 与编辑态 textarea 两种滚动源均正确驱动；滚轮后淡出、失焦切回阅读态等原有行为不变。 |
+
+## 0.27.0 · 2026-12-22
+
+打开文件默认进入「单滚动层」阅读态，把滚动交还给浏览器；编辑态保留原生 textarea，但窗口只在边缘重排。解决打开文件后（尤其是大文件或右侧会话正在输出时）滚动掉帧、两层错位的问题。
+
+| 改动 | 说明 |
+| --- | --- |
+| 根因 | 0.26.x 的编辑态把整篇文件交给透明 textarea 当滚动容器，再用 JS 在 `scroll` 回调里同步高亮层/行号层的 `transform` 与窗口 DOM。只要主线程一忙（会话流式输出、逐行着色、布局），透明 textarea 就已经滚走，高亮层却还没跟上，表现为滚动发涩、错位；每帧增删合成层内的行还会触发重新栅格化。纯文本模式更重：textarea 上再叠一层全文 `<pre>` 并每帧写它的 `scrollTop`，等于两份全文排版 + 双滚动层同步（无头 Edge 基准，1.74MB/3.8 万行纯文本：平均帧 Interval 14.4ms、p90 29.2ms、157/405 帧 >25ms；只用可见 textarea 时 5.1ms、27/837 帧）。 |
+| 阅读态（打开即进入） | 新增 `.dide-read` 单滚动层：只挂可见行及上下各 64 行，窗口外由 `.dide-read-content` 的上下 padding 占位，全文滚动高度恒等于 `行数 × 20 + 16`；滚动回调只更新行号列的一次 `translate3d` 并记录位置，用纯函数 `readerWindowFor` 判断是否逼近窗口边缘（24 行滞后）；换窗在下一帧 rAF 中做，按 64 行 overscan 重算，只在边缘增删行；文档上下边界自带松弛，不会每帧重建。普通滚轮在窗口内不产生任何行 DOM 变更，合成器直接滚已画好的内容，主线程被右侧会话占用也不会让两层脱节。 |
+| 编辑态切换 | 点击文本按 `caretRangeFromPoint` 映射到精确行:列后切到编辑态；`Ctrl/Cmd+点击` 仍在阅读态直接跳到定义；`Ctrl+F` 首次命中、`Ctrl+G`、终端链接、左侧内容搜索命中都会进入编辑态并把选区居中（查找命中不抢查找框焦点）。textarea 始终挂载、阅读态用 `display:none` 隐藏，所以原生撤销栈、IME、括号配对与未保存内容都不受影响；失焦回阅读态，两态共用 `editorScroll` 记住的位置。`editRequestStore` 取代了左侧搜索原先对 `.dide-textarea` 的 DOM 轮询。 |
+| 编辑态窗口 | 仍用 `.dide-hl-move` / `.dide-gutter-inner` 的 transform 虚拟视口与 `slideLayerWindow` 增量轮转，但窗口策略从「每条 scroll 事件按 32 行居中、每帧增删」改为「64 行 overscan + 24 行滞后」：可见区靠近边缘才重排一次，约每 40 行一次而不是每帧一次；预取仍只在静止 140ms 后用 6ms 空闲片进行；纯文本编辑态不再渲染高亮 `<pre>`，由 textarea 直接显示文字。 |
+| 纯文本模式 | 删掉第二层全文 `<pre>`（`.dide-hl-plain` 不再出现在渲染树）；`buildDocument` 在 plainMode 也保留行起点（不拆字符串），阅读态按需 `docLineText` 切片虚拟化，编辑态 textarea 可见。 |
+| 打开与输入延迟 | 整篇词法模型不再在 `useMemo` 渲染期同步构建（原来 8–13 万字符 JS 要 40–100ms，打开和每次键入都要付一次），改为首屏绘制后 `requestIdleCallback` 构建、滚动进行中让路；首屏行先用逐行词法着色，模型就绪后只重绘可见窗口。F12 仍按需同步构建。 |
+| 对照 | CodeMirror 6 的 viewport 渲染（只挂可见行、用 padding 占位全文高度、单一原生滚动容器）与 Monaco 的 viewLines；DSH 自身的源码/文本预览正是 CodeMirror 6；DSH 会话滚动也依赖原生滚动 + ResizeObserver + 跟随意图，而非在滚动回调里重建大层。 |
+| 验证 | `feature-test` 176 passed（新增 `readerWindowFor` / `docLineText` 单测与架构守卫）；`smoke`、Host 回归 165 passed。无头 Edge 真实 DOM 集成（挂载本插件的 `EditorPane`，经 CDP 发真实滚轮/鼠标/键入事件）：133KB、260KB、870KB 高亮文件与 1.74MB 纯文本文件，打开 55–72ms（含两帧 rAF），阅读态滚动 0 帧 >25ms（240Hz 帧预算下 p90 8.4ms、max 12.6–12.7ms），点击编辑/输入/失焦返回、选区请求、Ctrl+F、跳底部、切标签、行号 reveal 全部通过且控制台无错误。渲染基准对比：870KB/1.9 万行高亮文件旧编辑态 30/524 帧 >25ms（p90 25ms），新阅读态 0/713 帧（p90 8.4ms）。 |
+
+## 0.26.2 · 2026-12-22
+
+消除抽动后的整体滚动卡顿：降低常驻 DOM 规模，并停止在滚动期间做后台 DOM 构建。
+
+| 改动 | 说明 |
+| --- | --- |
+| 为什么 0.26.1 变钝 | 每帧小步轮转消除了周期性抽动，但带来两个持续成本：① 窗口 overscan 仍是 96 行，常驻约 230 个着色行，实际滚动时整个合成层带着大量视口外 span 参与样式/栅格化；② 预取在滚动期间仍每 ~5ms 用 1.5ms 小片构建后续行，持续抢走帧预算，而且每次小步滑动还可能把走完的预取重新排一遍。 |
+| 缩小常驻窗口 | `EDITOR_WINDOW_OVERSCAN` 96 → **32**。现在是每帧增量跟随，不再需要 96 行缓冲来避免整批重定位；常驻着色行从约 230 降到约 100（可见约 35 行 + 上下各 32 行），合成层面积、样式计算与栅格化工作量大幅下降。快跳仍由整窗重建兜底。 |
+| 滚动期间不再后台构建 | 手势期间的预取小片取消；轮转窗口需要的新行进页时按本帧增量同步构建（通常滚轮每事件几行，且命中预取缓存的直接复用）。停下 140ms 后才恢复 `requestIdleCallback` 6ms 片的定向预取（前进 320 / 反向 96），已建节点继续保留。这样滚动帧只做「变换 + 回收几行」，没有定时器反复抢占主线程。 |
+| 保留 | 无 spacer 的 translate3d 虚拟视口、整行 HTML 缓存、每帧增量窗口、预取方向/stale 判定、minimap hover-only 重画。 |
+| 测试 | feature-test 162 条通过：守卫改为 overscan=32、手势期预取等待 `EDITOR_SCROLL_QUIET_MS - sinceScroll` 后再续、仍无 `nearEdge` 迟滞；Host 回归 165 passed。 |
+
+## 0.26.1 · 2026-12-22
+
+把窗口更新从「到边再整批换」改成「每帧按滚动增量小步轮转」，消除每几十行一次的抽动。
+
+| 改动 | 说明 |
+| --- | --- |
+| 根因 | 0.26.0 的高亮层虽已改为 transform 虚拟视口，但窗口策略仍是旧的迟滞重定位：只有视口快碰到窗口边缘（约 90 行）才触发一次，然后一次性移除约 90 个顶部行节点、插入约 90 个底部行节点。即使节点已预取，这仍会在某一帧里同时删除/挂载上百个带大量 span 的 DOM 行，触发样式、布局与合成层更新，形成每几十行一次的周期性抽动。 |
+| 每帧居中轮转 | `paintLayers` 去掉 `covered`/`nearEdge` 迟滞判断，每个滚动帧都按 `first=firstVisible-overscan`、`last=lastVisible+overscan` 计算目标窗口。向下滚 5 行就只移除顶部 5 行、追加底部 5 行；向上同理。DOM 变更量从一个约 90 行的大突发摊平成跟随滚轮增量的小步，单帧开销与移动距离成正比且平滑。 |
+| 预取不随每帧重启 | `prefetchRef.active/dir/afterEnd/beforeStart` 记录正在工作的预取带。窗口小步移动时不取消正在构建的任务；只有用户反向、窗口跑出已调度范围或构建完成时才重新定位。预取游标不再被每帧的小滑动重置，前进 320 / 尾部 96 的缓存带能持续跟在窗口前方。 |
+| 保留 | 纯 `translate3d` 虚拟视口、整行 HTML 缓存、无 spacer、行/行号节点复用、minimap hover-only 重画均保持。 |
+| 测试 | `feature-test` 162 条通过：新增守卫要求每帧居中公式存在、`nearEdge` 迟滞已删除、预取 persisting-active/stale 逻辑存在；离线 DOM 的 400 次小步混合方向切换仍验证窗口序列与节点复用。Host 回归 165 passed。 |
+
+## 0.26.0 · 2026-12-22
+
+按 CodeMirror / Monaco 的虚拟视口思路重构编辑态滚动层，解决剩余抽动感。
+
+| 改动 | 说明 |
+| --- | --- |
+| 思路来源 | 参考 [CodeMirror 6 的 viewport 渲染](https://github.com/codemirror/view/blob/main/src/editorview.ts)（只为可见区及周边边距挂 DOM）与 [Monaco 的 viewLines/GPU 渲染说明](https://github.com/microsoft/vscode/blob/main/src/vs/editor/browser/viewParts/editorViewGpu/README.md)（内容带用合成器位移，不重建可见文本），核心不是继续加缓存，而是消除多个滚动容器之间的逐帧同步。 |
+| 根因 | 之前高亮层/行号层是巨大的可滚动层：每帧在 textarea 的原生 `scroll` 回调里分别写 `highlight.scrollTop` 与 `gutter.scrollTop`，同时高亮层里塞了覆盖全文高度的 spacer。三层由不同渲染路径滚动，原生 textarea 与两个 JS 同步层的惯性/滚动事件时机不一致，即使 DOM 不重建也会有抽动感；spacer 还让一个只显示两百行的层拥有全文高度。 |
+| 虚拟视口 | 高亮容器与行号容器现在只装窗口 `[first,last)` 的行，不再创建任何 top/bottom spacer（`makeGap` 删除）。全文高度由原生 textarea 自己维护；视觉层用 `translate3d(0, first*20 - scrollTop, 0)` 把当前行带摆到正确位置，高亮层同时带水平 `-scrollLeft`。每帧最多写两个 `transform`，不再写任何 overlay 的 `scrollTop`/`scrollLeft`，不产生大层滚动重排。 |
+| 合成器友好 | `.dide-hl-move` 与新增的 `.dide-gutter-inner` 设 `will-change: transform`；gutter 的 padding/裁剪留在外层 `.dide-gutter`，行带在内层整体位移。高亮层与行号层同一公式、同一帧更新，不再各自滚动。 |
+| 滑动逻辑精简 | `slideLayerWindow` 不再处理 gap 元素及其高度：同文档单向滚动只删除滑出窗口的首/尾行、插入新行；非连续/双向变化回退整窗重建。之前为 spacer 写的大量分支被删除，`first/last` 只服务于窗口与位移。 |
+| 保留的优化 | 整行 HTML 缓存一次 `innerHTML`、上下行缓存、连续滚动的 1.5ms 定向预取（前进 320 / 尾部 96）、静止后 6ms idle 片、minimap 仅在悬浮/拖拽时重画均保留。 |
+| 测试 | `feature-test` 更新为 162 条：最小 DOM 驱动真实 `slideLayerWindow` 校验向上/向下/首尾夹紧的精确行序列、400 次混合滚动、非连续/双向扩张不改 DOM、节点复用，并新增守卫确认 `paintLayers` 内不再出现 `highlight.scrollTop = top`、窗口不含 spacer、两层都走 `translate3d`、CSS 具备 `will-change:transform`；Host 回归保持 165 passed。 |
+
+## 0.25.3 · 2026-12-22
+
+消除连续滚动时的周期性抽动。
+
+| 改动 | 说明 |
+| --- | --- |
+| 剩余卡顿根因 | 0.25.2 的增量滑动只移动进出窗口的行，但在滚动期间暂停了预取。打开文件时预取的 160 行前进带很快耗尽；此后每约 90 行滑动一次窗口，就有约 95 个新行不在缓存里，必须在滚轮事件里同步做 `hlRowHtml` + `innerHTML`，于是表现为「滚一会抽一下」。 |
+| 滚动期间持续、定向预取 | 预取不再在滚轮期间停摆，而是改用约 **1.5ms** 的 `setTimeout(0)` 小片与滚轮交替执行；停下 140ms 后恢复 `requestIdleCallback` 6ms 片。根据 `scrollDirRef` 记录的实际方向，优先预取行进方向 **320 行**，反方向只保留 96 行尾部缓冲；缓存保留边距同步扩到 ±384 行。每次滑动后从新窗口重新定位，但已建行仍按 (text, hits, parts) 命中缓存。 |
+| 极小片预算 | 每片至少推进一行，片数与顺序由 `phases`/`nextIndex` 统一驱动；预取、全量构建、增量滑动共用 `ensureHighlightRow`/`ensureGutterNode`，没有第二套行创建逻辑。 |
+| minimap 去冗余 | 滚动时只有 minimap 悬浮/拖拽才需要重画视口框；glyph 层在未编辑时是静止的。`syncMinimap` 在无 hover/drag 时直接返回，不再每个滚动事件都排一次 rAF；窗口 resize 显式 `force` 重画，避免尺寸变化后 glyph 层为空。 |
+| 测试 | feature-test 增至 161 条：新增方向带常量、手势期间 1.5ms 预算、滚动方向推断、minimap 跳过空闲滚动重绘的接线守卫；共 161 passed，Host 回归保持 165 passed。 |
+
+## 0.25.2 · 2026-12-22
+
+继续优化滚动帧稳定性，并精简高亮层的窗口逻辑。
+
+| 改动 | 说明 |
+| --- | --- |
+| 增量滑动窗口 | 0.25.1 虽已缓存行节点，但滚动跨过预取边界时仍会对高亮层与行号层各做一次 `replaceChildren`，整窗约 200 行每约 90 行重新挂载一次，造成周期性抖动。新增纯函数 `slideLayerWindow`：同文档/模型/匹配行下的单向滚动只移除滑出视口的行、插入新露出的行并改写上下 spacer 高度；高亮层与行号层各自维护同一窗口。首尾夹紧、向上/向下与短文件全窗口都有分支，非连续跳转或双向扩张返回 false 回退整窗重建。 |
+| 空闲预取让路 | 预取任务在检测到最近 140ms 内发生过滚动时只延迟重试，不与滚轮争主线程；停止滚动后才继续按 6ms 切片构建视口上下各 160 行。滑动成功后按新窗口重新定位预取，已构建节点直接命中缓存。 |
+| 去掉重复逻辑 | 抽出行缓存访问器 `ensureHighlightRow` / `ensureGutterNode`、缓存裁剪 `pruneRowCache` 与纯窗口滑动 `slideLayerWindow`（带离线 DOM 测试标记）；键盘/查找的局部替换路径复用同一套缓存比较，不再各写一遍 text/hits/parts 判定；删除语言引擎中未使用的 JS `markPattern` 与 Python `lastId` 死代码。 |
+| 测试 | `feature-test` 新增最小 DOM 渲染器驱动真实 `slideLayerWindow`：向上/向下/首尾夹紧顺序与 spacer 高度、400 次混合方向滚动不变量、非连续/双向扩张不修改 DOM、行节点身份复用、接线守卫；共 160 passed，Host 回归保持 165 passed。 |
+
+## 0.25.1 · 2026-12-22
+
+修复打开文件后滚动卡顿。
+
+| 改动 | 说明 |
+| --- | --- |
+| 根因 | 0.25.0 的语义着色给几乎每个标识符都加了独立 `<span>`（函数、变量、属性、类型、内建各有颜色），同一行 DOM 节点数明显增加。滚动接近窗口边缘时 `paintLayers` 会在滚轮事件里同步重建整个可见+overscan 窗口（约 200 行），逐 token 调用 `createElement/appendChild` 创建成百上千个节点；每次滚动约 90 行就触发一次，表现为周期性掉帧和滚轮发涩。 |
+| 行 HTML 缓存 | `src/06b-language.js` 新增 `hlPartsToHtml` / `hlRowHtml`：已分词的行序列化一次（转义 `& < >`、类名白名单），结果挂在行 parts 数组上；`buildHighlightRow` 无查找命中时改为一次 `row.innerHTML = hlRowHtml(...)`，不再逐节点创建 span。查找命中需要 `<mark>` 的行仍走原 DOM 路径。 |
+| 空闲预构建 | `src/21-editorpane.js` 新增行预取：完整重建窗口后，在 `requestIdleCallback` 的空闲切片（每片最多约 6ms，至少推进一行；不支持时用 24ms 定时器兜底）里预构建视口上下各 160 行的 DOM 与行号节点。滚轮进入邻近窗口时直接复用缓存节点；每次重建/编辑都会 `cancelRowPrefetch` 提升 epoch，过期任务不会把旧模型写回缓存。 |
+| 测试 | `feature-test` 新增 3 条：行 HTML 转义与主题类、行 HTML 缓存复用、滚动热路径使用 innerHTML 与 idle 预取的接线守卫；共 155 passed，Host 回归保持 165 passed。 |
+
+## 0.25.0 · 2026-12-22
+
+编辑器获得语言感知的语法高亮，以及跳到函数 / 变量定义的能力。
+
+| 改动 | 说明 |
+| --- | --- |
+| 多语言词法 | 新增 `src/06b-language.js`（独立分段，约 3000 行）。按文件扩展名识别 JS/TS/JSX、Python、Java、Kotlin、C/C++/C#、Go、Rust、PHP、Ruby、Lua、Swift、Dart、HTML/XML/Vue/Svelte、CSS/SCSS/LESS、JSON/JSONC、YAML/TOML/INI、Shell、PowerShell、SQL；纯文本/Markdown 源码继续走通用逐行高亮。 |
+| 整篇状态 | 词法分析覆盖整篇文档：块注释、三引号/模板字符串、多行字符串、raw string、SQL 双写引号、Python 字符串前缀、Rust 生命周期、Shell/PowerShell `$` 变量、JS 正则字面量都能跨行/跨 token 保持正确边界，不再逐行各自猜测。 |
+| 语义着色 | 标识符按语言分类为关键字、常量、类型、内建、函数（声明/调用/方法）、变量、参数、属性、装饰器/预处理；新增 `type / builtin / const / prop / meta` 五组主题 token，深浅色各一套。JS/TS 支持 `const` 解构、箭头函数、类字段与方法、对象键、`this.x` 属性写入；Python 支持 `def/class/lambda/for/as/import/赋值/self.attr`；C 系/Java/C#/Go/Rust 等各有声明识别器。 |
+| 跳到定义 | 编辑区 `Ctrl/Cmd + 点击` 或 `F12`：光标落在函数/变量/参数/属性/类型等标识符上时跳到声明位置（复用行:列 reveal，自动居中并更新光标）；状态栏给出结果提示，找不到时提示名称。读取只读文件时同样可用。 |
+| 作用域感知 | 参数和局部变量记住所属 `{…}` 块范围，解析时不会把构造函数参数当成其他方法的字段；属性引用优先匹配属性/方法定义，调用优先匹配函数，类型引用优先匹配类型；同名声明取当前位置之前最近的一个，否则取之后最近的一个；Python 以缩进语言的方式按最近声明解析。 |
+| 跨文件 | JS/TS 的 `import ... from './x'`、`import * as`、`require`（含解构）与 Python 的 `from .mod import name [as alias]`、`from . import mod`、`import pkg.sub as alias` 会先尝试在本地相对/工作区模块中找真实导出；打开目标文件并定位。裸包名（node_modules/site-packages）不追踪；找不到外部文件时回退到 import 行（Python）或报告无定义。 |
+| 编辑器接入 | 预览与编辑两套渲染管线都改用整篇 model：编辑态窗口化行缓存以 (text, hits, line-parts) 为键，语言状态变化导致后续行变色时不会复用旧 DOM；预览缓存按行索引而非仅按文本。超过约 30 万字符的大文件自动退回逐行高亮以保住输入延迟，按 F12 时仍按需构建语义模型。 |
+| 文案/文档 | 新增中英文 `keys.gotoDef`、`editor.gotoDefHint`、`msg.noDefinition`、`msg.noDefinitionHere`、`msg.foundDefinition`；欢迎页快捷键加入 F12；README 的边界说明同步为词法+启发式语义，不再声称纯正则。 |
+| 测试 | `feature-test` 从 81 增至 152 条：JS/Python/Go/Rust/Java/C++、HTML、CSS、JSON/YAML、Shell、PowerShell、SQL 的分类/往返/跳转，跨行状态、作用域遮蔽、import 绑定与候选路径、1200 行性能预算与缓存；Host 回归保持 165 passed。 |
+
+## 0.24.1 · 2026-12-22
+
+修复每个会话第一次进 IDE 时左栏停在「未绑定工作目录 / 打开一个会话后再进入 IDE」，必须退出重进才显示文件树的问题。
+
+| 改动 | 说明 |
+| --- | --- |
+| 根因 | `useStore` 在 `useEffect` 里订阅 store，却在订阅前用 `snapshotRef.current = read()` 静默刷新了快照。0.24.0 的分帧挂载让左栏 `FilePane` 先以 `root: null` 渲染；会话请求返回、`root` 写入时若恰好落在本次渲染与它的 effect 之间，effect 会把快照同步成新 root 却不触发重渲染，左栏便一直显示未绑定。文件树条目先于 `TreeRows` 订阅到达时同理，会停在加载态。退出后重进时 root 已在 store 里，左栏首次渲染即正确，所以表现为「第二次才显示」。 |
+| 修复 | `src/02-store.js`：快照改为记录**本次渲染实际产出的值**；effect 先订阅，再立即 `sync()` 一次，若 store 已在渲染之后变化则强制重渲染。后续更新、无关字段写入（选择器相等时不重渲染）与卸载清理保持原行为。构建产物 `client.js` 已同步。 |
+| 测试 | `scripts/feature-test.cjs` 新增 7 条 store 订阅时序断言（渲染→写入→effect 落定、后续更新、无关字段、卸载、无选择器订阅），共 81 passed；Host 回归保持 165 passed。 |
+
 ## 0.24.0 · 2026-12-18
 
 优化点击 IDE 切入时的响应：先给出可见壳层，把重渲染、强制布局与后台 IO 从首帧关键路径移走。
