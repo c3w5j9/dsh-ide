@@ -1,5 +1,46 @@
 # 版本变更
 
+## 0.29.1 · 2026-12-23
+
+继续优化 EditorPane 与词法 Worker 热路径（不改变对外界面与编辑语义）。
+
+| 项目 | 改动与实测 |
+| --- | --- |
+| 紧凑词法 Worker 协议 | [language-worker.js](language-worker.js) 不再回传整份 `lines` token 对象数组和 `idents` 对象数组，改为回传预计算 `lineHtml` 字符串、紧凑 `Int32Array/Uint16Array/Uint8Array` token 表、行起点和定义索引，并通过 Transferable 零拷贝转移；定义对象只在首次跳转时按需恢复。Node Worker 实测：290k 字符主线程结构化克隆 106.5ms → 5.4ms，900k 字符 419ms → 14.8ms；总往返时间主要剩余 Worker 内分词（随机器负载波动），主线程不再承担反序列化整棵对象树的百毫秒级停顿。 |
+| 主线程模型恢复 | 紧凑模型 hydration 实测 290k/700k/900k 为 1.8/1.5/3.2ms；首次跳到定义约 3.9/5.2/13.2ms。渲染直接使用 Worker 预生成的转义 HTML，不再在主线程逐行 `hlPartsToHtml`。 |
+| 编辑热路径 | 输入态整篇模型构建防抖从 260ms 调到 700ms，降低连续输入产生过期 Worker 任务的概率；Worker 内模型缓存由 6 槽收紧为 2 槽，减少大文件全局 GC 压力。 |
+| 滚动与绘制 | 阅读态行号列改为与正文同步的增量增删（不再每次换窗用 `replaceChildren` 搬动整窗节点）；`editorScroll` 复用已存对象，不再每帧分配 `{top,left}`。 |
+| 验证 | 客户端 feature 206 passed（新增紧凑模型结构、懒定义、PowerShell `$count` 符号名等检查），Host 219 passed，`npm run build`/`build --check` 与 smoke 全绿。 |
+
+## 0.29.0 · 2026-12-23
+
+全量审查修复：发布阻断、数据一致性、异步竞态、卡顿热路径、冗余清理与行为回归。
+
+| 领域 | 改动 |
+| --- | --- |
+| 发布与构建 | `package.json` 的 `files` 补上 `vendor/xterm/**`、`language-worker.js`、`office-worker.js`；`npm pack` 后终端与两个 Worker 资源齐全。`scripts/build.mjs` 同时生成并校验 `client.js` 与 `language-worker.js`，核对 `src/*.js` 与 manifest 一一对应；manifest 去掉过期行数/字节元数据。 |
+| 数据一致性 | Host 写/建/改名/回收站/撤销/清理按规范化路径串行加锁，`write` 在锁内复核 version，并发同版本保存只有一个成功；回收站先持久化索引再移动 payload；读/写前复核 realpath 围栏；客户端外部改动自动重载在回包后复核未脏与版本。 |
+| 编辑正确性 | 文本缓冲统一为 LF 并记录原始 EOL，保存还原原换行，修复 Windows CRLF 文件选区错位与首次编辑被改成 LF；阅读态键盘输入受 `isWritable` 保护，不再改写截断/非 UTF-8 只读缓冲；支持拖选/复制文本而不触发单击跳转或编辑。 |
+| 异步竞态 | `openIde`/关闭带代际 token，旧 session 回包不会覆盖新工作区或恢复已关闭的 IDE；工作区/会话切换、目录选择器增加最新请求校验，切换前异步预检后再确认脏标签（并用 `editEpoch` 捕获等待期间的新编辑）；`stopFileWatch` 卸载时 abort 在途统计；跨文件跳转在 model/openFile/reveal 前检查取消序号与文档一致性。 |
+| 跳转与语言 | `export default`、`export { x as default }` 与 `ns.member` 命名空间成员可解析到目标声明；HTML 多脚本/样式关闭标签查找只整篇小写化一次；移除未使用的旧关键字表、PowerShell 常量与两个未引用 helper。 |
+| 卡顿优化（Client） | 整篇词法模型改由独立 `language-worker.js` 构建（空闲触发 260ms 防抖 + 滚动让路），主线程按文档 WeakMap 复用模型，单击跳转/F12 按需请求 Worker，资产不可用时回退同步；`plainMode` 单行输入按 `beforeinput` 可信选区增量维护行起点（本地基准 1.9MB 约 0.15ms vs 全量扫描约 10ms；无选区/跨行时回退原生校验或全量重建），预览只按需切片前 4000 行；修复编辑态滚动后 `offset=1` 导致每键重建全窗高亮层的遗留缺陷；草稿备份一轮只枚举/解析一次并按索引裁剪；终端抽屉高度拖拽只改 DOM、松手一次提交，隐藏/关闭/非激活终端暂停轮询，恢复显示立即唤醒；表格行/表头 memo；文件树按展开态扁平化并只挂可见窗口；聊天区隐藏标签页不再扫描 DOM；minimap 缓存键含 DPR。 |
+| 卡顿优化（Host） | docx/xlsx 的 ZIP 解压、XML 词法、表格模型构建全部迁入可终止 `office-worker.js`，响应字段与预算不变；文件名/内容（普通与正则）搜索统一进 `search-worker.js`，客户端断开可终止 Worker；PTY `pty-read` 单次最多 64KB 按 offset 连续拉取，自然退出在尾部读尽后清理（60 秒无人读兜底），断开请求立即移除 waiter，插件卸载终止并清空全部 PTY；`walkFiles` 的 4000 文件/8 层截断在 `/files` 与 `/search` 用 `truncated`/`reason` 透传；xlsx 第 201 列起截断会标记 `truncated`。 |
+| 代码与样式 | 两份重复的样式注入函数收敛为 `installStyle`；Host 内重复 XML token/标签正则合并，删除无用常量/空分支；移除未引用 CSS 变量与 `.dide-hl-plain` 规则；整理内联 Markdown 渲染器未用参数；README / DETAIL 同步会话滚动、终端轮询、Worker 与端点表。 |
+| 验证 | `npm test`：客户端 feature 205 passed（新增 25 条行为/接线检查：EOL、增量文档/可信选区、预览切片、树窗口、草稿 EOL、默认导出、语言 Worker 往返、竞态与只读守卫等），Host 219 passed（新增 54 条：并发写、回收站失败注入、PTY 分块/清理/dispose、搜索截断/取消/编码、Office Worker 心跳、xlsx 201 列、资产路由）。`npm pack --dry-run` 核对 56 个文件含 xterm、两个 worker。 |
+
+## 0.28.0 · 2026-12-23
+
+阅读态单击函数/变量即跳到定义并高亮落点（VSCode 风格）。
+
+| 改动 | 说明 |
+| --- | --- |
+| 需求与旧行为 | 之前只有 `Ctrl/Cmd + 点击` 或 `F12` 能跳转，落点只是折叠光标，没有明显高亮；普通单击只会进入编辑态。 |
+| 阅读态单击跳转 | `onReaderMouseDown` 把普通左键交给 `onReaderClick`：落点在函数/变量/参数/类型/属性标识符上且存在可解析定义（同文件作用域或 JS/TS/Python 本地 `import`/`require`）时，调用 `jumpToDefinitionAt(offset, { surface: 'read', quiet: true, allowSelf: false })`，**停留在阅读态**把目标行滚到视口中央并高亮；点击声明自身、关键字、无定义的符号或空白仍 `beginEditAt(hit)` 进入编辑并落光标。异步解析本地导入期间用 `readerClickSeqRef` 点击序号 + 文档文本校验，过期请求不会偷偷切入编辑态。 |
+| 高亮落点 | 阅读态：`selectReaderText(rowEl, startCol, endCol)` 用 `TreeWalker` 找文本节点、`Range + window.getSelection()` 选中定义标识符；编辑态：`setSelectionRange(offset, endOffset)` 选中同一范围。两态都在 `.dide-code` 里渲染一条 `.dide-reveal-flash` 强调色行闪带（`top = 8 + 行号×20 - scrollTop`，1.5s `ease-out` 淡出，`animationend` 清除；切换标签/进出编辑时清空）。`Ctrl/Cmd+点击`、`F12` 随之也高亮落点。 |
+| 请求结构 | `revealStore` 增加 `endCol`（定义标识符长度推得的结束列）与 `surface`（`edit`/`read`）；`requestLineReveal(path, line, col, endCol, surface)` 兼容旧的三参调用（编辑态、折叠光标）。新的 `read` effect 只在阅读态落点：若请求到达时在编辑态则先 `setEditPath(null)` 回阅读态；不触碰 textarea，可连续点击下一个符号继续跳。 |
+| 其他 | `editor.readHint` 提示更新为「点击函数、变量跳到定义并高亮；点击其他文本进入编辑」；`jumpToDefinitionAt` 对跨文件导入同样把目标标识符列范围传给 `requestLineReveal`。 |
+| 验证 | `feature-test` 180 passed（新增 3 条守卫）；无头 Edge 真实 `EditorPane` DOM 集成（405 行合成 JS）：阅读态单击 `computeTotal` 使用处 → 仍为 `dide-read`、`window.getSelection()` 为 `computeTotal`、窗口行覆盖定义行 400、闪带在目标行；再单击 `total` 使用处 → 选中 `total`；单击声明自身/空白 → 进入编辑；编辑态对使用处按 F12 → 选中 `computeTotal`（offset 5510..5522）、停在编辑态、闪带在目标行；原有滚动/编辑/查找/定位流程回归通过，控制台零错误。 |
+
 ## 0.27.2 · 2026-12-22
 
 滚动条改回浏览器原生滚动条（仅样式化），彻底移除 JS 同步滑块与 CSS 滚动时间线两种自绘方案。

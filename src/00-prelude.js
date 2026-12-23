@@ -30,11 +30,3 @@ window.__ModuleLoader__.load({
     // Client context captured in apply(); optional services are looked up with
     // get() so the plugin still runs where a service is absent.
     let clientCtx = null
-    const KEYWORDS = new Set([
-      'return', 'function', 'const', 'let', 'var', 'if', 'else', 'for', 'while', 'class', 'import', 'from',
-      'export', 'default', 'async', 'await', 'new', 'typeof', 'instanceof', 'interface', 'type', 'extends',
-      'implements', 'public', 'private', 'protected', 'static', 'void', 'null', 'undefined', 'true', 'false',
-      'this', 'super', 'yield', 'try', 'catch', 'finally', 'throw', 'switch', 'case', 'break', 'continue',
-      'def', 'elif', 'lambda', 'None', 'True', 'False', 'self', 'with', 'as', 'not', 'and', 'or', 'in', 'is',
-      'package', 'struct', 'func', 'go', 'defer', 'chan', 'map', 'range', 'enum', 'readonly', 'namespace',
-    ])

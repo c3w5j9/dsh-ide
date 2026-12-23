@@ -47,10 +47,8 @@
       return FILE_COLORS[ext] || 'var(--dide-label-3)'
     }
 
-    // Stable numeric ids make a reference slice selectable through the primitive
-    // selector in useStore: unchanged arrays keep their id, replaced arrays get a
-    // new one. This lets one folder load or one active-path change wake only the
-    // rows whose own slice changed instead of invalidating the whole memoised tree.
+    // Stable numeric ids let primitive selectors compare object slices by identity
+    // without allocating in the selector.
     const sliceIds = new WeakMap()
     let sliceSerial = 0
     function sliceId(value) {
@@ -64,21 +62,55 @@
       return id
     }
 
-    // Each row subscribes only to its own expanded/loading/children identity and
-    // whether it is the active file. Passing the whole tree snapshot and the
-    // global activePath through every row made every treeStore.set invalidate
-    // all visible rows (one expand writes loading + entries + expanded).
-    function TreeRowInner({ entry, depth }) {
-      useStore(treeStore, (s) => (
-        sliceId(s.entries[entry.path]) * 4 +
-        (s.expanded[entry.path] ? 1 : 0) +
-        (s.loading[entry.path] ? 2 : 0)
-      ))
+    // >>> testable:tree-window
+    const TREE_ROW_H = 23
+    const TREE_OVERSCAN = 10
+
+    // Flatten the expanded portion of the tree into fixed-height rows so the
+    // renderer only mounts the visible window. Nested recursion previously
+    // mounted every expanded descendant and re-rendered all of them on any
+    // loading/entries update.
+    function flattenTreeEntries(root, entries, expanded) {
+      const out = []
+      const seen = new Set()
+      if (root) seen.add(root)
+      const walk = (list, depth) => {
+        if (!Array.isArray(list)) return
+        for (const entry of list) {
+          if (!entry || !entry.path) continue
+          const open = Boolean(entry.dir && expanded && expanded[entry.path])
+          out.push({ entry: entry, depth: depth, expanded: open })
+          if (!open) continue
+          const children = entries ? entries[entry.path] : null
+          if (!children || seen.has(entry.path)) continue
+          seen.add(entry.path)
+          walk(children, depth + 1)
+        }
+      }
+      walk(entries ? entries[root] : null, 0)
+      return out
+    }
+
+    function treeWindowFor(scrollTop, viewportHeight, total) {
+      const count = Math.max(0, Number(total) || 0)
+      if (!count) return { start: 0, end: 0 }
+      const top = Math.max(0, Number(scrollTop) || 0)
+      const height = Math.max(0, Number(viewportHeight) || 0)
+      const firstVisible = Math.max(0, Math.min(count - 1, Math.floor((top - 2) / TREE_ROW_H)))
+      const lastVisible = Math.min(
+        count,
+        Math.max(firstVisible + 1, Math.ceil((top + height - 2) / TREE_ROW_H)),
+      )
+      const start = Math.max(0, firstVisible - TREE_OVERSCAN)
+      const end = Math.min(count, lastVisible + TREE_OVERSCAN)
+      return { start: start, end: end }
+    }
+    // <<< testable:tree-window
+
+    // Rows only subscribe to whether they are the active file; expansion and
+    // loading are passed by the virtualised list.
+    function TreeRowInner({ entry, depth, expanded, loading }) {
       const active = useStore(editorStore, (s) => s.active === entry.path)
-      const tree = treeStore.get()
-      const expanded = Boolean(tree.expanded[entry.path])
-      const loading = Boolean(tree.loading[entry.path])
-      const children = tree.entries[entry.path]
       return h(
         'div',
         { className: 'dide-node' },
@@ -113,19 +145,6 @@
           h('span', { className: 'dide-row-name' }, entry.name),
           loading ? h('span', { className: 'dide-row-loading' }, '…') : null,
         ),
-        entry.dir && expanded && children
-          ? h(
-              'div',
-              { className: 'dide-children' },
-              children.map((child) =>
-                h(TreeRow, {
-                  key: child.path,
-                  entry: child,
-                  depth: depth + 1,
-                }),
-              ),
-            )
-          : null,
       )
     }
 
@@ -143,12 +162,11 @@
       const tab = editorStore.get().tabs.find((item) => item.path === hit.path)
       if (!tab || !isTextTab(tab) || tab.truncated) return
       if (tab.mode !== 'edit') patchTab(hit.path, () => ({ mode: 'edit' }))
-      const text = tab.text || ''
-      const lines = text.split('\n')
-      const index = Math.max(0, Math.min(lines.length - 1, (hit.line || 1) - 1))
-      let start = 0
-      for (let i = 0; i < index; i += 1) start += lines[i].length + 1
-      const lineText = lines[index] || ''
+      const docNow = buildDocument(tab)
+      const lineNumber = Math.max(1, Math.min(docNow.lineCount, (hit.line || 1)))
+      const index = lineNumber - 1
+      const start = docNow.starts && docNow.starts[index] !== undefined ? docNow.starts[index] : 0
+      const lineText = docLineText(docNow, index)
       let offset = 0
       let length = lineText.length
       const needle = String(query || '')
@@ -190,6 +208,18 @@
       for (const dir of dirs) expanded[dir] = true
       treeStore.set({ expanded })
       for (const dir of dirs) await loadDir(dir, false)
+      // A deeply located row may be outside the mounted window: move the tree
+      // scroller to its flattened index first, then wait for the row to mount.
+      const currentTree = treeStore.get()
+      const flat = flattenTreeEntries(root, currentTree.entries, currentTree.expanded)
+      const index = flat.findIndex((item) => item.entry.path === path)
+      const treeNode = document.querySelector('.dide-tree')
+      if (treeNode && index >= 0) {
+        treeNode.scrollTop = Math.max(
+          0,
+          2 + index * TREE_ROW_H - Math.max(0, treeNode.clientHeight / 2 - TREE_ROW_H / 2),
+        )
+      }
       const selector = '.dide-row[data-path=' + JSON.stringify(path) + ']'
       const flash = (tries) => {
         const row = document.querySelector(selector)
@@ -216,6 +246,7 @@
       const scanning = useStore(searchStore, (s) => s.scanning)
       const scanned = useStore(searchStore, (s) => s.scanned)
       const timedOut = useStore(searchStore, (s) => s.timedOut)
+      const truncated = useStore(searchStore, (s) => s.truncated)
       // Results are replaced (never mutated) on each scan; sliceId keeps
       // treeRatio drags from re-rendering the hit list.
       useStore(searchStore, (s) => sliceId(s.results))
@@ -243,7 +274,8 @@
             (scanning
               ? t('search.placeholderName')
               : t('search.metaFiles', { files: files.length, scanned })) +
-              (timedOut ? ' · ' + t('search.timedOut') : ''),
+              (timedOut ? ' · ' + t('search.timedOut') : '') +
+              (truncated ? ' · ' + t('search.truncated') : ''),
           ),
           h(
             'div',
@@ -301,7 +333,9 @@
           { className: 'dide-search-meta' },
           scanning
             ? t('search.contentLabel')
-            : t('search.metaHits', { hits: results.length, groups: groups.size, scanned }),
+            : t('search.metaHits', { hits: results.length, groups: groups.size, scanned }) +
+              (timedOut ? ' · ' + t('search.timedOut') : '') +
+              (truncated ? ' · ' + t('search.truncated') : ''),
         ),
         h('div', { className: 'dide-results-scroll' }, rows),
       )
@@ -367,22 +401,85 @@
     const MemoSearchControls = React.memo(SearchControls)
     const MemoSearchResults = React.memo(SearchResults)
 
-    // Root rows subscribe to child-slice updates themselves. FilePane does not
-    // subscribe to the tree contents, so search input and splitter drags cannot
-    // re-render the tree.
-    function TreeRows({ root }) {
-      useStore(treeStore, (s) => (root ? sliceId(s.entries[root]) : 0))
-      const entries = root ? treeStore.get().entries[root] : null
-      if (!entries) {
+    // The expanded tree is flattened into fixed-height rows and only the visible
+    // window is mounted. Row identity is the path, so expanding/loading a folder
+    // leaves existing rows untouched while unseen descendants cost no React nodes.
+    function TreeRows({ root, scrollRef }) {
+      const tree = useStore(treeStore)
+      const rootEntries = root ? tree.entries[root] : null
+      const flat = React.useMemo(
+        () => flattenTreeEntries(root, tree.entries, tree.expanded),
+        [root, tree.entries, tree.expanded],
+      )
+      const [win, setWin] = React.useState({ start: 0, end: 64 })
+      React.useEffect(() => {
+        const node = scrollRef && scrollRef.current
+        const next = treeWindowFor(node ? node.scrollTop : 0, node ? node.clientHeight : 600, flat.length)
+        setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
+      }, [flat.length, root, scrollRef])
+      React.useEffect(() => {
+        const node = scrollRef && scrollRef.current
+        if (!node) return undefined
+        let frame = 0
+        const measure = () => {
+          frame = 0
+          const next = treeWindowFor(node.scrollTop, node.clientHeight || 600, flat.length)
+          setWin((current) => (current.start === next.start && current.end === next.end ? current : next))
+        }
+        const onScroll = () => {
+          if (!frame) frame = window.requestAnimationFrame(measure)
+        }
+        node.addEventListener('scroll', onScroll, { passive: true })
+        let observer = null
+        if (typeof window.ResizeObserver === 'function') {
+          observer = new window.ResizeObserver(onScroll)
+          observer.observe(node)
+        }
+        return () => {
+          node.removeEventListener('scroll', onScroll)
+          if (observer) observer.disconnect()
+          if (frame) window.cancelAnimationFrame(frame)
+        }
+      }, [flat.length, root, scrollRef])
+      if (!rootEntries) {
         return h('div', { className: 'dide-empty' }, root ? t('tree.loading') : t('tree.openSessionFirst'))
       }
-      return entries.map((entry) => h(TreeRow, { key: entry.path, entry, depth: 0 }))
+      const start = Math.min(win.start, flat.length)
+      const end = Math.min(flat.length, Math.max(start, win.end))
+      const rows = []
+      for (let index = start; index < end; index += 1) {
+        const item = flat[index]
+        rows.push(
+          h(TreeRow, {
+            key: item.entry.path,
+            entry: item.entry,
+            depth: item.depth,
+            expanded: item.expanded,
+            loading: Boolean(tree.loading[item.entry.path]),
+          }),
+        )
+      }
+      return h(
+        'div',
+        {
+          className: 'dide-tree-list',
+          style: {
+            paddingTop: start * TREE_ROW_H + 'px',
+            paddingBottom: Math.max(0, flat.length - end) * TREE_ROW_H + 'px',
+          },
+        },
+        rows,
+      )
     }
     const MemoTreeRows = React.memo(TreeRows)
 
     function FilePane() {
       const root = useStore(uiStore, (s) => s.root)
       const treeHidden = useStore(treeStore, (s) => s.hidden)
+      const treeEntries = useStore(treeStore, (s) => s.entries)
+      const treeExpanded = useStore(treeStore, (s) => s.expanded)
+      const treeVersion =
+        (treeEntries ? sliceId(treeEntries) : 0) + ':' + (treeExpanded ? sliceId(treeExpanded) : 0)
       const showing = useStore(searchStore, (s) => Boolean(s.query.trim()))
       const treeRatio = useStore(searchStore, (s) => s.treeRatio)
       const treeRef = React.useRef(null)
@@ -440,9 +537,9 @@
               className: 'dide-tree-wrap',
               style: showing ? { flex: treeRatio + ' 1 0' } : undefined,
             },
-            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root })),
+            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root, scrollRef: treeRef })),
             // Same overlay scrollbar as the editor: one component, one palette.
-            h(VScroll, { targetRef: treeRef, flag: root || '' }),
+            h(VScroll, { targetRef: treeRef, flag: root || '', version: treeVersion }),
           ),
           showing
             ? h('div', {

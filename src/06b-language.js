@@ -171,7 +171,6 @@
     const HL_KW_PS = hlWords(`
       if else elseif switch for foreach while do until break continue return function filter workflow param begin process end try catch finally throw trap exit in class enum using namespace hidden static data default
     `)
-    const HL_CONST_PS = hlWords('$true $false $null $true $false')
     const HL_BUILTIN_PS = hlWords('write-host write-output write-error get-childitem get-content set-content get-item get-process get-location set-location new-item remove-item copy-item move-item test-path select-object where-object foreach-object sort-object measure-object convertto-json convertfrom-json invoke-webrequest')
 
     const HL_KW_SQL = hlWords(`
@@ -691,11 +690,14 @@
       }
       let i = 0
       let scriptBody = ''
+      // Built lazily and reused for every <script>/<style> close-tag search.
+      // Calling text.toLowerCase() inside the loop was O(scripts * document).
+      let lowerText = null
       while (i < n) {
         if (scriptBody) {
           // Raw body of <script>/<style>: consume until the matching closing tag.
-          const lower = text.toLowerCase()
-          const closeAt = lower.indexOf('</' + scriptBody, i)
+          if (lowerText === null) lowerText = text.toLowerCase()
+          const closeAt = lowerText.indexOf('</' + scriptBody, i)
           const end = closeAt < 0 ? n : closeAt
           i = end
           scriptBody = ''
@@ -872,10 +874,6 @@
       return Boolean(prev) && (prev.text === '.' || prev.text === '?.' || prev.text === '->' || prev.text === '::')
     }
 
-    function hlIsDeclKeyword(tok, words) {
-      return Boolean(tok) && tok.type === 'ident' && words.has(tok.text)
-    }
-
     // Index of the next token at or after `at` that sits at the same bracket
     // depth, starting from a delimiter. Used for function bodies/prototypes.
     function hlAfterClose(code, pairs, closeAt) {
@@ -920,10 +918,6 @@
         return p
       }
       return -1
-    }
-
-    function hlNameLower(tok) {
-      return tok ? tok.text.toLowerCase() : ''
     }
 
     // Marks binding identifiers inside a parameter list.
@@ -2692,7 +2686,10 @@
     }
 
     const HL_MODEL_CACHE = new Map()
-    const HL_MODEL_CACHE_MAX = 6
+    // Two slots are enough for the active document plus a cross-file jump
+    // target. The renderer keeps the compact per-document copy, so retaining six
+    // full token models in the worker only added GC pressure on large files.
+    const HL_MODEL_CACHE_MAX = 2
     function highlightModelFor(text, lang) {
       const source = typeof text === 'string' ? text : ''
       const language = lang && HL_SPECS[lang] ? lang : 'plain'
@@ -2740,7 +2737,68 @@
     }
 
     // ----------------------------------------------------- go to definition
+    // Compact model tokens arrive from the worker as typed arrays. Definitions
+    // are materialised only on the first actual navigation, not on every idle
+    // highlight build; a single clicked token is decoded on demand.
+    function decodeCompactToken(model, index) {
+      const start = model.tokenStarts[index]
+      const end = model.tokenEnds[index]
+      const tok = {
+        type: 'ident',
+        start: start,
+        end: end,
+        text: model.source.slice(start, end),
+        cls: model.clsDict[model.tokenCls[index]] || null,
+        role: model.roleDict[model.tokenRole[index]] || null,
+        kind: model.kindDict[model.tokenKind[index]] || null,
+      }
+      if (model.tokenFlags[index] & 1) tok.literal = true
+      const named = model.tokenNames ? model.tokenNames.get(index) : undefined
+      if (named !== undefined) tok.name = named
+      tok.symbol = hlSymbolKey(tok, model.lang)
+      const scope = model.scopeByIndex ? model.scopeByIndex.get(index) : undefined
+      if (scope) tok.scope = scope
+      return tok
+    }
+
+    function modelDefinitions(model) {
+      if (!model) return []
+      if (!model.compact) return model.definitions || []
+      if (model.definitions) return model.definitions
+      const list = []
+      const indexes = model.defIndexes || []
+      for (let at = 0; at < indexes.length; at += 1) {
+        const tok = decodeCompactToken(model, indexes[at])
+        const start = model.defScopeStarts ? model.defScopeStarts[at] : -1
+        const end = model.defScopeEnds ? model.defScopeEnds[at] : -1
+        if (start >= 0 && end > start) tok.scope = { start: start, end: end }
+        list.push(tok)
+      }
+      model.definitions = list
+      return list
+    }
+
     function hlTokenAt(model, offset) {
+      if (model && model.compact) {
+        const starts = model.tokenStarts
+        if (!starts || !starts.length) return null
+        const at = Math.max(0, Math.min(Number(offset) || 0, model.textLength || 0))
+        let low = 0
+        let high = starts.length - 1
+        let found = -1
+        while (low <= high) {
+          const mid = (low + high) >> 1
+          if (starts[mid] <= at) {
+            found = mid
+            low = mid + 1
+          } else high = mid - 1
+        }
+        if (found < 0) return null
+        const tok = decodeCompactToken(model, found)
+        if (at < tok.start || at > tok.end) return null
+        if (at === tok.end && at !== tok.start && /[A-Za-z0-9_$]/.test(model.source[at] || '')) return null
+        return tok
+      }
       if (!model || !model.idents || !model.idents.length) return null
       const idents = model.idents
       const at = Math.max(0, Math.min(Number(offset) || 0, model.textLength || 0))
@@ -2773,7 +2831,8 @@
     }
 
     function findDefinitionAt(model, offset) {
-      if (!model || !model.definitions || !model.definitions.length) return null
+      const definitions = modelDefinitions(model)
+      if (!definitions.length) return null
       const tok = hlTokenAt(model, offset)
       if (!tok || !hlIsJumpToken(tok)) return null
       const self = (t) => {
@@ -2782,7 +2841,7 @@
       }
       if (tok.role === 'def') return self(tok)
       const name = tok.symbol || hlSymbolKey(tok, model.lang)
-      let pool = model.definitions.filter((d) => d.symbol === name)
+      let pool = definitions.filter((d) => d.symbol === name)
       // Locals and parameters only exist inside their block. Fields/methods are
       // global for navigation, so a constructor parameter cannot shadow a field
       // for references in another method.
@@ -2972,8 +3031,9 @@
     }
 
     function hlDefinitionNamed(model, name, preferKind) {
-      if (!model || !model.definitions || !model.definitions.length) return null
-      let pool = model.definitions.filter((d) => (d.name || d.text) === name || d.text === name)
+      const definitions = modelDefinitions(model)
+      if (!definitions.length) return null
+      let pool = definitions.filter((d) => (d.name || d.text) === name || d.text === name)
       if (!pool.length) return null
       if (preferKind) {
         const exact = pool.filter((d) => d.kind === preferKind)
@@ -2982,5 +3042,38 @@
       const d = pool[0]
       const pos = hlLineColAt(model.starts, d.start)
       return { name: d.name || d.text, kind: d.kind || 'variable', line: pos.line, col: pos.col, offset: d.start }
+    }
+
+    // Resolve `export default ...` to a named declaration when the default export
+    // is not itself called `default`: default function/class declarations,
+    // `export default identifier`, and `export { name as default }`.
+    function hlDefaultExportDefinition(text, model, preferKind) {
+      if (!model) return null
+      const source = String(text || '')
+      const pick = (raw) => {
+        const name = String(raw || '').trim()
+        if (!name) return null
+        return hlDefinitionNamed(model, name, preferKind) || hlDefinitionNamed(model, name, null)
+      }
+      let match = /\bexport\s+default\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/.exec(source)
+      if (match) {
+        const found = pick(match[1])
+        if (found) return found
+      }
+      match = /\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*(?:;|\r?\n|$)/.exec(source)
+      if (match) {
+        const found = pick(match[1])
+        if (found) return found
+      }
+      const lists = /\bexport\s*\{([\s\S]*?)\}/g
+      while ((match = lists.exec(source))) {
+        for (const raw of match[1].split(',')) {
+          const alias = /^([A-Za-z_$][\w$]*)\s+as\s+default$/.exec(raw.trim())
+          if (!alias) continue
+          const found = pick(alias[1])
+          if (found) return found
+        }
+      }
+      return null
     }
     // <<< testable:language

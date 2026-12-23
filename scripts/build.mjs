@@ -14,12 +14,18 @@ import path from 'node:path'
 const root = path.join(import.meta.dirname, '..')
 const srcDir = path.join(root, 'src')
 const outFile = path.join(root, 'client.js')
+const workerOutFile = path.join(root, 'language-worker.js')
 const manifestPath = path.join(srcDir, 'manifest.json')
 
 const HEADER = [
   '// GENERATED FILE - edit src/*.js, then run `npm run build`.',
   '// One section per file; the build concatenates them into this single factory',
   '// scope and verifies the declared dependencies between sections.',
+].join('\n')
+
+const WORKER_HEADER = [
+  '// GENERATED FILE - edit src/06b-language.js, then run `npm run build`.',
+  '// Runs the pure language tokenizer off the renderer main thread.',
 ].join('\n')
 
 // Declarations at factory scope only: anything nested deeper is a local name and
@@ -85,7 +91,21 @@ function declaredBy(lines) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
-const sections = manifest.map(readSection)
+const entries = manifest.map((row) => (typeof row === 'string' ? { name: row } : row))
+const listed = new Set(entries.map((row) => row.name))
+const sourceNames = fs
+  .readdirSync(srcDir)
+  .filter((file) => file.endsWith('.js'))
+  .map((file) => file.slice(0, -3))
+const unlisted = sourceNames.filter((name) => !listed.has(name))
+const missingFiles = [...listed].filter((name) => !sourceNames.includes(name))
+if (unlisted.length || missingFiles.length) {
+  console.error('manifest check failed:')
+  for (const name of unlisted) console.error(`  - src/${name}.js is not listed in src/manifest.json`)
+  for (const name of missingFiles) console.error(`  - manifest lists "${name}" but src/${name}.js does not exist`)
+  process.exit(1)
+}
+const sections = entries.map(readSection)
 
 // Pass 1: what does each section declare, and what does it reference?
 const declared = new Map()
@@ -170,16 +190,120 @@ if (problems.length) {
 
 const bundle = HEADER + '\n' + sections.map((section) => section.body.join('\n')).join('\n')
 
+const languageSection = sections.find((section) => section.name === '06b-language')
+if (!languageSection) {
+  console.error('dependency check failed: missing 06b-language for the language worker')
+  process.exit(1)
+}
+const workerBundle = [
+  WORKER_HEADER,
+  '(function () {',
+  "  'use strict';",
+  ...languageSection.body,
+  '  self.onmessage = function (event) {',
+  '    var request = event.data || {}',
+  '    try {',
+  '      var model = highlightModelFor(request.text, request.lang)',
+  '      var lineHtml = new Array(model.lines.length)',
+  '      for (var l = 0; l < model.lines.length; l += 1) lineHtml[l] = hlPartsToHtml(model.lines[l])',
+  '      var tokenStarts = [], tokenEnds = [], tokenCls = [], tokenRole = [], tokenKind = [], tokenFlags = []',
+  '      var clsDict = [""], roleDict = [""], kindDict = [""]',
+  '      var clsCode = new Map([["", 0]]), roleCode = new Map([["", 0]]), kindCode = new Map([["", 0]])',
+  '      var codeFor = function (dict, codes, value) {',
+  '        if (!value) return 0',
+  '        var at = codes.get(value)',
+  '        if (at === undefined) { at = dict.length; codes.set(value, at); dict.push(value) }',
+  '        return at',
+  '      }',
+  '      var nameIndexes = [], nameValues = []',
+  '      var indexes = new Map()',
+  '      for (var i = 0; i < model.idents.length; i += 1) {',
+  '        var token = model.idents[i]',
+  '        indexes.set(token, i)',
+  '        tokenStarts.push(token.start)',
+  '        tokenEnds.push(token.end)',
+  '        tokenCls.push(codeFor(clsDict, clsCode, token.cls))',
+  '        tokenRole.push(codeFor(roleDict, roleCode, token.role))',
+  '        tokenKind.push(codeFor(kindDict, kindCode, token.kind))',
+  '        tokenFlags.push(token.literal ? 1 : 0)',
+  '        if (typeof token.name === "string" && token.name !== token.text) {',
+  '          nameIndexes.push(i)',
+  '          nameValues.push(token.name)',
+  '        }',
+  '      }',
+  '      var defIndexes = [], defScopeStarts = [], defScopeEnds = []',
+  '      for (var j = 0; j < model.definitions.length; j += 1) {',
+  '        var definition = model.definitions[j]',
+  '        var at = indexes.get(definition)',
+  '        if (at === undefined) continue',
+  '        defIndexes.push(at)',
+  '        defScopeStarts.push(definition.scope ? definition.scope.start : -1)',
+  '        defScopeEnds.push(definition.scope ? definition.scope.end : -1)',
+  '      }',
+  '      var starts = Int32Array.from(model.starts)',
+  '      var tokenStartsPacked = Int32Array.from(tokenStarts)',
+  '      var tokenEndsPacked = Int32Array.from(tokenEnds)',
+  '      var tokenClsPacked = Uint16Array.from(tokenCls)',
+  '      var tokenRolePacked = Uint16Array.from(tokenRole)',
+  '      var tokenKindPacked = Uint16Array.from(tokenKind)',
+  '      var tokenFlagsPacked = Uint8Array.from(tokenFlags)',
+  '      var defIndexesPacked = Int32Array.from(defIndexes)',
+  '      var defScopeStartsPacked = Int32Array.from(defScopeStarts)',
+  '      var defScopeEndsPacked = Int32Array.from(defScopeEnds)',
+  '      var nameIndexesPacked = Int32Array.from(nameIndexes)',
+  '      var transfer = [',
+  '        starts.buffer, tokenStartsPacked.buffer, tokenEndsPacked.buffer, tokenClsPacked.buffer,',
+  '        tokenRolePacked.buffer, tokenKindPacked.buffer, tokenFlagsPacked.buffer,',
+  '        defIndexesPacked.buffer, defScopeStartsPacked.buffer, defScopeEndsPacked.buffer, nameIndexesPacked.buffer,',
+  '      ]',
+  '      self.postMessage({',
+  '        id: request.id,',
+  '        ok: true,',
+  '        model: {',
+  '          lang: model.lang,',
+  '          textLength: model.textLength,',
+  '          lineHtml: lineHtml,',
+  '          starts: starts,',
+  '          tokenStarts: tokenStartsPacked,',
+  '          tokenEnds: tokenEndsPacked,',
+  '          tokenCls: tokenClsPacked,',
+  '          tokenRole: tokenRolePacked,',
+  '          tokenKind: tokenKindPacked,',
+  '          tokenFlags: tokenFlagsPacked,',
+  '          clsDict: clsDict,',
+  '          roleDict: roleDict,',
+  '          kindDict: kindDict,',
+  '          nameIndexes: nameIndexesPacked,',
+  '          nameValues: nameValues,',
+  '          defIndexes: defIndexesPacked,',
+  '          defScopeStarts: defScopeStartsPacked,',
+  '          defScopeEnds: defScopeEndsPacked,',
+  '        },',
+  '      }, transfer)',
+  '    } catch (error) {',
+  '      self.postMessage({ id: request.id, ok: false, error: String((error && error.message) || error) })',
+  '    }',
+  '  }',
+  '})()',
+  '',
+].join('\n')
+
 if (process.argv.includes('--check')) {
   const current = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : ''
-  if (current !== bundle) {
-    console.error('client.js is stale; run `node scripts/build.mjs`')
+  const currentWorker = fs.existsSync(workerOutFile) ? fs.readFileSync(workerOutFile, 'utf8') : ''
+  const stale = []
+  if (current !== bundle) stale.push('client.js')
+  if (currentWorker !== workerBundle) stale.push('language-worker.js')
+  if (stale.length) {
+    console.error(stale.join(' and ') + ' stale; run `node scripts/build.mjs`')
     process.exit(1)
   }
-  console.log('client.js is up to date')
+  console.log('client.js and language-worker.js are up to date')
   process.exit(0)
 }
 
 fs.writeFileSync(outFile, bundle, 'utf8')
+fs.writeFileSync(workerOutFile, workerBundle, 'utf8')
 const bytes = Buffer.byteLength(bundle)
-console.log(`built client.js from ${sections.length} sections (${bytes} bytes)`)
+const workerBytes = Buffer.byteLength(workerBundle)
+console.log(`built client.js from ${sections.length} sections (${bytes} bytes) and language-worker.js (${workerBytes} bytes)`)

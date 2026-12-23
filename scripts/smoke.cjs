@@ -323,7 +323,7 @@ if (cssProblems.length) {
 const mainCss = sheets[0].text || ''
 const perfGuards = [
   ['editor rows use a buffered visible window', /\.dide-hl-move\{/.test(mainCss) && /EDITOR_WINDOW_OVERSCAN/.test(code) && /totalWindowLines/.test(code)],
-  ['highlight overlay is not a second scroller', /\.dide-code > \.dide-hl\{overflow:hidden\}/.test(mainCss)],
+  ['highlight overlay is not a second scroller', /\.dide-code > \.dide-hl\{[^}]*overflow:hidden/.test(mainCss)],
   ['stores support primitive selectors', /function useStore\(store, select\)/.test(code)],
   ['heavy panes are memoised', /React\.memo\(EditorPane\)/.test(code) && /React\.memo\(FilePane\)/.test(code) && /React\.memo\(ChatPane\)/.test(code)],
   ['minimap only paints visible rows', /function minimapPaintRows/.test(code) && /minimapPaintRows\(all\.length, height, ROW\)/.test(code)],
@@ -372,3 +372,26 @@ if (unmatched.length) {
   process.exit(1)
 }
 console.log('i18n OK; unused keys =', unused.length ? unused.join(', ') : 'none')
+
+// --- package runtime manifest -------------------------------------------
+// A packed install only ships what `files` names. The terminal worker assets,
+// the generated language worker, the Host search/office workers and the Host
+// entry itself all have to survive packaging; omitting vendor/xterm once made
+// the terminal open with three 404s while every source-level test stayed green.
+const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
+const packageRequired = [
+  'index.js',
+  'search-worker.js',
+  'office-worker.js',
+  'language-worker.js',
+  'client.js',
+  'vendor/xterm/**',
+  'cordis.patch.yml',
+  'locale/*.json',
+]
+const packageMissing = packageRequired.filter((entry) => !Array.isArray(pkg.files) || !pkg.files.includes(entry))
+console.log('package files  =', packageRequired.length - packageMissing.length, '/', packageRequired.length, packageMissing.length ? 'FAILED' : 'ok')
+if (packageMissing.length) {
+  console.log('  package.json files is missing: ' + packageMissing.join(', '))
+  process.exit(1)
+}

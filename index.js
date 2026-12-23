@@ -10,10 +10,9 @@
 import { createReadStream, promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
-import { inflateRawSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { decodeText, MAX_MATCH_LINE } from './search-worker.js'
+import { decodeText } from './search-worker.js'
 
 const LOG_PATH = nodePath.join(tmpdir(), 'dsh-ide-client.log')
 const LOG_MAX_BYTES = 512 * 1024
@@ -34,15 +33,11 @@ const MIME_BY_EXT = {
   '.pdf': 'application/pdf',
 }
 const MAX_RAW_BYTES = 24 * 1024 * 1024
-// A .docx is a ZIP with the body in word/document.xml. Both the archive on disk
-// and the inflated XML are capped, so a zip bomb cannot turn a preview click into
-// a few gigabytes of heap.
+// A .docx/.xlsx is a ZIP of XML parts parsed on office-worker.js. The archive
+// size is checked here before reading; the per-part inflated caps live in the
+// worker next to the inflater.
 const MAX_DOCX_BYTES = 32 * 1024 * 1024
-const MAX_DOCX_XML_BYTES = 24 * 1024 * 1024
-const MAX_DOCX_BLOCKS = 4000
-const MAX_DOCX_TEXT = 2 * 1024 * 1024
-const MAX_DOCX_RUNS = 40000
-const MAX_DOCX_DEPTH = 32
+const MAX_SHEET_BYTES = 32 * 1024 * 1024
 // The request body carries the text plus JSON framing, so a file that reads
 // under MAX_READ_BYTES has to stay writable: the write cap sits one MB higher.
 const MAX_WRITE_BYTES = MAX_READ_BYTES + 1024 * 1024
@@ -109,6 +104,58 @@ function send(res, status, payload) {
     'content-length': String(Buffer.byteLength(body)),
   })
   res.end(body)
+}
+
+// Cancellation token for one HTTP request: fires when the client goes away
+// before the response is finished. Node emits `close` on a normal finished
+// response too, so `writableEnded` tells completion apart from an abort.
+function requestCancel(req, res) {
+  let aborted = false
+  const listeners = new Set()
+  const fire = () => {
+    if (aborted) return
+    aborted = true
+    for (const fn of [...listeners]) {
+      try {
+        fn()
+      } catch {
+        /* one cancelled waiter must not break the others */
+      }
+    }
+    listeners.clear()
+  }
+  const onResClose = () => {
+    if (res && res.writableEnded) return
+    fire()
+  }
+  const onReqAborted = () => {
+    if (res && res.writableEnded) return
+    fire()
+  }
+  if (res && typeof res.once === 'function') res.once('close', onResClose)
+  if (req && typeof req.once === 'function') req.once('aborted', onReqAborted)
+  return {
+    get aborted() {
+      return aborted || Boolean(res && res.destroyed && !res.writableEnded)
+    },
+    onCancel(fn) {
+      if (aborted) {
+        try {
+          fn()
+        } catch {
+          /* ignore */
+        }
+        return () => {}
+      }
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    dispose() {
+      listeners.clear()
+      if (res && typeof res.off === 'function') res.off('close', onResClose)
+      if (req && typeof req.off === 'function') req.off('aborted', onReqAborted)
+    },
+  }
 }
 
 function sendBytes(res, status, mime, bytes, extra) {
@@ -281,6 +328,53 @@ function within(root, target) {
   if (nodePath.isAbsolute(rel)) return false
   const lower = REL(rel)
   return lower !== '..' && !lower.startsWith('..' + nodePath.sep) && !lower.startsWith('../')
+}
+
+// canonicalTarget resolves links at guard time; a directory component can still
+// be swapped for a link before the operation runs. Re-resolving right before the
+// touch and re-checking `within` narrows that window: reads resolve the target
+// itself, writes resolve the (real) parent and rebuild the final path from it.
+async function verifyReadTarget(root, target) {
+  const real = await realOrNull(target)
+  if (!real) return target
+  if (!within(root, real)) throw new HttpError(403, 'outside workspace')
+  return real
+}
+
+async function verifyWriteTarget(root, target) {
+  const realParent = await realOrNull(nodePath.dirname(target))
+  if (!realParent) return target
+  const resolved = nodePath.join(realParent, nodePath.basename(target))
+  if (!within(root, resolved)) throw new HttpError(403, 'outside workspace')
+  return REL(resolved) === REL(target) ? target : resolved
+}
+
+// Per-path serial queue. Mutations of the same canonical path (case-insensitive
+// on Windows) run one at a time, so a version check and its atomic write cannot
+// interleave with another save of the same file. Operations touching two paths
+// (rename/restore) take keys in sorted order, which keeps lock order acyclic.
+const pathLocks = new Map()
+async function withPathLock(target, fn) {
+  const key = REL(nodePath.resolve(target))
+  const previous = pathLocks.get(key) || Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  pathLocks.set(key, gate)
+  await previous
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (pathLocks.get(key) === gate) pathLocks.delete(key)
+  }
+}
+
+async function withPathLocks(targets, fn) {
+  const keys = [...new Set(targets.map((target) => REL(nodePath.resolve(target))))].sort()
+  const run = (index) => (index >= keys.length ? fn() : withPathLock(keys[index], () => run(index + 1)))
+  return run(0)
 }
 
 /* --------------------------------------------------------------- registries */
@@ -570,778 +664,6 @@ async function readFile(file) {
   }
 }
 
-/* -------------------------------------------------------------------- docx */
-
-// Word's own container: a ZIP with the body in word/document.xml. Reading it here
-// keeps a document library out of the bundle - the client receives blocks, not
-// XML, and nothing has to be fetched from the network to preview a file.
-const DOCX_TAG = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/\s*[A-Za-z_][\w.:-]*\s*>|<[A-Za-z_][\w.:-]*(?:\s+[^<>]*?)?\/?>|[^<]+/g
-const DOCX_ATTR = /([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
-const DOCX_OFF = new Set(['0', 'false', 'off', 'none', 'null'])
-
-function docxAttrs(tag) {
-  const out = {}
-  DOCX_ATTR.lastIndex = 0
-  let match = DOCX_ATTR.exec(tag)
-  while (match) {
-    out[match[1]] = match[2] !== undefined ? match[2] : match[3]
-    match = DOCX_ATTR.exec(tag)
-  }
-  return out
-}
-
-// A property element without w:val is "on"; w:val="0" is how Word writes "off".
-function docxOn(attrs) {
-  const raw = attrs['w:val'] !== undefined ? attrs['w:val'] : attrs.val
-  return raw === undefined ? true : !DOCX_OFF.has(String(raw).toLowerCase())
-}
-
-function docxVal(attrs) {
-  const raw = attrs['w:val'] !== undefined ? attrs['w:val'] : attrs.val
-  return raw === undefined ? '' : String(raw)
-}
-
-// Minimal ZIP reader: walk the central directory and return one entry's bytes.
-// Only the two methods Word uses are accepted, and the inflated size is bounded.
-function zipEntry(bytes, wanted) {
-  if (bytes.length < 22) throw new HttpError(400, 'docx 文件不完整')
-  const floor = Math.max(0, bytes.length - 0x10000)
-  let eocd = -1
-  for (let at = bytes.length - 22; at >= floor; at -= 1) {
-    if (bytes[at] === 0x50 && bytes[at + 1] === 0x4b && bytes[at + 2] === 0x05 && bytes[at + 3] === 0x06) {
-      eocd = at
-      break
-    }
-  }
-  if (eocd < 0) throw new HttpError(400, '不是有效的 Word 文档（找不到 ZIP 目录）')
-  const count = bytes.readUInt16LE(eocd + 10)
-  let at = bytes.readUInt32LE(eocd + 16)
-  for (let index = 0; index < count; index += 1) {
-    if (at + 46 > bytes.length || bytes.readUInt32LE(at) !== 0x02014b50) break
-    const method = bytes.readUInt16LE(at + 10)
-    const compressed = bytes.readUInt32LE(at + 20)
-    const raw = bytes.readUInt32LE(at + 24)
-    const nameLength = bytes.readUInt16LE(at + 28)
-    const extraLength = bytes.readUInt16LE(at + 30)
-    const commentLength = bytes.readUInt16LE(at + 32)
-    const localAt = bytes.readUInt32LE(at + 42)
-    const name = bytes.toString('utf8', at + 46, at + 46 + nameLength)
-    const next = at + 46 + nameLength + extraLength + commentLength
-    if (name.toLowerCase() === wanted) {
-      if (raw > MAX_DOCX_XML_BYTES) throw new HttpError(400, '文档正文过大（上限 24MB）')
-      if (localAt + 30 > bytes.length || bytes.readUInt32LE(localAt) !== 0x04034b50) {
-        throw new HttpError(400, 'docx 目录损坏')
-      }
-      const start = localAt + 30 + bytes.readUInt16LE(localAt + 26) + bytes.readUInt16LE(localAt + 28)
-      const slice = bytes.subarray(start, Math.min(bytes.length, start + compressed))
-      if (method === 0) return slice
-      if (method === 8) return inflateRawSync(slice, { maxOutputLength: MAX_DOCX_XML_BYTES })
-      throw new HttpError(400, `docx 使用了不支持的压缩方式 ${method}`)
-    }
-    at = next
-  }
-  return null
-}
-
-// document.xml -> a flat block list the renderer can draw without a parser:
-// paragraphs (with heading level, alignment, bullet flag and formatted runs) and
-// tables of cells, which themselves hold blocks.
-function docxBlocks(xml) {
-  const body = { blocks: [] }
-  const containers = [body]
-  const tables = []
-  const rows = []
-  let para = null
-  let run = null
-  let inText = false
-  let images = 0
-  let textSize = 0
-  let truncated = false
-  let stopped = false
-  let blockCount = 0
-  let runCount = 0
-
-  const top = () => containers[containers.length - 1]
-  const emit = (block) => {
-    const target = top()
-    if (blockCount >= MAX_DOCX_BLOCKS) {
-      truncated = true
-      stopped = true
-      return
-    }
-    target.blocks.push(block)
-    blockCount += 1
-    // One budget is shared by the body and every nested table cell. Without
-    // this, thousands of cells each got their own 4000-block quota.
-    if (blockCount >= MAX_DOCX_BLOCKS) {
-      truncated = true
-      stopped = true
-    }
-  }
-  const closePara = () => {
-    if (!para) return
-    const current = para
-    para = null
-    run = null
-    // Empty paragraphs are Word's spacing device; CSS margins replace them.
-    if (!current.runs.length) return
-    emit({ type: 'p', style: current.style, align: current.align, list: current.list, runs: current.runs })
-  }
-  const closeRun = () => {
-    if (!run) return
-    const current = run
-    run = null
-    if (!current.text || !para) return
-    if (runCount >= MAX_DOCX_RUNS) {
-      truncated = true
-      stopped = true
-      return
-    }
-    para.runs.push(current)
-    runCount += 1
-    if (runCount >= MAX_DOCX_RUNS) {
-      truncated = true
-      stopped = true
-    }
-  }
-  const typeText = (chunk) => {
-    if (!chunk) return
-    if (textSize + chunk.length > MAX_DOCX_TEXT) {
-      truncated = true
-      stopped = true
-      return
-    }
-    textSize += chunk.length
-    if (run) run.text += chunk
-    else if (para) {
-      if (runCount >= MAX_DOCX_RUNS) {
-        truncated = true
-        stopped = true
-        return
-      }
-      para.runs.push({ text: chunk })
-      runCount += 1
-      if (runCount >= MAX_DOCX_RUNS) {
-        truncated = true
-        stopped = true
-      }
-    }
-  }
-
-  DOCX_TAG.lastIndex = 0
-  let match
-  while (!stopped && (match = DOCX_TAG.exec(xml))) {
-    const token = match[0]
-    if (token.charCodeAt(0) !== 60) {
-      if (inText) typeText(token)
-      continue
-    }
-    if (token.startsWith('<!--') || token.startsWith('<?') || token.startsWith('<!')) continue
-    const nameMatch = /^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token)
-    if (!nameMatch) continue
-    const name = nameMatch[1].toLowerCase()
-    const closing = token[1] === '/'
-    const selfClosing = token.endsWith('/>')
-    const attrs = closing ? {} : docxAttrs(token)
-
-    switch (name) {
-      case 'w:p':
-        if (closing) {
-          closePara()
-        } else if (!selfClosing) {
-          closePara()
-          para = { style: null, align: null, list: false, runs: [] }
-        }
-        break
-      case 'w:pstyle':
-        if (para && !closing) para.style = docxVal(attrs)
-        break
-      case 'w:jc':
-        if (para && !closing) para.align = docxVal(attrs)
-        break
-      case 'w:numpr':
-        if (para && !closing) para.list = true
-        break
-      case 'w:r':
-        if (closing) closeRun()
-        else if (!selfClosing) run = { text: '', b: false, i: false, u: false, s: false, sup: false, sub: false }
-        break
-      case 'w:b':
-        if (run && !closing) run.b = docxOn(attrs)
-        break
-      case 'w:i':
-        if (run && !closing) run.i = docxOn(attrs)
-        break
-      case 'w:u':
-        if (run && !closing) run.u = docxOn(attrs)
-        break
-      case 'w:strike':
-        if (run && !closing) run.s = docxOn(attrs)
-        break
-      case 'w:vertalign': {
-        if (!run || closing) break
-        const align = docxVal(attrs).toLowerCase()
-        run.sup = align === 'superscript'
-        run.sub = align === 'subscript'
-        break
-      }
-      case 'w:t':
-        inText = !closing && !selfClosing
-        break
-      case 'w:tab':
-        if (!closing) typeText('\t')
-        break
-      case 'w:br':
-      case 'w:cr':
-        if (!closing) typeText('\n')
-        break
-      case 'w:drawing':
-      case 'w:pict':
-      case 'w:object':
-        if (!closing) images += 1
-        break
-      case 'w:tbl':
-        if (closing) {
-          const table = tables.pop()
-          if (table) emit({ type: 'table', rows: table.rows })
-        } else if (!selfClosing) {
-          closePara()
-          tables.push({ rows: [] })
-        }
-        break
-      case 'w:tr':
-        if (closing) {
-          const row = rows.pop()
-          if (row && tables.length) tables[tables.length - 1].rows.push(row)
-        } else if (!selfClosing) {
-          closePara()
-          rows.push({ cells: [] })
-        }
-        break
-      case 'w:tc':
-        if (closing) {
-          closePara()
-          const cell = containers.pop()
-          const row = rows[rows.length - 1]
-          if (cell && row) row.cells.push(cell)
-        } else if (!selfClosing) {
-          closePara()
-          if (containers.length >= MAX_DOCX_DEPTH) {
-            truncated = true
-            stopped = true
-            break
-          }
-          containers.push({ blocks: [], colspan: 1 })
-        }
-        break
-      case 'w:gridspan': {
-        if (closing) break
-        const cell = containers.length > 1 ? top() : null
-        const span = Number(docxVal(attrs))
-        if (cell && span > 1) cell.colspan = Math.min(span, 64)
-        break
-      }
-      default:
-        break
-    }
-    if (stopped) break
-  }
-  DOCX_TAG.lastIndex = 0
-  closePara()
-  return { blocks: body.blocks, images, truncated }
-}
-
-/* ------------------------------------------------------------------- xlsx */
-
-// A workbook is the same kind of package as a .docx: a ZIP of XML parts. The
-// reader below turns the first sheets into dense arrays of cells, formats
-// numbers and dates Host-side, and applies merged ranges, so the renderer only
-// has to draw a grid.
-const MAX_SHEET_BYTES = 32 * 1024 * 1024
-const MAX_SHEET_XML = 24 * 1024 * 1024
-const MAX_SHEET_COUNT = 12
-const MAX_SHEET_ROWS = 2000
-const MAX_SHEET_COLS = 200
-const MAX_SHEET_CELLS = 60000
-const MAX_SHEET_MERGES = 2000
-const MAX_SHEET_TEXT = 2000
-const MAX_WORKBOOK_XML_BYTES = 48 * 1024 * 1024
-const MAX_WORKBOOK_TOKENS = 900000
-const MAX_SHEET_SCAN_CELLS = 150000
-const MAX_WORKBOOK_DENSE_CELLS = 420000
-const SHEET_TOKENS = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/\s*[A-Za-z_][\w.:-]*\s*>|<[A-Za-z_][\w.:-]*(?:\s+[^<>]*?)?\/?>|[^<]+/g
-// Lazy token iteration: a workbook-wide token budget can stop a giant
-// XML part mid-scan instead of materialising every token with String.match().
-function* sheetTokens(xml, budget) {
-  SHEET_TOKENS.lastIndex = 0
-  try {
-    let match
-    while ((match = SHEET_TOKENS.exec(xml))) {
-      if (budget) {
-        if (budget.tokens <= 0) {
-          budget.exhausted = true
-          break
-        }
-        budget.tokens -= 1
-      }
-      yield match[0]
-    }
-  } finally {
-    SHEET_TOKENS.lastIndex = 0
-  }
-}
-// Builtin number formats that Excel treats as dates or times.
-const DATE_FMT_IDS = new Set([
-  14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51, 52, 53, 54, 55, 56,
-  57, 58,
-])
-
-function xmlUnescape(raw) {
-  if (!raw || raw.indexOf('&') < 0) return raw
-  return raw
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (all, hex) => {
-      const code = parseInt(hex, 16)
-      return Number.isFinite(code) ? String.fromCodePoint(code) : all
-    })
-    .replace(/&#(\d+);/g, (all, dec) => {
-      const code = Number(dec)
-      return Number.isFinite(code) ? String.fromCodePoint(code) : all
-    })
-    .replace(/&amp;/g, '&')
-}
-
-function columnIndex(letters) {
-  let value = 0
-  for (let index = 0; index < letters.length; index += 1) {
-    const code = letters.charCodeAt(index) - 64
-    if (code < 1 || code > 26) break
-    value = value * 26 + code
-  }
-  return Math.max(0, value - 1)
-}
-
-function splitRef(ref) {
-  const match = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(String(ref || '').trim())
-  if (!match) return null
-  return { col: columnIndex(match[1].toUpperCase()), row: Math.max(0, Number(match[2]) - 1) }
-}
-
-// `<si>` holds either one `<t>` or a run list; `<rPh>` is phonetic metadata and
-// must not leak into the value.
-function xlsxSharedStrings(xml, budget) {
-  const out = []
-  if (!xml) return out
-  let current = null
-  let inText = false
-  let phonetic = 0
-  for (const token of sheetTokens(xml, budget)) {
-    if (token.charCodeAt(0) !== 60) {
-      if (inText && current !== null && !phonetic) current += xmlUnescape(token)
-      continue
-    }
-    if (token.startsWith('<!--') || token.startsWith('<?')) continue
-    const name = (/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1]
-    if (!name) continue
-    const key = name.toLowerCase()
-    const closing = token[1] === '/'
-    if (key === 'si') {
-      if (closing) {
-        out.push(current || '')
-        current = null
-      } else if (!token.endsWith('/>')) {
-        current = ''
-      }
-    } else if (key === 'rph') {
-      if (closing) phonetic = Math.max(0, phonetic - 1)
-      else if (!token.endsWith('/>')) phonetic += 1
-    } else if (key === 't') {
-      inText = !closing && !token.endsWith('/>')
-    }
-    if (out.length > 400000) break
-  }
-  return out
-}
-
-function xlsxStyles(xml, budget) {
-  const fonts = []
-  const fills = []
-  const xfs = []
-  const formats = new Map()
-  if (!xml) return { fonts, fills, xfs, formats }
-  let scope = ''
-  let font = null
-  let fill = null
-  let xf = null
-  for (const token of sheetTokens(xml, budget)) {
-    if (token.charCodeAt(0) !== 60) continue
-    if (token.startsWith('<!--') || token.startsWith('<?')) continue
-    const name = ((/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1] || '').toLowerCase()
-    if (!name) continue
-    const closing = token[1] === '/'
-    const selfClosing = token.endsWith('/>')
-    const attrs = closing ? {} : docxAttrs(token)
-    if (name === 'fonts' || name === 'fills' || name === 'cellxfs' || name === 'numfmts') {
-      scope = closing ? '' : name
-      continue
-    }
-    if (scope === 'numfmts' && name === 'numfmt' && !closing) {
-      const id = Number(attrs.numFmtId)
-      if (Number.isFinite(id) && attrs.formatCode) formats.set(id, attrs.formatCode)
-      continue
-    }
-    if (scope === 'fonts') {
-      if (name === 'font') {
-        if (closing) {
-          fonts.push(font || { b: false, i: false })
-          font = null
-        } else if (!selfClosing) {
-          font = { b: false, i: false }
-        } else {
-          // <font/> keeps the index alignment: style indices point into this list.
-          fonts.push({ b: false, i: false })
-        }
-      } else if (font) {
-        if (name === 'b') font.b = docxOn(attrs)
-        else if (name === 'i') font.i = docxOn(attrs)
-      }
-      continue
-    }
-    if (scope === 'fills') {
-      if (name === 'fill') {
-        if (closing) {
-          fills.push(fill)
-          fill = null
-        } else if (!selfClosing) {
-          fill = null
-        } else {
-          fills.push(null)
-        }
-      } else if (name === 'fgcolor' && !closing) {
-        const rgb = String(attrs.rgb || '')
-        // Only literal colours are usable; theme/indexed ones need the theme part.
-        if (/^[0-9a-fA-F]{8}$/.test(rgb)) fill = rgb.slice(2).toUpperCase()
-      }
-      continue
-    }
-    if (scope === 'cellxfs') {
-      if (name === 'xf') {
-        if (closing) {
-          xfs.push(xf || { numFmtId: 0, fontId: 0, fillId: 0, align: '' })
-          xf = null
-        } else {
-          xf = {
-            numFmtId: Number(attrs.numFmtId) || 0,
-            fontId: Number(attrs.fontId) || 0,
-            fillId: Number(attrs.fillId) || 0,
-            align: '',
-          }
-          if (selfClosing) {
-            xfs.push(xf)
-            xf = null
-          }
-        }
-      } else if (name === 'alignment' && xf && !closing) {
-        xf.align = String(attrs.horizontal || '')
-      } else if (name === 'protection' || name === 'applyalignment') {
-        // formatting-only leaves
-      }
-    }
-  }
-  return { fonts, fills, xfs, formats }
-}
-
-function groupThousands(text) {
-  const [whole, fraction] = String(text).split('.')
-  const sign = whole.startsWith('-') ? '-' : ''
-  const digits = sign ? whole.slice(1) : whole
-  return sign + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (fraction ? '.' + fraction : '')
-}
-
-function trimNumber(value) {
-  if (!Number.isFinite(value)) return ''
-  if (Number.isInteger(value) && Math.abs(value) < 1e15) return String(value)
-  return String(Number(value.toFixed(6)))
-}
-
-// Excel counts days from 1899-12-30 (the 1900 leap-year bug is folded into the
-// epoch), so 25569 days separate it from the Unix epoch.
-function excelDate(serial) {
-  if (!Number.isFinite(serial)) return ''
-  const ms = Math.round((serial - 25569) * 86400000)
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return trimNumber(serial)
-  const pad = (value) => String(value).padStart(2, '0')
-  const day = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`
-  if (Math.abs(serial % 1) < 1e-9) return day
-  return `${day} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`
-}
-
-function formatSheetNumber(value, kind) {
-  if (kind.date) return excelDate(value)
-  if (kind.percent) return trimNumber(value * 100) + '%'
-  if (kind.thousands) return groupThousands(trimNumber(value))
-  return trimNumber(value)
-}
-
-function xlsxNumberKind(styleIndex, styles) {
-  const xf = styles.xfs[styleIndex] || null
-  const id = xf ? xf.numFmtId : 0
-  const code = styles.formats.get(id) || ''
-  // Quoted literals and bracketed sections describe text, not date tokens.
-  const bare = code.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').replace(/\\./g, '')
-  const date = DATE_FMT_IDS.has(id) || (bare !== '' && /[yd]/i.test(bare))
-  const percent = bare.indexOf('%') >= 0 || id === 9 || id === 10
-  return { date, percent, thousands: /#,##0/.test(bare) }
-}
-
-function xlsxWorkbook(xml, budget) {
-  const sheets = []
-  if (!xml) return sheets
-  for (const token of sheetTokens(xml, budget)) {
-    if (!/^<sheet[\s/>]/.test(token)) continue
-    const attrs = docxAttrs(token)
-    const rid = attrs['r:id'] || attrs.id || ''
-    if (attrs.name && rid) sheets.push({ name: xmlUnescape(attrs.name), rid: rid })
-  }
-  return sheets
-}
-
-function xlsxRels(xml, budget) {
-  const map = new Map()
-  if (!xml) return map
-  for (const token of sheetTokens(xml, budget)) {
-    if (!/^<Relationship[\s/>]/.test(token)) continue
-    const attrs = docxAttrs(token)
-    if (attrs.Id && attrs.Target) map.set(attrs.Id, attrs.Target)
-  }
-  return map
-}
-
-// One worksheet: cells are sparse in the XML (only populated ones are written),
-// so they are addressed by reference and only then densified into rows.
-function xlsxWorksheet(xml, shared, styles, budget) {
-  const rows = new Map()
-  const merges = []
-  let maxCol = -1
-  let cells = 0
-  let truncated = false
-  let stop = false
-
-  let rowIndex = -1
-  let rowCells = null
-  let cell = null
-  let inValue = false
-  let value = ''
-  let formula = ''
-  let inFormula = false
-
-  const flush = () => {
-    if (!cell) return
-    const current = cell
-    cell = null
-    if (!rowCells) return
-    if (current.col < 0 || current.col >= MAX_SHEET_COLS) return
-    if (cells >= budget.cells) {
-      truncated = true
-      stop = true
-      return
-    }
-    const text = value.length > MAX_SHEET_TEXT ? value.slice(0, MAX_SHEET_TEXT) : value
-    const output = { v: text }
-    const style = styles.xfs[current.style] || null
-    const font = style ? styles.fonts[style.fontId] : null
-    if (font && font.b) output.b = 1
-    if (font && font.i) output.i = 1
-    if (style && style.align === 'center') output.al = 'c'
-    else if (style && (style.align === 'right' || style.align === 'end')) output.al = 'r'
-    if (style && style.fillId) {
-      const fill = styles.fills[style.fillId]
-      if (typeof fill === 'string' && fill !== 'FFFFFF') output.bg = fill
-    }
-    if (current.type === 'n' && text !== '') {
-      const number = Number(text)
-      if (Number.isFinite(number)) output.v = formatSheetNumber(number, xlsxNumberKind(current.style, styles))
-      output.t = 'n'
-    } else if (current.type === 'f' || (text === '' && formula)) {
-      // No cached result (openpyxl and some exporters write only <f>): show the
-      // formula instead of an empty cell.
-      output.v = '=' + (formula || text)
-      output.t = 'f'
-    } else if (current.type === 'd') {
-      output.t = 'd'
-    } else if (current.type === 'b') {
-      output.v = text === '1' || text.toLowerCase() === 'true' ? 'TRUE' : 'FALSE'
-    } else if (current.type === 'e') {
-      output.t = 'e'
-    }
-    rowCells.set(current.col, output)
-    cells += 1
-    if (current.col > maxCol) maxCol = current.col
-  }
-
-  for (const token of sheetTokens(xml, budget)) {
-    if (stop) break
-    if (token.charCodeAt(0) !== 60) {
-      if (inFormula) formula += xmlUnescape(token)
-      else if (inValue) value += xmlUnescape(token)
-      continue
-    }
-    if (token.startsWith('<!--') || token.startsWith('<?')) continue
-    const name = ((/^<\/?\s*([A-Za-z_][\w.:-]*)/.exec(token) || [])[1] || '').toLowerCase()
-    if (!name) continue
-    const closing = token[1] === '/'
-    const selfClosing = token.endsWith('/>')
-    if (name === 'c' && !closing && budget) {
-      if (budget.scanCells <= 0) {
-        truncated = true
-        break
-      }
-      budget.scanCells -= 1
-    }
-    const attrs = closing ? {} : docxAttrs(token)
-    if (name === 'row') {
-      if (closing) {
-        flush()
-        if (rowCells && rowCells.size) rows.set(rowIndex, rowCells)
-        rowCells = null
-      } else {
-        flush()
-        // A row reference may be letters+digits or bare digits.
-        const ref = splitRef(attrs.r || '')
-        const plain = /^\d+$/.test(String(attrs.r || '')) ? Number(attrs.r) : 0
-        rowIndex = ref ? ref.row : plain ? plain - 1 : rowIndex + 1
-        if (rowIndex >= MAX_SHEET_ROWS) {
-          truncated = true
-          stop = true
-          rowCells = null
-          continue
-        }
-        rowCells = new Map()
-        if (selfClosing) {
-          rowCells = null
-        }
-      }
-      continue
-    }
-    if (name === 'c') {
-      if (closing) {
-        flush()
-        value = ''
-        formula = ''
-        inValue = false
-        inFormula = false
-        continue
-      }
-      flush()
-      value = ''
-      formula = ''
-      inFormula = false
-      const ref = splitRef(attrs.r || '')
-      const type = String(attrs.t || 'n')
-      cell = {
-        col: ref ? ref.col : 0,
-        style: Number(attrs.s) || 0,
-        // Inline strings keep their text in <is>, everything else in <v>.
-        type: type === 's' || type === 'str' || type === 'inlineStr' || type === 'b' || type === 'e' ? type : type === 'd' ? 'd' : 'n',
-        inline: type === 'inlineStr',
-      }
-      if (selfClosing) {
-        value = ''
-        flush()
-        value = ''
-        formula = ''
-      }
-      continue
-    }
-    if (name === 'f') {
-      // Formula source; only used when the exporter wrote no cached value.
-      inFormula = !closing && !selfClosing
-      continue
-    }
-    if (name === 'v') {
-      inValue = !closing && !selfClosing
-      if (closing && cell && cell.type === 's') {
-        const index = Number(value)
-        value = Number.isFinite(index) ? shared[index] || '' : ''
-      }
-      if (closing && cell && cell.inline) value = ''
-      continue
-    }
-    if (name === 'is') {
-      if (closing && cell && cell.inline && !value) value = ''
-      continue
-    }
-    if (name === 't') {
-      // <t> inside <is> (inline string); shared strings never appear here.
-      if (!closing && cell && cell.inline && !selfClosing) inValue = true
-      else if (closing && cell && cell.inline) inValue = false
-      continue
-    }
-    if (name === 'mergecell') {
-      if (closing) continue
-      const ref = String(attrs.ref || '')
-      const [from, to] = ref.split(':')
-      const start = splitRef(from)
-      const end = splitRef(to || from)
-      if (start && end && merges.length < MAX_SHEET_MERGES) {
-        merges.push({
-          r1: Math.min(start.row, end.row),
-          c1: Math.min(start.col, end.col),
-          r2: Math.min(Math.max(start.row, end.row), MAX_SHEET_ROWS - 1),
-          c2: Math.min(Math.max(start.col, end.col), MAX_SHEET_COLS - 1),
-        })
-      }
-    }
-  }
-  flush()
-  if (budget && budget.exhausted) truncated = true
-
-  const rawHeight = Math.min(MAX_SHEET_ROWS, rows.size ? Math.max(...rows.keys()) + 1 : 0)
-  const width = Math.min(MAX_SHEET_COLS, maxCol + 1)
-  let height = rawHeight
-  if (budget && typeof budget.dense === 'number' && width > 0) {
-    const allowed = Math.max(0, Math.floor(budget.dense / width))
-    if (allowed < height) {
-      truncated = true
-      height = allowed
-    }
-    budget.dense -= height * width
-  }
-  const grid = []
-  for (let row = 0; row < height; row += 1) {
-    const source = rows.get(row)
-    const line = new Array(width).fill(null)
-    if (source) {
-      for (const [col, value2] of source) if (col < width) line[col] = value2
-    }
-    grid.push(line)
-  }
-  // Exporters often leave a block of styled-but-empty rows at the bottom; they
-  // only add scroll height, so the trailing run is dropped.
-  while (grid.length && grid[grid.length - 1].every((cell) => cell === null)) grid.pop()
-  const used = grid.length
-  // Merged ranges: the anchor carries the span, the covered cells are dropped so
-  // the renderer does not shift the row.
-  for (const merge of merges) {
-    if (merge.r1 >= used || merge.c1 >= width) continue
-    const anchor = grid[merge.r1][merge.c1]
-    if (!anchor) continue
-    if (merge.c2 > merge.c1) anchor.cs = Math.min(merge.c2, width - 1) - merge.c1 + 1
-    if (merge.r2 > merge.r1) anchor.rs = Math.min(merge.r2, used - 1) - merge.r1 + 1
-    for (let row = merge.r1; row <= Math.min(merge.r2, used - 1); row += 1) {
-      for (let col = merge.c1; col <= Math.min(merge.c2, width - 1); col += 1) {
-        if (row === merge.r1 && col === merge.c1) continue
-        grid[row][col] = { h: 1 }
-      }
-    }
-  }
-  return { rows: grid, cols: width, merges: merges.length, truncated, used: cells }
-}
-
 /* --------------------------------------------------------------- mutations */
 
 let atomicCounter = 0
@@ -1412,6 +734,27 @@ async function moveToTrash(root, target) {
   const bucket = nodePath.join(dir, id)
   await fsp.mkdir(bucket)
   const payload = nodePath.join(bucket, 'payload')
+  const meta = {
+    id,
+    path: target,
+    name: nodePath.basename(target),
+    kind: stat.isDirectory() ? 'dir' : 'file',
+    at: new Date().toISOString(),
+  }
+  // Persist the manifest BEFORE moving the payload. If the rename below fails
+  // the bucket is removed and the file never left its original path; once the
+  // rename succeeds, a readable meta.json is already on disk, so the entry can
+  // always be listed and restored instead of becoming an unreachable payload.
+  const metaPath = nodePath.join(bucket, 'meta.json')
+  const metaTmp = metaPath + '.tmp'
+  try {
+    await fsp.writeFile(metaTmp, JSON.stringify(meta), 'utf8')
+    await fsp.rename(metaTmp, metaPath)
+  } catch (error) {
+    await fsp.rm(bucket, { recursive: true, force: true }).catch(() => {})
+    const code = (error && error.code) || 'meta write failed'
+    throw new HttpError(409, `无法写入回收站索引（${code}），文件未移动`)
+  }
   // rename keeps the original bytes and metadata; a copy would double the space
   // and lose the inode the version check relies on.
   try {
@@ -1422,14 +765,6 @@ async function moveToTrash(root, target) {
     const code = (error && error.code) || 'rename failed'
     throw new HttpError(409, `无法移入回收站（${code}），文件可能正被占用`)
   }
-  const meta = {
-    id,
-    path: target,
-    name: nodePath.basename(target),
-    kind: stat.isDirectory() ? 'dir' : 'file',
-    at: new Date().toISOString(),
-  }
-  await fsp.writeFile(nodePath.join(bucket, 'meta.json'), JSON.stringify(meta), 'utf8')
   await trimTrash(root)
   return meta
 }
@@ -1465,9 +800,28 @@ async function restoreFromTrash(root, id) {
 
 /* -------------------------------------------------------------------- scan */
 
-async function walkFiles(root, out, depth, deadline, options, state) {
+// Reaching the file or depth cap used to end the walk silently. The tracker now
+// says so (`truncated` + `reason`) and that flag is carried into the file index
+// and search responses, while `timedOut` keeps its old meaning.
+function markTruncated(tracker, reason) {
+  tracker.truncated = true
+  if (!tracker.reason) tracker.reason = reason
+}
+
+async function walkFiles(root, out, depth, deadline, options, state, cancel) {
   const tracker = state || {}
-  if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES) return tracker
+  if (cancel && cancel.aborted) {
+    tracker.aborted = true
+    return tracker
+  }
+  if (depth > MAX_SCAN_DEPTH) {
+    markTruncated(tracker, 'depth')
+    return tracker
+  }
+  if (out.length >= MAX_SCAN_FILES) {
+    markTruncated(tracker, 'files')
+    return tracker
+  }
   if (Date.now() > deadline) {
     tracker.timedOut = true
     return tracker
@@ -1479,7 +833,14 @@ async function walkFiles(root, out, depth, deadline, options, state) {
     return tracker
   }
   for (const dirent of dirents) {
-    if (out.length >= MAX_SCAN_FILES) return tracker
+    if (cancel && cancel.aborted) {
+      tracker.aborted = true
+      return tracker
+    }
+    if (out.length >= MAX_SCAN_FILES) {
+      markTruncated(tracker, 'files')
+      return tracker
+    }
     if (Date.now() > deadline) {
       tracker.timedOut = true
       return tracker
@@ -1487,7 +848,8 @@ async function walkFiles(root, out, depth, deadline, options, state) {
     if (dirent.name.startsWith('.') || SKIP_DIRS.has(dirent.name)) continue
     const full = nodePath.join(root, dirent.name)
     if (dirent.isDirectory()) {
-      await walkFiles(full, out, depth + 1, deadline, options, tracker)
+      await walkFiles(full, out, depth + 1, deadline, options, tracker, cancel)
+      if (tracker.aborted) return tracker
       continue
     }
     if (!dirent.isFile()) continue
@@ -1542,9 +904,16 @@ async function getFileIndex(root) {
   if (existing) return existing
   const promise = (async () => {
     const files = []
-    const state = { timedOut: false }
+    const state = { timedOut: false, truncated: false, reason: '' }
     await walkFiles(root, files, 0, Date.now() + MAX_SCAN_MS, { statSize: false }, state)
-    const value = { at: Date.now(), files, timedOut: state.timedOut, epoch }
+    const value = {
+      at: Date.now(),
+      files,
+      timedOut: state.timedOut,
+      truncated: Boolean(state.truncated),
+      reason: state.reason || '',
+      epoch,
+    }
     if (!state.timedOut && (cacheEpochs.get(rootKey) || 0) === epoch) {
       fileIndexCache.delete(rootKey)
       fileIndexCache.set(rootKey, value)
@@ -1583,26 +952,48 @@ async function getDirListing(root, dir, hidden) {
   return promise
 }
 
-function runRegexWorker(data, timeoutMs) {
+// One worker per search request. It is always terminated exactly once (done,
+// timeout, error, abort or spawn failure), and the cancellation subscription is
+// dropped on settle so nothing stays attached to the request token.
+function runSearchWorker(data, timeoutMs, cancel) {
   return new Promise((resolve, reject) => {
+    if (cancel && cancel.aborted) {
+      resolve({ results: [], timedOut: false, aborted: true })
+      return
+    }
     const worker = new Worker(new URL('./search-worker.js', import.meta.url), { workerData: data })
     const results = []
     let settled = false
+    let timer = null
+    let offCancel = null
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (offCancel) {
+        offCancel()
+        offCancel = null
+      }
+    }
     const finish = (value, terminate) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       if (terminate) worker.terminate().catch(() => {})
       resolve(value)
     }
     const fail = (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       worker.terminate().catch(() => {})
       reject(error)
     }
-    const timer = setTimeout(() => finish({ results, timedOut: true }, true), Math.max(20, timeoutMs))
+    timer = setTimeout(() => finish({ results, timedOut: true }, true), Math.max(20, timeoutMs))
+    if (cancel) {
+      offCancel = cancel.onCancel(() => finish({ results, timedOut: false, aborted: true }, true))
+    }
     worker.on('message', (message) => {
       if (!message || typeof message !== 'object') return
       if (message.type === 'hits' && Array.isArray(message.hits)) {
@@ -1620,11 +1011,11 @@ function runRegexWorker(data, timeoutMs) {
   })
 }
 
-async function searchIn(root, query, limit, options) {
+async function searchIn(root, query, limit, options, cancel) {
   const nameOnly = Boolean(options && options.nameOnly)
   const caseSensitive = Boolean(options && options.caseSensitive)
   const regex = Boolean(options && options.regex)
-  let pattern = null
+  const cancelled = () => Boolean(cancel && cancel.aborted)
   if (regex) {
     if (query.length > MAX_REGEX_LENGTH) {
       throw new HttpError(400, `正则表达式过长（上限 ${MAX_REGEX_LENGTH} 字符）`)
@@ -1633,90 +1024,69 @@ async function searchIn(root, query, limit, options) {
       throw new HttpError(400, '正则包含嵌套量词，可能灾难性回溯，请改写后再试')
     }
     try {
-      pattern = new RegExp(query, caseSensitive ? '' : 'i')
+      // Validate here so a bad pattern answers 400 before any tree walk starts;
+      // the worker compiles the same source again for the actual matching.
+      new RegExp(query, caseSensitive ? '' : 'i')
     } catch (error) {
       throw new HttpError(400, `无效的正则表达式：${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
-  if (regex) {
-    // Regex evaluation never touches the main thread: the worker is terminated
-    // at the hard deadline, preserving ping/stat/file requests during a match.
-    if (nameOnly) {
-      const index = await getFileIndex(root)
-      const names = index.files.map((file) => nodePath.relative(root, file))
-      const found = await runRegexWorker(
-        { mode: 'names', root, names, query, limit, caseSensitive },
-        MAX_REGEX_MS,
-      )
-      return { results: found.results, scanned: index.files.length, timedOut: found.timedOut || index.timedOut }
-    }
-    const deadline = Date.now() + MAX_SCAN_MS
-    const files = []
-    const state = { timedOut: false }
-    await walkFiles(root, files, 0, deadline, { statSize: true }, state)
-    if (state.timedOut || Date.now() > deadline) {
-      return { results: [], scanned: files.length, timedOut: true }
-    }
-    const timeout = Math.max(50, Math.min(MAX_REGEX_MS, deadline - Date.now()))
-    const found = await runRegexWorker(
-      { mode: 'content', files, query, limit, caseSensitive },
-      timeout,
-    )
-    return { results: found.results, scanned: files.length, timedOut: found.timedOut }
-  }
-
-  let match
-  if (caseSensitive) {
-    match = (content) => content.includes(query)
-  } else {
-    const needle = query.toLowerCase()
-    match = (content) => content.toLowerCase().includes(needle)
-  }
-
+  // Every read/decode/match runs in search-worker.js, plain and regex alike; the
+  // main thread only walks the tree and schedules the worker. Plain name mode is
+  // routed through the same worker so matching never scales with the event loop.
   if (nameOnly) {
     const index = await getFileIndex(root)
-    const results = []
-    for (const file of index.files) {
-      if (results.length >= limit) break
-      const relative = nodePath.relative(root, file)
-      if (match(relative)) results.push({ path: file, line: 0, text: relative })
+    const meta = { truncated: Boolean(index.truncated), reason: index.reason || '' }
+    if (cancelled()) {
+      return { results: [], scanned: index.files.length, timedOut: false, ...meta, aborted: true }
     }
-    return { results, scanned: index.files.length, timedOut: Boolean(index.timedOut) }
+    // Names are matched relative to the root (as they always were) and the
+    // worker rebuilds the absolute path with `root` for the hit's `path`.
+    const data = {
+      mode: 'names',
+      root,
+      names: index.files.map((file) => nodePath.relative(root, file)),
+      query,
+      limit,
+      caseSensitive,
+      regex,
+    }
+    const found = await runSearchWorker(data, regex ? MAX_REGEX_MS : MAX_SCAN_MS, cancel)
+    return {
+      results: found.results,
+      scanned: index.files.length,
+      timedOut: found.timedOut || Boolean(index.timedOut),
+      ...meta,
+      ...(found.aborted ? { aborted: true } : {}),
+    }
   }
 
-  const started = Date.now()
-  const deadline = started + MAX_SCAN_MS
+  const deadline = Date.now() + MAX_SCAN_MS
   const files = []
-  const state = { timedOut: false }
-  await walkFiles(root, files, 0, deadline, { statSize: true }, state)
-  const results = []
-  let timedOut = state.timedOut || Date.now() > deadline
-  for (const file of files) {
-    if (results.length >= limit) break
-    if (Date.now() > deadline) {
-      timedOut = true
-      break
-    }
-    let decoded
-    try {
-      // Same decoder as the editor, so a GBK export is searchable by its real text.
-      decoded = decodeText(await fsp.readFile(file))
-    } catch {
-      continue
-    }
-    if (decoded.binary) continue
-    const content = decoded.text
-    const lines = content.split('\n')
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index]
-      const probe = line.length > MAX_MATCH_LINE ? line.slice(0, MAX_MATCH_LINE) : line
-      if (!match(probe)) continue
-      results.push({ path: file, line: index + 1, text: line.slice(0, 400) })
-      if (results.length >= limit) break
-    }
+  const state = { timedOut: false, truncated: false, reason: '' }
+  await walkFiles(root, files, 0, deadline, { statSize: true }, state, cancel)
+  const meta = { truncated: Boolean(state.truncated), reason: state.reason || '' }
+  if (cancelled() || state.aborted) {
+    return { results: [], scanned: files.length, timedOut: false, ...meta, aborted: true }
   }
-  return { results, scanned: files.length, timedOut }
+  const remaining = deadline - Date.now()
+  if (state.timedOut || remaining <= 0) {
+    return { results: [], scanned: files.length, timedOut: true, ...meta }
+  }
+  const timeout = regex ? Math.max(50, Math.min(MAX_REGEX_MS, remaining)) : remaining
+  const found = await runSearchWorker(
+    { mode: 'content', files, query, limit, caseSensitive, regex },
+    timeout,
+    cancel,
+  )
+  return {
+    results: found.results,
+    scanned: files.length,
+    timedOut: found.timedOut,
+    ...meta,
+    ...(found.aborted ? { aborted: true } : {}),
+  }
 }
 
 /* -------------------------------------------------------------------- log */
@@ -1798,11 +1168,48 @@ function currentClientRev(ctx) {
 // the same rules as every other spawned process rather than a private copy of
 // node-pty.
 const PTYS = new Map()
+// Bytes of output returned by one pty-read. The client keeps its own byte offset
+// and polls again, so a large burst arrives in bounded JSON responses instead of
+// one huge base64 string.
+const PTY_READ_MAX_BYTES = 64 * 1024
+// How long a naturally-exited terminal stays readable when nobody drains it.
+// The normal path removes it as soon as the closing read returned every byte.
+const PTY_CLOSED_GRACE_MS = 60 * 1000
 let ptySerial = 0
 
 function wakePtyWaiters(entry) {
   if (!entry || !entry.waiters || !entry.waiters.size) return
   for (const wake of [...entry.waiters]) wake()
+}
+
+function dropPty(entry) {
+  if (!entry) return
+  if (entry.gcTimer) {
+    clearTimeout(entry.gcTimer)
+    entry.gcTimer = null
+  }
+  if (PTYS.get(entry.id) === entry) PTYS.delete(entry.id)
+}
+
+// Terminate and forget every terminal this Host half owns. Run from the plugin
+// disposal effect so a reload/disable never leaves shells or map entries behind.
+function disposeAllPtys() {
+  const entries = [...PTYS.values()]
+  PTYS.clear()
+  for (const entry of entries) {
+    if (entry.gcTimer) {
+      clearTimeout(entry.gcTimer)
+      entry.gcTimer = null
+    }
+    entry.closed = true
+    entry.disposed = true
+    wakePtyWaiters(entry)
+    try {
+      Promise.resolve(entry.handle.terminate()).catch(() => {})
+    } catch {
+      /* already gone */
+    }
+  }
 }
 
 function terminalService(ctx) {
@@ -1843,7 +1250,18 @@ async function openPty(ctx, body) {
     graceMs: 3000,
   })
   const id = 'p' + (++ptySerial).toString(36)
-  const entry = { id, handle, chunks: [], offset: 0, base: 0, closed: false, waiters: new Set() }
+  const entry = {
+    id,
+    handle,
+    chunks: [],
+    offset: 0,
+    base: 0,
+    closed: false,
+    exited: false,
+    disposed: false,
+    waiters: new Set(),
+    gcTimer: null,
+  }
   PTYS.set(id, entry)
   handle.output.on('data', (chunk) => {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
@@ -1858,8 +1276,23 @@ async function openPty(ctx, body) {
     wakePtyWaiters(entry)
   })
   const finish = () => {
+    if (entry.exited) return
+    entry.exited = true
     entry.closed = true
     wakePtyWaiters(entry)
+    // Natural exit: the entry stays readable until the final read has returned
+    // every remaining byte with closed=true (see ptyReadPayload), so a big tail
+    // is not cut off by the chunk cap. A timer removes it if nobody ever reads.
+    if (PTYS.get(entry.id) === entry && !entry.gcTimer && !entry.disposed) {
+      entry.gcTimer = setTimeout(() => {
+        entry.gcTimer = null
+        if (PTYS.get(entry.id) === entry) {
+          PTYS.delete(entry.id)
+          wakePtyWaiters(entry)
+        }
+      }, PTY_CLOSED_GRACE_MS)
+      if (typeof entry.gcTimer.unref === 'function') entry.gcTimer.unref()
+    }
   }
   handle.done.then(finish, finish)
   return { id, shell: shell.name, pid: handle.pid, longPoll: true }
@@ -1873,31 +1306,47 @@ function ptyById(id) {
 
 function ptyReadPayload(entry, requested) {
   const from = Math.max(entry.base, requested)
-  let seen = entry.base
+  const end = Math.min(entry.offset, from + PTY_READ_MAX_BYTES)
   const parts = []
-  for (const chunk of entry.chunks) {
-    const chunkEnd = seen + chunk.length
-    if (chunkEnd > from) parts.push(chunk.subarray(Math.max(0, from - seen)))
-    seen = chunkEnd
+  if (end > from) {
+    let seen = entry.base
+    for (const chunk of entry.chunks) {
+      const chunkEnd = seen + chunk.length
+      if (chunkEnd > from && seen < end) {
+        parts.push(chunk.subarray(Math.max(0, from - seen), Math.min(chunk.length, end - seen)))
+      }
+      seen = chunkEnd
+      if (seen >= end) break
+    }
   }
+  const data = Buffer.concat(parts)
+  // `offset` is where this response stopped, not the stream's latest byte: the
+  // caller sends it back on the next read to continue after the chunk cap.
+  const offset = end > from ? Math.min(entry.offset, from + data.length) : Math.min(from, entry.offset)
   return {
     ok: true,
-    data: Buffer.concat(parts).toString('base64'),
-    offset: entry.offset,
+    data: data.toString('base64'),
+    offset,
     // A caller that fell behind the retained window restarts from its base.
     lost: requested < entry.base,
-    closed: entry.closed,
+    // `closed` means "the terminal ended AND everything up to its end has been
+    // returned now". With unread bytes left after the chunk cap it stays false so
+    // the client keeps polling and drains the tail before stopping on closed.
+    closed: entry.closed && offset >= entry.offset,
   }
 }
 
 // Long-poll for new terminal output. Returns immediately when the caller is
-// already behind, the terminal closed, or no wait was requested; otherwise the
-// promise resolves on the next output chunk, close/exit, or the bounded timeout.
+// already behind, the terminal closed, or no wait was requested; otherwise it
+// resolves on the next output chunk, close/exit, or the bounded timeout. The
+// returned `cancel` removes the waiter and its timer when the HTTP request goes
+// away before any of those happen.
 function waitForPtyOutput(entry, requested, waitMs) {
   if (!(waitMs > 0) || entry.closed || requested < entry.base || requested < entry.offset) {
-    return Promise.resolve(ptyReadPayload(entry, requested))
+    return { promise: Promise.resolve(ptyReadPayload(entry, requested)), cancel: () => {} }
   }
-  return new Promise((resolve) => {
+  let cancel = () => {}
+  const promise = new Promise((resolve) => {
     let active = true
     let timer = null
     const finish = () => {
@@ -1907,19 +1356,75 @@ function waitForPtyOutput(entry, requested, waitMs) {
       entry.waiters.delete(finish)
       resolve(ptyReadPayload(entry, requested))
     }
+    cancel = finish
     timer = setTimeout(finish, waitMs)
     entry.waiters.add(finish)
   })
+  return { promise, cancel }
+}
+
+// A naturally-exited pty is removed once its final read (closed=true, nothing
+// left unread) has been handed out. An explicit pty-close already removed it.
+function retireDrainedPty(entry, payload) {
+  if (entry.exited && payload && payload.closed && PTYS.get(entry.id) === entry) dropPty(entry)
 }
 
 async function closePty(id) {
   const entry = PTYS.get(text(id))
   if (!entry) return { closed: true }
-  PTYS.delete(entry.id)
+  dropPty(entry)
   entry.closed = true
   wakePtyWaiters(entry)
   await entry.handle.terminate().catch(() => {})
   return { closed: true }
+}
+
+// Office previews parse on office-worker.js. A worker error carries the same
+// status/message the in-process parser raised (OfficeError), so the HTTP error
+// shape stays byte-for-byte what it was before the move.
+const OFFICE_TIMEOUT_MS = 30 * 1000
+function runOfficeWorker(kind, bytes) {
+  return new Promise((resolve, reject) => {
+    const label = kind === 'sheet' ? '表格' : '文档'
+    // A crash or spawn failure is not an OfficeError, so for sheets it keeps the
+    // old `表格解析失败：…` wrapping the in-process try/catch used to apply.
+    const crashMessage = (message) => (kind === 'sheet' ? `表格解析失败：${message}` : message)
+    let worker
+    try {
+      worker = new Worker(new URL('./office-worker.js', import.meta.url), { workerData: { kind, bytes } })
+    } catch (error) {
+      reject(new HttpError(400, crashMessage(error instanceof Error ? error.message : String(error))))
+      return
+    }
+    let settled = false
+    let timer = null
+    const settle = (fn, value, terminate) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (terminate) worker.terminate().catch(() => {})
+      fn(value)
+    }
+    // Backstop for a pathological archive; normal parses are bounded by the
+    // worker's own budgets and finish far earlier.
+    timer = setTimeout(() => settle(reject, new HttpError(400, `${label}解析超时`), true), OFFICE_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    worker.on('message', (message) => {
+      if (!message || typeof message !== 'object') return
+      if (message.ok) {
+        settle(resolve, message.value, true)
+      } else {
+        const status = Number.isInteger(message.status) ? message.status : 400
+        settle(reject, new HttpError(status, String(message.message || `${label}解析失败`)), true)
+      }
+    })
+    worker.on('error', (error) => {
+      settle(reject, new HttpError(400, crashMessage(error instanceof Error ? error.message : String(error))), true)
+    })
+    worker.on('exit', () => {
+      if (!settled) settle(reject, new HttpError(400, crashMessage('解析进程意外退出')), false)
+    })
+  })
 }
 
 async function handle(ctx, req, res) {  if (fenced(req)) {
@@ -1997,7 +1502,18 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const entry = ptyById(params.get('id'))
       const requested = Number(params.get('offset')) || 0
       const waitMs = Math.max(0, Math.min(2000, Number(params.get('wait')) || 0))
-      send(res, 200, await waitForPtyOutput(entry, requested, waitMs))
+      const cancel = requestCancel(req, res)
+      const pending = waitForPtyOutput(entry, requested, waitMs)
+      const offCancel = cancel.onCancel(pending.cancel)
+      try {
+        const payload = await pending.promise
+        if (cancel.aborted || res.destroyed) return
+        retireDrainedPty(entry, payload)
+        send(res, 200, payload)
+      } finally {
+        offCancel()
+        cancel.dispose()
+      }
       return
     }
 
@@ -2026,13 +1542,15 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const scope = await resolveScope(ctx, query)
       const dir = await canonicalTarget(text(params.get('path')) || scope.root)
       if (!within(scope.root, dir)) throw new HttpError(403, 'outside workspace')
-      const entries = await getDirListing(scope.root, dir, params.get('hidden') === '1')
-      send(res, 200, { ok: true, root: scope.root, path: dir, entries })
+      const safeDir = await verifyReadTarget(scope.root, dir)
+      const entries = await getDirListing(scope.root, safeDir, params.get('hidden') === '1')
+      send(res, 200, { ok: true, root: scope.root, path: safeDir, entries })
       return
     }
 
     if (op === 'file') {
-      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const file = await verifyReadTarget(root, guarded)
       send(res, 200, { ok: true, ...(await readFile(file)) })
       return
     }
@@ -2040,7 +1558,8 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     // Binary passthrough for images: the browser loads it with `<img src>` and
     // nothing has to be base64-inflated into the renderer anymore.
     if (op === 'raw') {
-      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const file = await verifyReadTarget(root, guarded)
       const stat = await fsp.stat(file).catch(() => null)
       if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
       if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'image too large')
@@ -2087,16 +1606,16 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       return
     }
 
-    // Word preview: the Host unzips the body and hands back blocks, so a .docx
-    // opens read-only without a document library in the bundle.
+    // Word preview: unzip + XML model building run on office-worker.js, so a
+    // large table document cannot stall the Host event loop.
     if (op === 'docx') {
-      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const file = await verifyReadTarget(root, guarded)
       const stat = await fsp.stat(file).catch(() => null)
       if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
       if (stat.size > MAX_DOCX_BYTES) throw new HttpError(400, '文档过大（上限 32MB）')
-      const xml = zipEntry(await fsp.readFile(file), 'word/document.xml')
-      if (!xml) throw new HttpError(400, '不是 .docx：缺少 word/document.xml（.doc 是旧格式，无法解析）')
-      const parsed = docxBlocks(xml.toString('utf8'))
+      const bytes = await fsp.readFile(file)
+      const parsed = await runOfficeWorker('docx', bytes)
       send(res, 200, {
         ok: true,
         path: file,
@@ -2109,86 +1628,50 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       return
     }
 
-    // Spreadsheet preview: the same package reader as .docx, then the workbook,
-    // shared-string and style parts, one worksheet at a time.
+    // Spreadsheet preview: the same worker/package reader as .docx, then the
+    // workbook, shared-string and style parts, one worksheet at a time.
     if (op === 'sheet') {
-      const { path: file } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const file = await verifyReadTarget(root, guarded)
       const stat = await fsp.stat(file).catch(() => null)
       if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
       if (stat.size > MAX_SHEET_BYTES) throw new HttpError(400, '表格过大（上限 32MB）')
       const bytes = await fsp.readFile(file)
-      let part
-      try {
-        let unpackedBytes = 0
-        part = (name) => {
-          const entry = zipEntry(bytes, name)
-          if (!entry) return ''
-          unpackedBytes += entry.length
-          if (unpackedBytes > MAX_WORKBOOK_XML_BYTES) {
-            throw new HttpError(400, `表格解压内容过大（上限 ${MAX_WORKBOOK_XML_BYTES / 1048576}MB）`)
-          }
-          return entry.toString('utf8')
-        }
-        const budget = {
-          cells: MAX_SHEET_CELLS,
-          dense: MAX_WORKBOOK_DENSE_CELLS,
-          scanCells: MAX_SHEET_SCAN_CELLS,
-          tokens: MAX_WORKBOOK_TOKENS,
-          exhausted: false,
-        }
-        const shared = xlsxSharedStrings(part('xl/sharedstrings.xml'), budget)
-        const styles = xlsxStyles(part('xl/styles.xml'), budget)
-        const book = xlsxWorkbook(part('xl/workbook.xml'), budget)
-        if (!book.length) throw new HttpError(400, '不是 .xlsx：缺少 xl/workbook.xml')
-        const rels = xlsxRels(part('xl/_rels/workbook.xml.rels'), budget)
-        const sheets = []
-        let truncated = false
-        for (const sheet of book.slice(0, MAX_SHEET_COUNT)) {
-          const target = rels.get(sheet.rid)
-          if (!target) continue
-          const path = (target.startsWith('/') ? target.slice(1) : 'xl/' + target).replace(/^\/+/, '')
-          const xml = part(path.toLowerCase())
-          if (!xml) continue
-          const parsed = xlsxWorksheet(xml, shared, styles, budget)
-          budget.cells = Math.max(0, budget.cells - parsed.used)
-          sheets.push({ name: sheet.name, cols: parsed.cols, rows: parsed.rows })
-          if (parsed.truncated) truncated = true
-          if (parsed.truncated || budget.cells <= 0 || budget.scanCells <= 0 || budget.tokens <= 0 || budget.dense <= 0) {
-            if (book.length > sheets.length) truncated = true
-            break
-          }
-        }
-        send(res, 200, {
-          ok: true,
-          path: file,
-          version: versionOf(stat),
-          size: stat.size,
-          sheets: sheets,
-          truncated: truncated || budget.exhausted || book.length > sheets.length,
-        })
-      } catch (error) {
-        if (error instanceof HttpError) throw error
-        throw new HttpError(400, `表格解析失败：${error instanceof Error ? error.message : String(error)}`)
-      }
+      const parsed = await runOfficeWorker('sheet', bytes)
+      send(res, 200, {
+        ok: true,
+        path: file,
+        version: versionOf(stat),
+        size: stat.size,
+        sheets: parsed.sheets,
+        truncated: parsed.truncated,
+      })
       return
     }
 
     if (op === 'write') {
       requirePost(req)
       const body = await readBody(req)
-      const { root, path: file } = await guardPath(ctx, body, body.path, { forWrite: true })
+      const { root, path: guarded } = await guardPath(ctx, body, body.path, { forWrite: true })
       if (typeof body.text !== 'string') throw new HttpError(400, 'text required')
-      const current = await fsp.stat(file).catch(() => null)
-      if (current && current.isDirectory()) throw new HttpError(400, 'is a directory')
-      if (body.version && current) {
-        const version = versionOf(current)
-        if (version !== body.version) {
-          throw new HttpError(409, 'file changed on disk', { version })
+      // The version check, the atomic write and cache invalidation all happen
+      // inside the per-path lock and re-stat there: two tabs saving the same
+      // base version now serialise, and the second one gets a 409 conflict.
+      const written = await withPathLock(guarded, async () => {
+        const file = await verifyWriteTarget(root, guarded)
+        const current = await fsp.stat(file).catch(() => null)
+        if (current && current.isDirectory()) throw new HttpError(400, 'is a directory')
+        if (body.version && current) {
+          const version = versionOf(current)
+          if (version !== body.version) {
+            throw new HttpError(409, 'file changed on disk', { version })
+          }
         }
-      }
-      await writeAtomic(file, body.text)
-      invalidateRootCaches(root)
-      send(res, 200, { ok: true, path: file, version: versionOf(await fsp.stat(file)) })
+        await writeAtomic(file, body.text)
+        invalidateRootCaches(root)
+        return { path: file, version: versionOf(await fsp.stat(file)) }
+      })
+      send(res, 200, { ok: true, ...written })
       return
     }
 
@@ -2208,7 +1691,12 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
             versions[raw] = null
             return
           }
-          const stat = await fsp.stat(target).catch(() => null)
+          const safe = await verifyReadTarget(scope.root, target).catch(() => null)
+          if (!safe) {
+            versions[raw] = null
+            return
+          }
+          const stat = await fsp.stat(safe).catch(() => null)
           versions[raw] = stat && stat.isFile() ? versionOf(stat) : null
         }),
       )
@@ -2220,7 +1708,7 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const scope = await resolveScope(ctx, query)
       const term = text(params.get('q'))
       if (term.length < 2) {
-        send(res, 200, { ok: true, root: scope.root, results: [], scanned: 0, timedOut: false })
+        send(res, 200, { ok: true, root: scope.root, results: [], scanned: 0, timedOut: false, truncated: false, reason: '' })
         return
       }
       const limit = Math.min(Number(params.get('limit') ?? 80) || 80, MAX_SEARCH_LIMIT)
@@ -2229,7 +1717,16 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
         caseSensitive: params.get('case') === '1',
         regex: params.get('regex') === '1',
       }
-      send(res, 200, { ok: true, root: scope.root, ...(await searchIn(scope.root, term, limit, options)) })
+      // A closed/aborted request terminates the running worker and stops the
+      // walk instead of letting the scan run on for a client that is gone.
+      const cancel = requestCancel(req, res)
+      try {
+        const outcome = await searchIn(scope.root, term, limit, options, cancel)
+        if (cancel.aborted || res.destroyed) return
+        send(res, 200, { ok: true, root: scope.root, ...outcome })
+      } finally {
+        cancel.dispose()
+      }
       return
     }
 
@@ -2241,12 +1738,15 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
         ok: true,
         root: scope.root,
         files: index.files.map((file) => nodePath.relative(scope.root, file)),
+        truncated: Boolean(index.truncated),
+        reason: index.reason || '',
       })
       return
     }
 
     if (op === 'stat') {
-      const { path: target } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
+      const target = await verifyReadTarget(root, guarded)
       const stat = await fsp.stat(target)
       send(res, 200, {
         ok: true,
@@ -2264,44 +1764,66 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
     if (op === 'mkdir' || op === 'create' || op === 'rename') {
       requirePost(req)
       const body = await readBody(req)
-      const { root, path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
+      const { root, path: guarded } = await guardPath(ctx, body, body.path, { forWrite: true })
       if (op === 'mkdir') {
-        await fsp.mkdir(target)
-        invalidateRootCaches(root)
-        send(res, 200, { ok: true, path: target })
+        const path = await withPathLock(guarded, async () => {
+          const target = await verifyWriteTarget(root, guarded)
+          await fsp.mkdir(target)
+          invalidateRootCaches(root)
+          return target
+        })
+        send(res, 200, { ok: true, path })
         return
       }
       if (op === 'create') {
-        // 'wx' refuses to overwrite an existing file; the UI surfaces the error.
-        const handle = await fsp.open(target, 'wx')
-        await handle.close()
-        invalidateRootCaches(root)
-        send(res, 200, { ok: true, path: target, version: versionOf(await fsp.stat(target)) })
+        const created = await withPathLock(guarded, async () => {
+          const target = await verifyWriteTarget(root, guarded)
+          // 'wx' refuses to overwrite an existing file; the UI surfaces the error.
+          const handle = await fsp.open(target, 'wx')
+          await handle.close()
+          invalidateRootCaches(root)
+          return { path: target, version: versionOf(await fsp.stat(target)) }
+        })
+        send(res, 200, { ok: true, ...created })
         return
       }
       // Both ends are checked against the same resolved root, so a rename can
       // never move a file out of the workspace.
       const next = await guardPath(ctx, body, body.to, { forWrite: true })
-      if (REL(target) === REL(next.path)) throw new HttpError(400, '目标与源同名')
-      // rename() replaces an existing file on every platform Node runs on, and
-      // nothing puts the replaced file in the trash - so an unchecked rename is
-      // silent data loss. Refuse instead, exactly like `create` does with 'wx'.
-      const clash = await fsp.stat(next.path).catch(() => null)
-      if (clash) throw new HttpError(409, '目标已存在', { path: next.path })
-      await fsp.rename(target, next.path)
-      invalidateRootCaches(root)
-      send(res, 200, { ok: true, path: next.path, from: target })
+      if (REL(guarded) === REL(next.path)) throw new HttpError(400, '目标与源同名')
+      // Lock both ends in sorted order so a rename cannot deadlock with a write
+      // or another rename, and the clash check cannot race with a create.
+      const moved = await withPathLocks([guarded, next.path], async () => {
+        const target = await verifyWriteTarget(root, guarded)
+        const dest = await verifyWriteTarget(root, next.path)
+        if (REL(target) === REL(dest)) throw new HttpError(400, '目标与源同名')
+        // rename() replaces an existing file on every platform Node runs on, and
+        // nothing puts the replaced file in the trash - so an unchecked rename is
+        // silent data loss. Refuse instead, exactly like `create` does with 'wx'.
+        const clash = await fsp.stat(dest).catch(() => null)
+        if (clash) throw new HttpError(409, '目标已存在', { path: dest })
+        await fsp.rename(target, dest)
+        invalidateRootCaches(root)
+        return { path: dest, from: target }
+      })
+      send(res, 200, { ok: true, ...moved })
       return
     }
 
     if (op === 'trash') {
       requirePost(req)
       const body = await readBody(req)
-      const { root, path: target } = await guardPath(ctx, body, body.path, { forWrite: true })
-      if (REL(target) === REL(root)) throw new HttpError(400, '不能删除工作区根目录')
-      if (REL(target) === REL(trashRoot(root))) throw new HttpError(400, 'cannot delete the trash folder itself')
-      const meta = await moveToTrash(root, target)
-      invalidateRootCaches(root)
+      const { root, path: guarded } = await guardPath(ctx, body, body.path, { forWrite: true })
+      if (REL(guarded) === REL(root)) throw new HttpError(400, '不能删除工作区根目录')
+      if (REL(guarded) === REL(trashRoot(root))) throw new HttpError(400, 'cannot delete the trash folder itself')
+      const meta = await withPathLock(guarded, async () => {
+        const target = await verifyWriteTarget(root, guarded)
+        if (REL(target) === REL(root)) throw new HttpError(400, '不能删除工作区根目录')
+        if (REL(target) === REL(trashRoot(root))) throw new HttpError(400, 'cannot delete the trash folder itself')
+        const value = await moveToTrash(root, target)
+        invalidateRootCaches(root)
+        return value
+      })
       send(res, 200, { ok: true, ...meta })
       return
     }
@@ -2310,7 +1832,13 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       requirePost(req)
       const body = await readBody(req)
       const scope = await resolveScope(ctx, body)
-      const meta = await restoreFromTrash(scope.root, body.id)
+      // Read the manifest first to learn which paths this restore touches, then
+      // take the bucket and destination locks in sorted order and re-run the
+      // restore inside them (it re-reads and re-validates the manifest).
+      const initial = await readTrashMeta(scope.root, body.id)
+      const target = nodePath.resolve(initial.meta.path)
+      if (!within(scope.root, target)) throw new HttpError(403, 'outside workspace')
+      const meta = await withPathLocks([initial.bucket, target], () => restoreFromTrash(scope.root, body.id))
       invalidateRootCaches(scope.root)
       send(res, 200, { ok: true, ...meta })
       return
@@ -2321,7 +1849,10 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const body = await readBody(req)
       const scope = await resolveScope(ctx, body)
       const { bucket } = await readTrashMeta(scope.root, body.id)
-      await fsp.rm(bucket, { recursive: true, force: true })
+      await withPathLock(bucket, async () => {
+        await readTrashMeta(scope.root, body.id)
+        await fsp.rm(bucket, { recursive: true, force: true })
+      })
       send(res, 200, { ok: true, id: body.id })
       return
     }
@@ -2351,20 +1882,25 @@ export function apply(ctx) {
       path: '/dsh-ide/assets',
       handler: async (req, res) => {
         const name = nodePath.basename(new URL(req.url ?? '/', 'http://127.0.0.1').pathname)
+        const packageRoot = nodePath.dirname(fileURLToPath(import.meta.url))
+        const xtermDir = nodePath.join(packageRoot, 'vendor', 'xterm')
         const allowed = {
-          'xterm.js': 'text/javascript; charset=utf-8',
-          'xterm.css': 'text/css; charset=utf-8',
-          'addon-fit.js': 'text/javascript; charset=utf-8',
+          'xterm.js': { type: 'text/javascript; charset=utf-8', dir: xtermDir },
+          'xterm.css': { type: 'text/css; charset=utf-8', dir: xtermDir },
+          'addon-fit.js': { type: 'text/javascript; charset=utf-8', dir: xtermDir },
+          // Generated into the package root by scripts/build.mjs for the browser
+          // highlight worker; unlike the xterm files it does not live in vendor/.
+          'language-worker.js': { type: 'text/javascript; charset=utf-8', dir: packageRoot },
         }
-        const type = allowed[name]
-        if (!type) {
+        const asset = Object.prototype.hasOwnProperty.call(allowed, name) ? allowed[name] : null
+        if (!asset) {
           send(res, 404, { ok: false, error: 'unknown asset' })
           return
         }
-        const file = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), 'vendor', 'xterm', name)
+        const file = nodePath.join(asset.dir, name)
         try {
           const bytes = await fsp.readFile(file)
-          res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' })
+          res.writeHead(200, { 'content-type': asset.type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' })
           res.end(bytes)
         } catch {
           send(res, 404, { ok: false, error: 'asset missing on disk' })
@@ -2387,6 +1923,9 @@ export function apply(ctx) {
           /* already released */
         }
       }
+      // Plugin disposal owns the terminals too: terminate every shell this Host
+      // half spawned and drop the entries so a reload cannot leak orphan ptys.
+      disposeAllPtys()
     })
   })
 }

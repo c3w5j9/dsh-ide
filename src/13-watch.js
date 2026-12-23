@@ -2,19 +2,35 @@
 // @needs editorStore, uiStore
     /* --------------------------------------------------------- external edits */
 
-    async function reloadTab(path) {
+    async function reloadTab(path, expectedVersion) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
+      if (!tab) return false
+      // A background reload must not overwrite edits typed while its request was
+      // in flight. Explicit reloads (no expectedVersion) still discard the buffer
+      // after their own confirmation.
+      const stillValid = () => {
+        const live = editorStore.get().tabs.find((item) => item.path === path)
+        if (!live) return null
+        if (!expectedVersion) return live
+        if (live.version !== expectedVersion || isDirty(live)) {
+          if (!live.stale) patchTab(path, () => ({ stale: true }))
+          return null
+        }
+        return live
+      }
       try {
         // A PDF or a .docx has no text body to refresh: the version token (and,
         // for a PDF, the URL the frame points at) is all that moves.
-        if (tab && tab.kind === 'pdf') {
+        if (tab.kind === 'pdf') {
           const info = await get('stat', { path })
+          if (!stillValid()) return false
           patchTab(path, () => ({ version: info.version, url: rawUrl(path, info.version), size: info.size, stale: false }))
           setMessage(t('msg.reloaded', { name: nameOf(path) }))
-          return
+          return true
         }
-        if (tab && tab.kind === 'docx') {
+        if (tab.kind === 'docx') {
           const data = await get('docx', { path })
+          if (!stillValid()) return false
           patchTab(path, () => ({
             version: data.version,
             size: data.size,
@@ -24,10 +40,11 @@
             stale: false,
           }))
           setMessage(t('msg.reloaded', { name: nameOf(path) }))
-          return
+          return true
         }
-        if (tab && tab.kind === 'sheet') {
+        if (tab.kind === 'sheet') {
           const data = await get('sheet', { path })
+          if (!stillValid()) return false
           patchTab(path, () => ({
             version: data.version,
             size: data.size,
@@ -36,13 +53,17 @@
             stale: false,
           }))
           setMessage(t('msg.reloaded', { name: nameOf(path) }))
-          return
+          return true
         }
         const data = await get('file', { path })
-        const text = data.binary ? '' : data.text
+        if (!stillValid()) return false
+        const rawText = data.binary ? '' : data.text
+        const eol = detectEol(rawText)
+        const text = normalizeEol(rawText)
         patchTab(path, () => ({
           text,
           saved: text,
+          eol: eol,
           version: data.version,
           encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
@@ -53,8 +74,10 @@
         // Reloading explicitly discards the buffer (and any draft of it).
         removeDraft(uiStore.get().root || '', path)
         setMessage(t('msg.reloaded', { name: nameOf(path) }))
+        return true
       } catch (error) {
         setMessage(t('msg.reloadFailed', { error: error.message }))
+        return false
       }
     }
 
@@ -65,15 +88,19 @@
     let watchBusy = false
     let watchAbort = null
     let watchRun = 0
-    function startFileWatch() {
+    function stopFileWatch() {
       window.clearInterval(watchTimer)
+      watchTimer = 0
       if (watchAbort) {
         watchAbort.abort()
         watchAbort = null
       }
       watchRun += 1
-      const run = watchRun
       watchBusy = false
+    }
+    function startFileWatch() {
+      stopFileWatch()
+      const run = watchRun
       watchTimer = window.setInterval(async () => {
         if (watchBusy || run !== watchRun || document.hidden || !uiStore.get().open) return
         const tabs = editorStore
@@ -130,20 +157,20 @@
               patchTab(live.path, () => ({ stale: true }))
               continue
             }
-            changed.push(live.path)
+            changed.push({ path: live.path, version: live.version })
           }
           if (!changed.length) return
           // The active document is refreshed first, then at most two at a time
           // so a batch of changed previews cannot pile long parses together.
-          changed.sort((left, right) => Number(right === activePath) - Number(left === activePath))
+          changed.sort((left, right) => Number(right.path === activePath) - Number(left.path === activePath))
           let next = 0
-          if (activePath && changed[0] === activePath) {
-            await reloadTab(activePath)
+          if (activePath && changed[0].path === activePath) {
+            await reloadTab(activePath, changed[0].version)
             next = 1
           }
           for (let index = next; index < changed.length; index += 2) {
             if (run !== watchRun) return
-            await Promise.all(changed.slice(index, index + 2).map((path) => reloadTab(path)))
+            await Promise.all(changed.slice(index, index + 2).map((item) => reloadTab(item.path, item.version)))
           }
         } finally {
           if (watchAbort === controller) watchAbort = null

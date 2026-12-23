@@ -11,8 +11,6 @@
   --dide-label:var(--dsw-alias-label-primary,#e8eaed);
   --dide-label-2:var(--dsw-alias-label-secondary,#b9bec7);
   --dide-label-3:color-mix(in srgb,var(--dsw-alias-label-secondary,#b9bec7) 76%,transparent);
-  --dide-ink-1:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 72%,transparent);
-  --dide-ink-2:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 46%,transparent);
   --dide-ink-3:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 28%,transparent);
   --dide-ink-4:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 15%,transparent);
   --dide-plate:color-mix(in srgb,var(--dsw-alias-label-primary,#e8eaed) 4%,transparent);
@@ -209,19 +207,17 @@
   color:var(--dide-label-3);user-select:none}
 .dide-gutter-inner{will-change:transform}
 .dide-gutter-line{height:20px}
-.dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden}
+.dide-code{flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden;position:relative}
 .dide-code > .dide-hl,.dide-code > .dide-textarea{grid-area:1/1;min-width:0;min-height:0;width:auto;height:auto;
   margin:0;padding:8px 12px;border:none;outline:none;resize:none;overflow:auto;background:transparent;
   font-family:var(--dide-mono);
   font-size:12.5px;line-height:20px;tab-size:2;white-space:pre;
   text-rendering:optimizeSpeed;font-variant-ligatures:none}
-.dide-code > .dide-hl{overflow:hidden}
-.dide-code > .dide-hl:not(.dide-hl-plain){padding:0}
+.dide-code > .dide-hl{overflow:hidden;padding:0}
 .dide-hl{pointer-events:none;scrollbar-width:none;overflow:hidden;position:relative;contain:layout paint style}
 .dide-hl::-webkit-scrollbar{width:0;height:0}
 .dide-hl-move{width:max-content;min-width:100%;padding:8px 12px;box-sizing:border-box;white-space:pre;will-change:transform}
 .dide-hl-line{height:20px;white-space:pre}
-.dide-hl-plain{padding:8px 12px;white-space:pre;height:auto}
 /* Reading surface: one native scroller. Only the visible band of rows is in
    the DOM and the content's vertical padding stands in for every row outside
    it, so the compositor scrolls already-painted rows without waiting for a
@@ -232,8 +228,17 @@
   contain:layout paint style;overscroll-behavior:contain}
 .dide-read-content{width:max-content;box-sizing:border-box;padding:8px 12px;white-space:pre}
 .dide-read-row{height:20px;white-space:pre}
+.dide-read ::selection{background:color-mix(in srgb,var(--dide-accent) 34%,transparent);color:inherit}
 .dide-textarea-hidden{display:none}
 .dide-code > .dide-textarea.dide-textarea-visible{color:var(--dide-label);-webkit-text-fill-color:currentColor}
+/* Go-to-definition landing: a translucent accent band over the target line
+   that fades out, while the browser's own selection highlights the identifier
+   itself (DOM Range in reading mode, textarea selection in editing mode). */
+.dide-reveal-flash{position:absolute;left:0;right:10px;height:20px;pointer-events:none;
+  border-radius:2px;background:color-mix(in srgb,var(--dide-accent) 24%,transparent);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dide-accent) 38%,transparent);
+  animation:dide-reveal-flash 1.5s ease-out forwards}
+@keyframes dide-reveal-flash{0%{opacity:1}65%{opacity:1}100%{opacity:0}}
 /* Editor scrollbars are the scrollers' own native bars: the browser paints and
    drags the thumb with the scroll offset, so it can never step or oscillate
    behind the content. They live in the 10px gutter the JS rail used to own
@@ -572,38 +577,5 @@
     // removable: HMR re-applies the module, and a tag nobody owns survives the
     // unload. The styles service, when present, owns its own lifetime.
     function injectCss(ctx) {
-      // `ctx.styles` throws unless the service is declared in `inject`; `get()`
-      // is safe either way, so the styles service is only used when present.
-      let styles = null
-      try {
-        styles = typeof ctx.get === 'function' ? ctx.get('styles') : null
-      } catch {
-        styles = null
-      }
-      if (styles && typeof styles.insert === 'function') {
-        try {
-          const handle = styles.insert(CSS)
-          if (handle && typeof handle.remove === 'function') {
-            return () => {
-              try {
-                handle.remove()
-              } catch {
-                /* already gone */
-              }
-            }
-          }
-          if (typeof handle === 'function') return handle
-          return null
-        } catch {
-          /* fall through to a plain style tag */
-        }
-      }
-      if (document.getElementById('dsh-ide-styles')) return null
-      const style = document.createElement('style')
-      style.id = 'dsh-ide-styles'
-      style.textContent = CSS
-      document.head.appendChild(style)
-      return () => {
-        if (style.parentNode) style.parentNode.removeChild(style)
-      }
+      return installStyle(ctx, CSS, 'dsh-ide-styles')
     }

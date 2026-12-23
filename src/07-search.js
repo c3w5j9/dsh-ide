@@ -26,18 +26,36 @@
       if (!body) return
       event.preventDefault()
       const rect = body.getBoundingClientRect()
-      const move = (moveEvent) => {
-        const ratio = (moveEvent.clientY - rect.top) / Math.max(1, rect.height)
+      let lastY = event.clientY
+      let frame = 0
+      let finished = false
+      const apply = () => {
+        frame = 0
+        if (finished) return
+        const ratio = (lastY - rect.top) / Math.max(1, rect.height)
         searchStore.set({ treeRatio: Math.min(0.8, Math.max(0.2, ratio)) })
       }
-      const up = () => {
+      const move = (moveEvent) => {
+        lastY = moveEvent.clientY
+        if (!frame) frame = window.requestAnimationFrame(apply)
+      }
+      const up = (endEvent) => {
+        if (finished) return
+        finished = true
+        if (endEvent && typeof endEvent.clientY === 'number') lastY = endEvent.clientY
+        if (frame) window.cancelAnimationFrame(frame)
+        frame = 0
+        const ratio = (lastY - rect.top) / Math.max(1, rect.height)
+        searchStore.set({ treeRatio: Math.min(0.8, Math.max(0.2, ratio)) })
         window.removeEventListener('pointermove', move)
         window.removeEventListener('pointerup', up)
         window.removeEventListener('pointercancel', up)
+        window.removeEventListener('blur', up)
       }
       window.addEventListener('pointermove', move)
       window.addEventListener('pointerup', up)
       window.addEventListener('pointercancel', up)
+      window.addEventListener('blur', up)
     }
 
     async function runSearch(query) {
@@ -45,7 +63,7 @@
       const token = ++searchToken
       cancelSearchRequest()
       if (query.trim().length < 2) {
-        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
+        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false, truncated: false, reason: '' })
         return
       }
       searchStore.set({ scanning: true })
@@ -73,10 +91,17 @@
           controller ? { signal: controller.signal } : undefined,
         )
         if (token !== searchToken) return
-        searchStore.set({ results: data.results, scanning: false, scanned: data.scanned, timedOut: Boolean(data.timedOut) })
+        searchStore.set({
+          results: data.results,
+          scanning: false,
+          scanned: data.scanned,
+          timedOut: Boolean(data.timedOut),
+          truncated: Boolean(data.truncated),
+          reason: data.reason || '',
+        })
       } catch (error) {
         if (token !== searchToken || (error && error.name === 'AbortError')) return
-        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false })
+        searchStore.set({ results: [], scanning: false, scanned: 0, timedOut: false, truncated: false, reason: '' })
         setMessage(t('msg.searchFailed', { error: error.message }))
       } finally {
         if (controller && searchAbort === controller) searchAbort = null

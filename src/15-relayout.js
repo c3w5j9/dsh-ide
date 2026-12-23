@@ -288,14 +288,21 @@
             return false
           }
           observer = new MutationObserver((records) => {
-            if (!stopped && relevant(records)) schedule(true)
+            if (!stopped && (typeof document === 'undefined' || !document.hidden) && relevant(records)) schedule(true)
           })
           // Child lists only: attribute and text churn inside a streaming reply
           // happens constantly and never changes what we need to move.
           observer.observe(document.body, { childList: true, subtree: true })
         }
+        const onVisible = () => {
+          if (!stopped && typeof document !== 'undefined' && !document.hidden) schedule(true)
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisible)
+        }
         const timer = window.setInterval(() => {
           if (stopped) return
+          if (typeof document !== 'undefined' && document.hidden) return
           sweep(false)
         }, 1000)
 
@@ -310,6 +317,9 @@
           for (const id of frames) window.cancelAnimationFrame(id)
           frames.clear()
           if (observer) observer.disconnect()
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisible)
+          }
           window.clearInterval(timer)
           for (const target of RELOCATIONS) detach(target)
           discardOwnRecords()

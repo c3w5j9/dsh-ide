@@ -64,7 +64,7 @@
 
     /* A deliberately small markdown renderer: headings, fenced code, lists,
        quotes, rules, tables and the inline spans a note actually uses. */
-    function renderInline(text, keyPrefix, blocks) {
+    function renderInline(text, keyPrefix) {
       const nodes = []
       const pattern = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\(([^)\s]+)\)/g
       let cursor = 0
@@ -110,7 +110,7 @@
         const heading = /^(#{1,6})\s+(.*)$/.exec(line)
         if (heading) {
           const level = Math.min(6, heading[1].length)
-          blocks.push(h('h' + level, { key: nextKey() }, renderInline(heading[2], 'h' + key, blocks)))
+          blocks.push(h('h' + level, { key: nextKey() }, renderInline(heading[2], 'h' + key)))
           index += 1
           continue
         }
@@ -133,9 +133,9 @@
             h(
               'table',
               { key: nextKey() },
-              h('thead', null, h('tr', null, header.map((cell, cellIndex) => h('th', { key: 'th' + cellIndex }, renderInline(cell, 'th' + key, blocks))))),
+              h('thead', null, h('tr', null, header.map((cell, cellIndex) => h('th', { key: 'th' + cellIndex }, renderInline(cell, 'th' + key))))),
               h('tbody', null, rows.map((row, rowIndex) =>
-                h('tr', { key: 'tr' + rowIndex }, row.map((cell, cellIndex) => h('td', { key: 'td' + cellIndex }, renderInline(cell, 'td' + key, blocks)))),
+                h('tr', { key: 'tr' + rowIndex }, row.map((cell, cellIndex) => h('td', { key: 'td' + cellIndex }, renderInline(cell, 'td' + key)))),
               )),
             ),
           )
@@ -147,7 +147,7 @@
           const items = []
           while (index < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[index])) {
             const body = lines[index].replace(/^\s*([-*+]|\d+[.)])\s+/, '')
-            items.push(h('li', { key: nextKey() }, renderInline(body, 'li' + key, blocks)))
+            items.push(h('li', { key: nextKey() }, renderInline(body, 'li' + key)))
             index += 1
           }
           blocks.push(h(ordered ? 'ol' : 'ul', { key: nextKey() }, items))
@@ -160,7 +160,7 @@
             body.push(lines[index].replace(/^\s*>\s?/, ''))
             index += 1
           }
-          blocks.push(h('blockquote', { key: nextKey() }, renderInline(body.join(' '), 'bq' + key, blocks)))
+          blocks.push(h('blockquote', { key: nextKey() }, renderInline(body.join(' '), 'bq' + key)))
           continue
         }
 
@@ -175,7 +175,7 @@
           index += 1
         }
         if (!paragraph.length) paragraph.push(lines[index++])
-        blocks.push(h('p', { key: nextKey() }, renderInline(paragraph.join(' '), 'p' + key, blocks)))
+        blocks.push(h('p', { key: nextKey() }, renderInline(paragraph.join(' '), 'p' + key)))
       }
 
       return blocks

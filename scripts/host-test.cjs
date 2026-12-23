@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const zlib = require('node:zlib')
 const { Readable } = require('node:stream')
+const { EventEmitter } = require('node:events')
 const { pathToFileURL } = require('node:url')
 
 const failures = []
@@ -27,34 +28,36 @@ function check(name, condition, detail) {
 }
 
 function makeRes() {
+  // A real ServerResponse is an EventEmitter that emits `close` both when the
+  // response finished and when the client went away; the abort tests need to
+  // drive that distinction (writableEnded false + emit('close')).
   const state = { status: 0, headers: null, chunks: [] }
-  return {
-    state,
-    writeHead(status, headers) {
-      state.status = status
-      state.headers = headers || null
-    },
-    // The terminal stream is an event stream: it writes without ending.
-    write(chunk) {
-      if (chunk !== undefined && chunk !== null) state.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
-    },
-    end(body) {
-      if (body !== undefined && body !== null) state.chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(String(body)))
-    },
-    text() {
-      return Buffer.concat(state.chunks).toString('utf8')
-    },
-    bytes() {
-      return Buffer.concat(state.chunks)
-    },
-    json() {
-      try {
-        return JSON.parse(this.text())
-      } catch {
-        return null
-      }
-    },
+  const res = new EventEmitter()
+  res.state = state
+  res.writableEnded = false
+  res.destroyed = false
+  res.writeHead = (status, headers) => {
+    state.status = status
+    state.headers = headers || null
   }
+  // The terminal stream is an event stream: it writes without ending.
+  res.write = (chunk) => {
+    if (chunk !== undefined && chunk !== null) state.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+  }
+  res.end = (body) => {
+    if (body !== undefined && body !== null) state.chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(String(body)))
+    res.writableEnded = true
+  }
+  res.text = () => Buffer.concat(state.chunks).toString('utf8')
+  res.bytes = () => Buffer.concat(state.chunks)
+  res.json = () => {
+    try {
+      return JSON.parse(res.text())
+    } catch {
+      return null
+    }
+  }
+  return res
 }
 
 function makeReq(url, options) {
@@ -324,6 +327,12 @@ async function main() {
   )
   const hugeSheet = '<worksheet><sheetData>' + ' '.repeat(16.5 * 1024 * 1024) + '</sheetData></worksheet>'
   await fsp.writeFile(path.join(workspace, 'bomb.xlsx'), makeXlsx([hugeSheet, hugeSheet, hugeSheet]))
+  // Column 201 (GS) is one past MAX_SHEET_COLS (200): it cannot be rendered and
+  // has to flip the response's truncated flag instead of vanishing silently.
+  await fsp.writeFile(
+    path.join(workspace, 'wide.xlsx'),
+    makeXlsx(['<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="GS1"><v>2</v></c></row></sheetData></worksheet>']),
+  )
 
   // A junction inside the workspace that points at a directory outside it.
   const junction = path.join(workspace, 'link-out')
@@ -335,10 +344,34 @@ async function main() {
     junctionReady = false
   }
 
+  // Workspaces for the walk caps: one with more files than the 4000-file cap,
+  // one nested deeper than the depth-8 cap (a..h = depth 1..8, i = depth 9).
+  const manyDir = path.join(base, 'many-files')
+  await fsp.mkdir(manyDir, { recursive: true })
+  const manyNames = Array.from({ length: 4005 }, (_, index) => `file-${String(index).padStart(4, '0')}.txt`)
+  for (let index = 0; index < manyNames.length; index += 100) {
+    await Promise.all(manyNames.slice(index, index + 100).map((name) => fsp.writeFile(path.join(manyDir, name), 'x\n', 'utf8')))
+  }
+  const deepDir = path.join(base, 'deep-tree')
+  let deepAt = deepDir
+  for (const part of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
+    deepAt = path.join(deepAt, part)
+    await fsp.mkdir(deepAt, { recursive: true })
+  }
+  await fsp.writeFile(path.join(deepAt, 'shallow.txt'), 'shallow\n', 'utf8')
+  const tooDeep = path.join(deepAt, 'i', 'j')
+  await fsp.mkdir(tooDeep, { recursive: true })
+  await fsp.writeFile(path.join(tooDeep, 'deep.txt'), 'deep\n', 'utf8')
+  await fsp.writeFile(path.join(deepDir, 'top.txt'), 'top\n', 'utf8')
+
   // The registry is mutable so one case can register a workspace mid-run: the
   // known-root set is cached for a second, and a fresh workspace used to answer
   // "403 outside workspace" until that cache expired.
-  const registryRows = [{ id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' }]
+  const registryRows = [
+    { id: 'ws-1', workspaceId: 'ws-1', path: workspace, title: 'workspace' },
+    { id: 'ws-many', workspaceId: 'ws-many', path: manyDir, title: 'many' },
+    { id: 'ws-deep', workspaceId: 'ws-deep', path: deepDir, title: 'deep' },
+  ]
   // A fake terminal provider: spawnTerminal hands back a handle whose output is a
   // real stream, so the pty routes can be driven end to end without touching the
   // machine's shells.
@@ -346,7 +379,13 @@ async function main() {
   function makeFakePty() {
     const output = new Readable({ read() {} })
     ptyLog.lastOutput = output
-    const done = new Promise(() => {})
+    // `done` stays pending until a test ends the child on purpose, so natural
+    // exit can be driven without a real shell.
+    let finishDone
+    const done = new Promise((resolve) => {
+      finishDone = resolve
+    })
+    ptyLog.finishLast = () => finishDone()
     return {
       output,
       handle: {
@@ -386,11 +425,14 @@ async function main() {
     },
   }
 
-  let route = null
+  // Every effect cleanup registered by the plugin is kept so the disposal test
+  // can drive the same teardown Cordis runs when the plugin is unloaded.
+  const cleanups = []
   const ctx = {
     get: (name) => services[name],
     effect(fn) {
       const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
       return typeof dispose === 'function' ? dispose : () => {}
     },
     inject(names, fn) {
@@ -398,6 +440,7 @@ async function main() {
         get: (name) => services[name],
         effect: (inner) => {
           const dispose = inner()
+          if (typeof dispose === 'function') cleanups.push(dispose)
           return typeof dispose === 'function' ? dispose : () => {}
         },
       })
@@ -431,18 +474,32 @@ async function main() {
     return hit || null
   }
 
-  const call = async (op, options) => {
+  // Starts one request without awaiting it, exposing the response object so a
+  // test can simulate the client disconnecting (`res.emit('close')`).
+  const beginCall = (op, options) => {
     const opts = options || {}
     const query = new URLSearchParams(opts.query || {}).toString()
     const url = '/dsh-ide/fs/' + op + (query ? '?' + query : '')
     const res = makeRes()
     const hit = dispatch(url)
+    let promise
     if (!hit) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: false, error: 'no route' }))
+      promise = Promise.resolve()
     } else {
-      await hit.handler(makeReq(url, opts), res)
+      promise = Promise.resolve()
+        .then(() => hit.handler(makeReq(url, opts), res))
+        .catch((error) => {
+          res.state.error = error
+        })
     }
+    return { res, promise, url }
+  }
+  const call = async (op, options) => {
+    const { res, promise } = beginCall(op, options)
+    await promise
+    if (res.state.error) throw res.state.error
     return {
       status: res.state.status,
       body: res.json(),
@@ -452,6 +509,64 @@ async function main() {
     }
   }
   const post = (op, body, headers) => call(op, { method: 'POST', body, headers })
+  const getAsset = async (name) => {
+    const url = '/dsh-ide/assets/' + name
+    const res = makeRes()
+    const hit = dispatch(url)
+    if (!hit) {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'no route' }))
+    } else {
+      await hit.handler(makeReq(url), res)
+    }
+    return { status: res.state.status, headers: res.state.headers, bytes: res.bytes(), text: res.text(), raw: res.text() }
+  }
+
+  // --- static assets: xterm from vendor/xterm, the highlight worker from root
+  for (const [assetName, assetType] of [
+    ['xterm.js', 'text/javascript'],
+    ['xterm.css', 'text/css'],
+    ['addon-fit.js', 'text/javascript'],
+  ]) {
+    const asset = await getAsset(assetName)
+    check(
+      `xterm asset ${assetName} is served from vendor/xterm`,
+      asset.status === 200 && String(asset.headers && asset.headers['content-type']).startsWith(assetType) && asset.bytes.length > 0,
+      `status=${asset.status} type=${asset.headers && asset.headers['content-type']}`,
+    )
+  }
+  // The browser language worker is generated into the package root (not vendor/).
+  // When it has not been built yet, a temporary fixture proves the route maps to
+  // the root file; it is removed again only if this test created it.
+  const langWorkerPath = path.join(__dirname, '..', 'language-worker.js')
+  let langWorkerBytes = null
+  let tempLangWorker = null
+  try {
+    langWorkerBytes = await fsp.readFile(langWorkerPath)
+  } catch {
+    const tempContent = Buffer.from('// temporary language worker fixture for the Host asset route\nself.onmessage = () => {}\n', 'utf8')
+    try {
+      await fsp.writeFile(langWorkerPath, tempContent, { flag: 'wx' })
+      langWorkerBytes = tempContent
+      tempLangWorker = langWorkerPath
+    } catch {
+      langWorkerBytes = await fsp.readFile(langWorkerPath)
+    }
+  }
+  try {
+    const langAsset = await getAsset('language-worker.js')
+    check(
+      'the language worker is served from the package root',
+      langAsset.status === 200 &&
+        String(langAsset.headers && langAsset.headers['content-type']).startsWith('text/javascript') &&
+        langAsset.bytes.equals(langWorkerBytes),
+      `status=${langAsset.status} bytes=${langAsset.bytes.length} expected=${langWorkerBytes.length}`,
+    )
+  } finally {
+    if (tempLangWorker) await fsp.rm(tempLangWorker, { force: true }).catch(() => {})
+  }
+  const unknownAsset = await getAsset('nope.js')
+  check('an unknown asset is refused with 404', unknownAsset.status === 404, unknownAsset.raw)
 
   // --- liveness ---------------------------------------------------------
   const ping = await call('ping')
@@ -656,6 +771,21 @@ async function main() {
   check('sheet keeps interior empty rows', first.rows.length === 5, String(first.rows.length))
   check('sheet reports an empty worksheet as 0 rows', Boolean(sheets[1]) && sheets[1].rows.length === 0, JSON.stringify(sheets[1] && sheets[1].rows.length))
   check('sheet returns a version token', Boolean(book.body && /^\d+:\d+:\d+$/.test(String(book.body.version))), book.body && book.body.version)
+  check('a normal workbook is not marked truncated', book.status === 200 && book.body.truncated === false, book.raw.slice(0, 160))
+  const wide = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'wide.xlsx') } })
+  const wideFirst = wide.body && wide.body.sheets && wide.body.sheets[0]
+  check(
+    'sheet flags content dropped beyond the 200-column cap as truncated',
+    wide.status === 200 &&
+      wide.body.truncated === true &&
+      wideFirst &&
+      wideFirst.cols === 1 &&
+      wideFirst.rows.length === 1 &&
+      wideFirst.rows[0].length === 1 &&
+      wideFirst.rows[0][0] &&
+      wideFirst.rows[0][0].v === '1',
+    `status=${wide.status} body=${wide.raw.slice(0, 260)}`,
+  )
 
   const notBook = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'fake.xlsx') } })
   check('a non-zip .xlsx is rejected instead of crashing', notBook.status === 400, notBook.raw)
@@ -675,6 +805,24 @@ async function main() {
       overCap.rawBytes.length < 2000000 &&
       overCapMs < 1500,
     `status=${overCap.status} rows=${overSheet && overSheet.rows.length} cols=${overSheet && overSheet.cols} bytes=${overCap.rawBytes.length} ms=${overCapMs}`,
+  )
+  // The parse runs on office-worker.js: ping is answered while the worker burns
+  // CPU on a large workbook, proving the Host main thread is not blocked.
+  const responsiveSheet = beginCall('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'overcap.xlsx') } })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const responsivePingStart = Date.now()
+  const responsivePing = await call('ping')
+  const responsivePingMs = Date.now() - responsivePingStart
+  await responsiveSheet.promise
+  const responsiveSheetRes = responsiveSheet.res.json()
+  check(
+    'Host ping stays responsive while a large workbook parses on the office worker',
+    responsivePing.status === 200 &&
+      responsivePingMs < 300 &&
+      responsiveSheet.res.state.status === 200 &&
+      responsiveSheetRes &&
+      responsiveSheetRes.truncated === true,
+    `ping=${responsivePingMs}ms sheetStatus=${responsiveSheet.res.state.status}`,
   )
   const sparse = await call('sheet', { query: { sid: 'sess-1', path: path.join(workspace, 'sparse12.xlsx') } })
   const sparseSheets = (sparse.body && sparse.body.sheets) || []
@@ -851,6 +999,36 @@ async function main() {
   const newFile = await post('write', { sid: 'sess-1', path: path.join(workspace, 'src', 'fresh.js'), text: 'export {}\n' })
   check('write creates a new file inside the workspace', newFile.status === 200, newFile.raw)
 
+  // Two tabs saving from the same base version used to pass the stat check
+  // concurrently and the last rename silently won. The per-path lock makes the
+  // second writer re-stat inside the lock and answer 409.
+  for (let round = 1; round <= 3; round += 1) {
+    const racePath = path.join(workspace, 'src', `race-${round}.txt`)
+    await fsp.writeFile(racePath, 'base\n', 'utf8')
+    const raceStat = await call('stat', { query: { sid: 'sess-1', path: racePath } })
+    const raceVersion = raceStat.body && raceStat.body.version
+    const textA = `writer A round ${round}\n`
+    const textB = `writer B wrote more bytes in round ${round}\n`
+    const [raceA, raceB] = await Promise.all([
+      post('write', { sid: 'sess-1', path: racePath, text: textA, version: raceVersion }),
+      post('write', { sid: 'sess-1', path: racePath, text: textB, version: raceVersion }),
+    ])
+    const statuses = [raceA.status, raceB.status].sort()
+    const winnerText = raceA.status === 200 ? textA : raceB.status === 200 ? textB : null
+    const raceOnDisk = await fsp.readFile(racePath, 'utf8')
+    check(
+      `concurrent same-version writes: exactly one succeeds and the other conflicts (round ${round})`,
+      statuses[0] === 200 && statuses[1] === 409 && winnerText !== null && raceOnDisk === winnerText,
+      `statuses=${statuses} onDisk=${JSON.stringify(raceOnDisk)} bodyA=${raceA.raw} bodyB=${raceB.raw}`,
+    )
+    check(
+      `the conflict names the version left by the winner (round ${round})`,
+      (raceA.status === 409 ? raceA : raceB).body && (raceA.status === 409 ? raceA : raceB).body.version === (raceA.status === 200 ? raceA : raceB).body.version,
+    )
+  }
+  const raceLeftovers = (await fsp.readdir(path.join(workspace, 'src'))).filter((name) => name.includes('.dsh-ide-'))
+  check('concurrent saves leave no temp file behind', raceLeftovers.length === 0, raceLeftovers.join(','))
+
   const outsideWrite = await post('write', { sid: 'sess-1', path: path.join(base, 'outside', 'pwn.txt'), text: 'x' })
   check('write outside the root is refused', outsideWrite.status === 403, outsideWrite.raw)
 
@@ -894,6 +1072,20 @@ async function main() {
   const trashed = await post('trash', { sid: 'sess-1', path: renamedPath })
   check('trash answers with an entry id', trashed.status === 200 && typeof trashed.body.id === 'string', trashed.raw)
   check('trashed file leaves its old path', (await fsp.stat(renamedPath).catch(() => null)) === null)
+  // The manifest is written (temp + rename) before the payload moves, so a
+  // completed trash always has both files and no temp left in the bucket.
+  const trashBucket = path.join(workspace, '.dsh-ide-trash', String(trashed.body && trashed.body.id))
+  const trashBucketNames = await fsp.readdir(trashBucket).catch(() => [])
+  const trashBucketMeta = JSON.parse((await fsp.readFile(path.join(trashBucket, 'meta.json'), 'utf8').catch(() => 'null')))
+  check(
+    'a trashed entry has a persisted manifest and its payload, with no temp left',
+    trashBucketNames.includes('meta.json') &&
+      trashBucketNames.includes('payload') &&
+      !trashBucketNames.some((name) => name.endsWith('.tmp')) &&
+      trashBucketMeta &&
+      trashBucketMeta.path === renamedPath,
+    `${trashBucketNames.join(',')} meta=${JSON.stringify(trashBucketMeta)}`,
+  )
 
   const listedWithHidden = await call('tree', { query: { sid: 'sess-1', hidden: '1' } })
   const hiddenNames = listedWithHidden.status === 200 ? listedWithHidden.body.entries.map((entry) => entry.name) : []
@@ -938,6 +1130,75 @@ async function main() {
     trashWorkspace.raw,
   )
   check('the workspace root survives that attempt', (await fsp.stat(workspace).catch(() => null)) !== null)
+
+  // --- trash failures must never lose the original ------------------------
+  // index.js and this test share the same fs.promises object, so a temporary
+  // fault injected here is seen by the Host's next writeFile/rename call.
+  const fsPromises = require('node:fs').promises
+  const trashFailPath = path.join(workspace, 'trash-fail.txt')
+  const trashDir = path.join(workspace, '.dsh-ide-trash')
+  const bucketsBeforeFail = (await fsp.readdir(trashDir).catch(() => [])).length
+  await fsp.writeFile(trashFailPath, 'must survive\n', 'utf8')
+  const realWriteFile = fsPromises.writeFile
+  fsPromises.writeFile = async (file, ...args) => {
+    if (String(file).endsWith('meta.json.tmp')) {
+      const error = new Error('simulated disk full')
+      error.code = 'ENOSPC'
+      throw error
+    }
+    return realWriteFile.call(fsPromises, file, ...args)
+  }
+  let metaFailed
+  try {
+    metaFailed = await post('trash', { sid: 'sess-1', path: trashFailPath })
+  } finally {
+    fsPromises.writeFile = realWriteFile
+  }
+  const afterMetaFailNames = await fsp.readdir(trashDir).catch(() => [])
+  check(
+    'a failed trash manifest write refuses the delete with 409',
+    metaFailed.status === 409 && /回收站索引/.test(String(metaFailed.body && metaFailed.body.error)),
+    metaFailed.raw,
+  )
+  check(
+    'a failed trash manifest write leaves the original file and its bytes in place',
+    (await fsp.stat(trashFailPath).catch(() => null)) !== null && (await fsp.readFile(trashFailPath, 'utf8')) === 'must survive\n',
+  )
+  check('a failed trash manifest write cleans up its bucket', afterMetaFailNames.length === bucketsBeforeFail, `${bucketsBeforeFail} -> ${afterMetaFailNames.join(',')}`)
+
+  const realRename = fsPromises.rename
+  fsPromises.rename = async (from, to) => {
+    if (String(to).endsWith(path.sep + 'payload') || String(to).endsWith('/payload')) {
+      const error = new Error('simulated sharing violation')
+      error.code = 'EPERM'
+      throw error
+    }
+    return realRename.call(fsPromises, from, to)
+  }
+  let payloadFailed
+  try {
+    payloadFailed = await post('trash', { sid: 'sess-1', path: trashFailPath })
+  } finally {
+    fsPromises.rename = realRename
+  }
+  const afterPayloadFailNames = await fsp.readdir(trashDir).catch(() => [])
+  check(
+    'a failed payload move refuses the delete with 409 and keeps the file',
+    payloadFailed.status === 409 &&
+      /无法移入回收站/.test(String(payloadFailed.body && payloadFailed.body.error)) &&
+      (await fsp.readFile(trashFailPath, 'utf8')) === 'must survive\n',
+    payloadFailed.raw,
+  )
+  check('a failed payload move removes the pre-written manifest bucket', afterPayloadFailNames.length === bucketsBeforeFail, `${bucketsBeforeFail} -> ${afterPayloadFailNames.join(',')}`)
+  const trashAfterFailures = await post('trash', { sid: 'sess-1', path: trashFailPath })
+  check(
+    'trashing still works after the injected failures',
+    trashAfterFailures.status === 200 && (await fsp.stat(trashFailPath).catch(() => null)) === null,
+    trashAfterFailures.raw,
+  )
+  if (trashAfterFailures.body && trashAfterFailures.body.id) {
+    await post('restore', { sid: 'sess-1', id: trashAfterFailures.body.id })
+  }
 
   const writeToDir = await post('write', { sid: 'sess-1', path: path.join(workspace, 'src'), text: 'x' })
   check('write refuses a directory target', writeToDir.status === 400, writeToDir.raw)
@@ -1014,6 +1275,95 @@ async function main() {
 
   const namedOnly = await call('search', { query: { sid: 'sess-1', q: 'app', mode: 'name' } })
   check('name-mode search matches paths', namedOnly.status === 200 && namedOnly.body.results.some((hit) => hit.path.endsWith('app.js')), namedOnly.raw)
+  const rootPrefixName = await call('search', { query: { sid: 'sess-1', q: 'workspace', mode: 'name' } })
+  check(
+    'plain name-mode search matches relative names, not the absolute root prefix',
+    rootPrefixName.status === 200 && rootPrefixName.body.results.length === 0,
+    rootPrefixName.raw.slice(0, 200),
+  )
+  check('a normal search response carries truncated=false', found.status === 200 && found.body.truncated === false, found.raw.slice(0, 200))
+
+  // --- search worker: plain mode, encodings, truncation, limit, cancel ----
+  const searchFixture = path.join(workspace, 'search-fixture.txt')
+  await fsp.writeFile(
+    searchFixture,
+    [
+      'AlphaNeedle first line',
+      'needle-long-' + 'x'.repeat(600),
+      'y'.repeat(4100) + 'tailneedle',
+      'line with 中文 and spaces',
+    ].join('\n'),
+    'utf8',
+  )
+  const utf16SearchPath = path.join(workspace, 'utf16-search.txt')
+  await fsp.writeFile(
+    utf16SearchPath,
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('宽字符搜索词 WIDEneedle\n', 'utf16le')]),
+  )
+  const uppercasePlain = await call('search', { query: { sid: 'sess-1', q: 'ALPHANEEDLE' } })
+  const uppercaseCase = await call('search', { query: { sid: 'sess-1', q: 'ALPHANEEDLE', case: '1' } })
+  check(
+    'plain content search runs in the worker and folds case unless case=1',
+    uppercasePlain.status === 200 &&
+      uppercasePlain.body.results.some((hit) => hit.path === searchFixture && hit.line === 1 && hit.text === 'AlphaNeedle first line') &&
+      !uppercaseCase.body.results.some((hit) => hit.path === searchFixture),
+    `${uppercasePlain.raw.slice(0, 180)} / ${uppercaseCase.raw.slice(0, 180)}`,
+  )
+  const longHit = await call('search', { query: { sid: 'sess-1', q: 'needle-long-', limit: '20' } })
+  const longResult = ((longHit.body && longHit.body.results) || []).find((hit) => hit.path === searchFixture && hit.line === 2)
+  check(
+    'plain search keeps the 400-character snippet cap',
+    Boolean(longResult) && longResult.text.length === 400 && longResult.text.startsWith('needle-long-'),
+    JSON.stringify(longResult),
+  )
+  const tailHit = await call('search', { query: { sid: 'sess-1', q: 'tailneedle' } })
+  check(
+    'plain search matches only the first 4096 characters of a line (as regex does)',
+    tailHit.status === 200 && !tailHit.body.results.some((hit) => hit.path === searchFixture),
+    tailHit.raw.slice(0, 200),
+  )
+  const utf16Hit = await call('search', { query: { sid: 'sess-1', q: '宽字符搜索词' } })
+  const utf16Ascii = await call('search', { query: { sid: 'sess-1', q: 'WIDEneedle', case: '1' } })
+  check(
+    'plain worker search decodes BOM UTF-16 files',
+    utf16Hit.status === 200 &&
+      utf16Hit.body.results.some((hit) => hit.path === utf16SearchPath && hit.line === 1) &&
+      utf16Ascii.status === 200 &&
+      utf16Ascii.body.results.some((hit) => hit.path === utf16SearchPath && hit.line === 1),
+    `${utf16Hit.raw.slice(0, 160)} / ${utf16Ascii.raw.slice(0, 160)}`,
+  )
+  const limitPath = path.join(workspace, 'limit-lines.txt')
+  await fsp.writeFile(limitPath, Array.from({ length: 6 }, (_, line) => `limitneedle ${line}`).join('\n') + '\n', 'utf8')
+  const limited = await call('search', { query: { sid: 'sess-1', q: 'limitneedle', limit: '2' } })
+  check(
+    'plain search honours limit',
+    limited.status === 200 &&
+      limited.body.results.length === 2 &&
+      limited.body.results.every((hit) => hit.path === limitPath && hit.line <= 2),
+    limited.raw.slice(0, 240),
+  )
+  const plainRegex = await call('search', { query: { sid: 'sess-1', q: 'limitneedle [0-9]$', regex: '1', limit: '20' } })
+  check(
+    'regex search still matches the same worker fixtures',
+    plainRegex.status === 200 && plainRegex.body.results.filter((hit) => hit.path === limitPath).length === 6,
+    plainRegex.raw.slice(0, 240),
+  )
+
+  // Cancelling (client disconnect) terminates the running worker instead of
+  // letting a pathological pattern hold it until the 750ms deadline.
+  const abortedSearch = beginCall('search', { query: { sid: 'sess-1', q: '(a|aa)+$', regex: '1', limit: '80' } })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const abortAt = Date.now()
+  abortedSearch.res.emit('close')
+  await abortedSearch.promise
+  const abortElapsed = Date.now() - abortAt
+  check(
+    'an aborted search terminates its worker promptly without responding',
+    abortElapsed < 400 && abortedSearch.res.state.status === 0 && abortedSearch.res.state.chunks.length === 0,
+    `elapsed=${abortElapsed} status=${abortedSearch.res.state.status}`,
+  )
+  const pingAfterAbort = await call('ping')
+  check('Host stays healthy after an aborted search', pingAfterAbort.status === 200, pingAfterAbort.raw)
 
   const outsideSearch = await call('search', { query: { root: path.join(base, 'outside'), q: 'secret' } })
   check('search on an unregistered root is refused', outsideSearch.status === 403, outsideSearch.raw)
@@ -1026,6 +1376,46 @@ async function main() {
     'files index keeps large files without statting or dropping them',
     cachedIndex.status === 200 && cachedIndex.body.files.includes('large.bin') && cachedIndex.body.files.length === index.body.files.length,
     `entries=${cachedIndex.body && cachedIndex.body.files.length}`,
+  )
+  check(
+    'a normal file index is not marked truncated',
+    index.status === 200 && index.body.truncated === false && index.body.reason === '',
+    index.raw.slice(0, 160),
+  )
+
+  // --- walk caps are reported, not silent ---------------------------------
+  const manyFiles = await call('files', { query: { wsid: 'ws-many' } })
+  check(
+    'file index reports truncation at the 4000-file cap',
+    manyFiles.status === 200 &&
+      manyFiles.body.truncated === true &&
+      manyFiles.body.reason === 'files' &&
+      manyFiles.body.files.length === 4000,
+    `status=${manyFiles.status} count=${manyFiles.body && manyFiles.body.files.length} truncated=${manyFiles.body && manyFiles.body.truncated} reason=${manyFiles.body && manyFiles.body.reason}`,
+  )
+  const manySearch = await call('search', { query: { wsid: 'ws-many', q: 'file-000', mode: 'name' } })
+  check(
+    'name search carries the file-cap truncation flag',
+    manySearch.status === 200 && manySearch.body.truncated === true && manySearch.body.results.length > 0,
+    manySearch.raw.slice(0, 220),
+  )
+  const deepFiles = await call('files', { query: { wsid: 'ws-deep' } })
+  const deepList = (deepFiles.body && deepFiles.body.files) || []
+  check(
+    'file index reports truncation at the depth cap and keeps what is in range',
+    deepFiles.status === 200 &&
+      deepFiles.body.truncated === true &&
+      deepFiles.body.reason === 'depth' &&
+      deepList.some((entry) => entry.endsWith('shallow.txt')) &&
+      deepList.some((entry) => entry.endsWith('top.txt')) &&
+      !deepList.some((entry) => entry.endsWith('deep.txt')),
+    `truncated=${deepFiles.body && deepFiles.body.truncated} reason=${deepFiles.body && deepFiles.body.reason} files=${deepList.join(',')}`,
+  )
+  const deepSearch = await call('search', { query: { wsid: 'ws-deep', q: 'deep', regex: '1' } })
+  check(
+    'content search carries the depth-cap truncation flag',
+    deepSearch.status === 200 && deepSearch.body.truncated === true && deepSearch.body.reason === 'depth',
+    deepSearch.raw.slice(0, 240),
   )
   const probePath = path.join(workspace, 'cache-probe.txt')
   const createdProbe = await post('create', { sid: 'sess-1', path: probePath })
@@ -1175,6 +1565,155 @@ async function main() {
   const ptyReadUnknown = await call('pty-read', { query: { id: 'nope' } })
   check('pty-read refuses an unknown terminal', ptyReadUnknown.status === 404, ptyReadUnknown.raw)
 
+  // --- pty-read chunk cap -------------------------------------------------
+  const chunkOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const chunkId = chunkOpen.body && chunkOpen.body.id
+  const burst = Buffer.alloc(150 * 1024)
+  for (let index = 0; index < burst.length; index += 1) burst[index] = index % 251
+  ptyLog.lastOutput.push(burst)
+  await new Promise((resolve) => setImmediate(resolve))
+  const chunk1 = await call('pty-read', { query: { id: chunkId, offset: 0 } })
+  const chunk1Bytes = Buffer.from(String((chunk1.body && chunk1.body.data) || ''), 'base64')
+  check(
+    'pty-read caps one response at 64KB and returns the offset reached',
+    chunk1.status === 200 &&
+      chunk1Bytes.length === 65536 &&
+      chunk1.body.offset === 65536 &&
+      chunk1.body.closed === false &&
+      chunk1.body.lost === false,
+    `status=${chunk1.status} bytes=${chunk1Bytes.length} offset=${chunk1.body && chunk1.body.offset}`,
+  )
+  const chunk2 = await call('pty-read', { query: { id: chunkId, offset: chunk1.body.offset } })
+  const chunk2Bytes = Buffer.from(String((chunk2.body && chunk2.body.data) || ''), 'base64')
+  check(
+    'a second pty-read continues after the returned offset',
+    chunk2.status === 200 && chunk2Bytes.length === 65536 && chunk2.body.offset === 131072 && chunk2.body.closed === false,
+    `status=${chunk2.status} bytes=${chunk2Bytes.length} offset=${chunk2.body && chunk2.body.offset}`,
+  )
+  const chunk3 = await call('pty-read', { query: { id: chunkId, offset: chunk2.body.offset } })
+  const chunk3Bytes = Buffer.from(String((chunk3.body && chunk3.body.data) || ''), 'base64')
+  check(
+    'the tail after the 64KB cap arrives in a final short chunk',
+    chunk3.status === 200 &&
+      chunk3Bytes.length === burst.length - 131072 &&
+      chunk3.body.offset === burst.length &&
+      chunk3.body.closed === false,
+    `status=${chunk3.status} bytes=${chunk3Bytes.length} offset=${chunk3.body && chunk3.body.offset}`,
+  )
+  const chunk4 = await call('pty-read', { query: { id: chunkId, offset: chunk3.body.offset } })
+  check(
+    'reading at the end of a chunked stream returns no data',
+    chunk4.status === 200 && chunk4.body.data === '' && chunk4.body.offset === burst.length,
+    chunk4.raw,
+  )
+  check(
+    'the capped chunks concatenate to the exact output bytes',
+    Buffer.concat([chunk1Bytes, chunk2Bytes, chunk3Bytes]).equals(burst),
+  )
+  await post('pty-close', { id: chunkId })
+
+  // Retained-window eviction: a reader behind the 4MB window gets lost=true and
+  // restarts from the retained base (the second 1MB chunk here), capped at 64KB.
+  const lostOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const lostId = lostOpen.body && lostOpen.body.id
+  for (let index = 0; index < 5; index += 1) ptyLog.lastOutput.push(Buffer.alloc(1024 * 1024, 0x61 + index))
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const lostRead = await call('pty-read', { query: { id: lostId, offset: 0 } })
+  const lostBytes = Buffer.from(String((lostRead.body && lostRead.body.data) || ''), 'base64')
+  check(
+    'pty-read reports lost when the caller fell behind the retained window',
+    lostRead.status === 200 &&
+      lostRead.body.lost === true &&
+      lostBytes.length === 65536 &&
+      lostRead.body.offset === 1024 * 1024 + 65536 &&
+      lostBytes.every((byte) => byte === 0x62),
+    `status=${lostRead.status} lost=${lostRead.body && lostRead.body.lost} bytes=${lostBytes.length} offset=${lostRead.body && lostRead.body.offset}`,
+  )
+  const recoveredRead = await call('pty-read', { query: { id: lostId, offset: lostRead.body.offset } })
+  const recoveredBytes = Buffer.from(String((recoveredRead.body && recoveredRead.body.data) || ''), 'base64')
+  check(
+    'the read after lost advances normally from the returned offset',
+    recoveredRead.status === 200 &&
+      recoveredRead.body.lost === false &&
+      recoveredBytes.length === 65536 &&
+      recoveredRead.body.offset === 1024 * 1024 + 131072,
+    `lost=${recoveredRead.body && recoveredRead.body.lost} bytes=${recoveredBytes.length} offset=${recoveredRead.body && recoveredRead.body.offset}`,
+  )
+  await post('pty-close', { id: lostId })
+
+  // --- pty natural exit: drain the tail, closed once, then the entry is gone
+  const exitOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const exitId = exitOpen.body && exitOpen.body.id
+  const exitBurst = Buffer.alloc(100 * 1024, 0x62)
+  ptyLog.lastOutput.push(exitBurst)
+  await new Promise((resolve) => setImmediate(resolve))
+  ptyLog.finishLast()
+  await new Promise((resolve) => setImmediate(resolve))
+  const exitRead1 = await call('pty-read', { query: { id: exitId, offset: 0 } })
+  const exitBytes1 = Buffer.from(String((exitRead1.body && exitRead1.body.data) || ''), 'base64')
+  check(
+    'a naturally exited pty keeps closed=false while its tail is still undrained',
+    exitRead1.status === 200 && exitBytes1.length === 65536 && exitRead1.body.offset === 65536 && exitRead1.body.closed === false,
+    `status=${exitRead1.status} bytes=${exitBytes1.length} closed=${exitRead1.body && exitRead1.body.closed}`,
+  )
+  const exitRead2 = await call('pty-read', { query: { id: exitId, offset: exitRead1.body.offset } })
+  const exitBytes2 = Buffer.from(String((exitRead2.body && exitRead2.body.data) || ''), 'base64')
+  check(
+    'the final pty-read returns the remaining tail with closed=true',
+    exitRead2.status === 200 &&
+      exitBytes2.length === exitBurst.length - 65536 &&
+      exitRead2.body.offset === exitBurst.length &&
+      exitRead2.body.closed === true &&
+      Buffer.concat([exitBytes1, exitBytes2]).equals(exitBurst),
+    `status=${exitRead2.status} bytes=${exitBytes2.length} closed=${exitRead2.body && exitRead2.body.closed}`,
+  )
+  const exitRead3 = await call('pty-read', { query: { id: exitId, offset: exitRead2.body.offset } })
+  check('a drained, naturally exited pty is removed from the registry', exitRead3.status === 404, exitRead3.raw)
+
+  const byeOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const byeId = byeOpen.body && byeOpen.body.id
+  ptyLog.lastOutput.push(Buffer.from('bye'))
+  await new Promise((resolve) => setImmediate(resolve))
+  ptyLog.finishLast()
+  await new Promise((resolve) => setImmediate(resolve))
+  const byeRead = await call('pty-read', { query: { id: byeId, offset: 0 } })
+  check(
+    'a short natural exit is delivered in one closed=true read',
+    byeRead.status === 200 && byeRead.body.data === Buffer.from('bye').toString('base64') && byeRead.body.closed === true,
+    byeRead.raw,
+  )
+  const byeAgain = await call('pty-read', { query: { id: byeId, offset: 0 } })
+  const byeInput = await post('pty-input', { id: byeId, data: 'x' })
+  check(
+    'after that single closing read the exited terminal is gone',
+    byeAgain.status === 404 && byeInput.status === 404,
+    `${byeAgain.raw} / ${byeInput.raw}`,
+  )
+
+  // --- pty-read waiter is released when the HTTP request goes away ---------
+  const cancelOpen = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const cancelPtyId = cancelOpen.body && cancelOpen.body.id
+  const cancelReader = beginCall('pty-read', { query: { id: cancelPtyId, offset: 0, wait: 2000 } })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const readerClosedAt = Date.now()
+  cancelReader.res.emit('close')
+  await cancelReader.promise
+  const readerCloseMs = Date.now() - readerClosedAt
+  check(
+    'a closed pty-read request removes its waiter and timer without responding',
+    readerCloseMs < 400 && cancelReader.res.state.status === 0 && cancelReader.res.state.chunks.length === 0,
+    `elapsed=${readerCloseMs} status=${cancelReader.res.state.status}`,
+  )
+  ptyLog.lastOutput.push(Buffer.from('after-close'))
+  await new Promise((resolve) => setImmediate(resolve))
+  const afterCancelRead = await call('pty-read', { query: { id: cancelPtyId, offset: 0 } })
+  check(
+    'the terminal survives a cancelled reader and keeps streaming',
+    afterCancelRead.status === 200 && afterCancelRead.body.data === Buffer.from('after-close').toString('base64'),
+    afterCancelRead.raw,
+  )
+  await post('pty-close', { id: cancelPtyId })
+
   // --- contract: the two halves agree on the op table --------------------
   // A renamed endpoint fails silently in the browser (a 404 the UI reports as a
   // generic error), so the names are checked here instead.
@@ -1196,6 +1735,43 @@ async function main() {
     (op) => !called.has(op) && !dynamicOps.has(op) && op !== 'log' && op !== 'ping' && op !== 'rev',
   )
   check('no Host op is left without a client caller', unusedOps.length === 0, unusedOps.join(','))
+
+  // --- plugin disposal terminates and forgets every pty -------------------
+  const disposeA = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const disposeB = await post('pty-open', { sid: 'sess-1', cwd: workspace })
+  const disposeAId = disposeA.body && disposeA.body.id
+  const disposeBId = disposeB.body && disposeB.body.id
+  const disposeReader = beginCall('pty-read', { query: { id: disposeAId, offset: 0, wait: 2000 } })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const terminatedBeforeDispose = ptyLog.terminated
+  for (const dispose of cleanups.splice(0)) {
+    try {
+      dispose()
+    } catch {
+      /* cleanup is best effort, like Cordis */
+    }
+  }
+  await disposeReader.promise
+  check(
+    'plugin disposal wakes a waiting pty-read with closed=true',
+    disposeReader.res.state.status === 200 && disposeReader.res.json().closed === true && disposeReader.res.json().data === '',
+    disposeReader.res.text(),
+  )
+  check(
+    'plugin disposal terminates every open pty',
+    ptyLog.terminated === terminatedBeforeDispose + 2,
+    `terminated ${terminatedBeforeDispose} -> ${ptyLog.terminated}`,
+  )
+  // Routes were unregistered by the same cleanup; register them again to prove
+  // the pty registry itself is empty rather than merely unreachable.
+  mod.apply(ctx)
+  const afterDisposeRead = await call('pty-read', { query: { id: disposeAId, offset: 0 } })
+  const afterDisposeInput = await post('pty-input', { id: disposeBId, data: 'x' })
+  check(
+    'plugin disposal leaves no pty entries behind after the plugin comes back',
+    afterDisposeRead.status === 404 && afterDisposeInput.status === 404,
+    `${afterDisposeRead.raw} / ${afterDisposeInput.raw}`,
+  )
 
   // --- cleanup ----------------------------------------------------------
   await fsp.rm(base, { recursive: true, force: true }).catch(() => {})

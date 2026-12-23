@@ -117,6 +117,13 @@
     }
 
     function Resizer({ side, onGrab }) {
+      const cleanupRef = React.useRef(null)
+      React.useEffect(
+        () => () => {
+          if (cleanupRef.current) cleanupRef.current()
+        },
+        [],
+      )
       const readWidth = () => uiStore.get()[side]
       const write = (value) => {
         const next = clampWidth(side, value)
@@ -134,6 +141,7 @@
         let lastX = startX
         let lastY = event.clientY
         let frame = 0
+        let finished = false
         // Resize the pane directly while dragging. Writing the store here used
         // to re-render the whole shell (including the editor's line layers) for
         // every pointermove; the store only needs the committed width.
@@ -162,6 +170,8 @@
           if (!frame) frame = window.requestAnimationFrame(paint)
         }
         const up = () => {
+          if (finished) return
+          finished = true
           if (frame) {
             window.cancelAnimationFrame(frame)
             frame = 0
@@ -172,15 +182,19 @@
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
           window.removeEventListener('pointercancel', up)
+          window.removeEventListener('blur', up)
+          if (cleanupRef.current === up) cleanupRef.current = null
           tip.remove()
           if (value !== start) {
             uiStore.set({ [side]: value })
             persistLayout()
           }
         }
+        cleanupRef.current = up
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
         window.addEventListener('pointercancel', up)
+        window.addEventListener('blur', up)
       }
       return h(
         'div',

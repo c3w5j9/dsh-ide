@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-ide",
-  "version": "0.27.2",
+  "version": "0.29.1",
   "private": true,
   "type": "module",
   "description": "IDE mode for DeepSeek Harness: file tree, editor and the live session side by side.",
@@ -14,6 +14,9 @@
   "files": [
     "index.js",
     "search-worker.js",
+    "office-worker.js",
+    "language-worker.js",
+    "vendor/xterm/**",
     "client.js",
     "src",
     "cordis.patch.yml",

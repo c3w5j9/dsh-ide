@@ -2,7 +2,7 @@
 // @needs paletteStore, uiStore
     /* ------------------------------------------------------------- quick open */
 
-    const fileIndexCache = { root: null, at: 0, files: [] }
+    const fileIndexCache = { root: null, at: 0, files: [], truncated: false }
 
     async function loadFileIndex(force) {
       const root = uiStore.get().root
@@ -12,14 +12,15 @@
       fileIndexCache.root = root
       fileIndexCache.at = Date.now()
       fileIndexCache.files = Array.isArray(data.files) ? data.files : []
+      fileIndexCache.truncated = Boolean(data.truncated)
       return fileIndexCache.files
     }
 
     async function openPalette() {
-      paletteStore.set({ open: true, query: '', active: 0, loading: true, files: [] })
+      paletteStore.set({ open: true, query: '', active: 0, loading: true, files: [], truncated: false })
       try {
         const files = await loadFileIndex(false)
-        paletteStore.set({ files, loading: false })
+        paletteStore.set({ files, loading: false, truncated: fileIndexCache.truncated })
       } catch (error) {
         paletteStore.set({ loading: false })
         setMessage(t('msg.indexFailed', { error: error.message }))

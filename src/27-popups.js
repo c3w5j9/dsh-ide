@@ -128,7 +128,11 @@
           h(
             'div',
             { className: 'dide-picker-foot' },
-            h('span', { className: 'dide-picker-current' }, t('picker.fileCount', { count: palette.files.length })),
+            h(
+              'span',
+              { className: 'dide-picker-current' },
+              t('picker.fileCount', { count: palette.files.length }) + (palette.truncated ? ' · ' + t('picker.truncated') : ''),
+            ),
             h('button', { type: 'button', className: 'dide-top-btn', onClick: closePalette }, t('common.close')),
           ),
         ),

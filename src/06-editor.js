@@ -51,6 +51,26 @@
       return !tab.encoding || tab.encoding === 'utf-8'
     }
 
+    // >>> testable:editor-eol
+    // The textarea normalises CRLF/CR to LF, so the in-memory buffer is kept in
+    // LF form and the original line ending is restored when writing back. Without
+    // this, offsets (find/reveal) drift on Windows files and the first edit
+    // silently rewrites the whole file to LF.
+    function detectEol(value) {
+      const match = /\r\n|\n|\r/.exec(String(value || ''))
+      return match ? match[0] : '\n'
+    }
+
+    function normalizeEol(value) {
+      return String(value || '').replace(/\r\n?/g, '\n')
+    }
+
+    function withEol(value, eol) {
+      const lineEnding = eol === '\r\n' || eol === '\r' ? eol : '\n'
+      return lineEnding === '\n' ? value : value.replace(/\n/g, lineEnding)
+    }
+    // <<< testable:editor-eol
+
     function tabIcon(tab) {
       if (!tab) return 'file'
       if (tab.kind === 'image') return 'image'
@@ -73,13 +93,16 @@
     // length (a → b) left the old lines painted until the size changed.
     let documentSerial = 0
     const documentIds = new WeakMap()
+    // Bumped whenever a tab's text changes. Workspace/open flows use it to tell
+    // whether a user edit landed while an async preflight was in flight.
+    let editEpoch = 0
     // The textarea tells us where the caret landed after an input event; using
     // that position avoids diffing the whole file character by character (which
     // was slower than splitting it). Consumed by the next buildDocument call and
     // only trusted when the suffix after the edited line still matches.
     const editHints = new Map()
-    function setEditHint(path, text, caret) {
-      editHints.set(path, { text, caret })
+    function setEditHint(path, text, caret, range) {
+      editHints.set(path, { text, caret, range: range || null })
       if (editHints.size > 16) editHints.delete(editHints.keys().next().value)
     }
 
@@ -91,6 +114,153 @@
       }
       return documentIds.get(doc)
     }
+
+    // >>> testable:document-edit
+    function longestLineFromStarts(starts, textLength) {
+      let longest = 0
+      for (let index = 0; index < starts.length; index += 1) {
+        const end = index + 1 < starts.length ? starts[index + 1] - 1 : textLength
+        const length = end - starts[index]
+        if (length > longest) longest = length
+      }
+      return Math.max(0, longest)
+    }
+
+    function completeLineEdit(oldDoc, oldText, text, rowIndex, oldRow, nextRow) {
+      if (typeof oldRow !== 'string' || nextRow === oldRow) return null
+      const shift = text.length - oldText.length
+      // A same-length replacement leaves every line start untouched.
+      let starts = oldDoc.starts
+      if (shift !== 0) {
+        starts = oldDoc.starts.slice()
+        for (let index = rowIndex + 1; index < starts.length; index += 1) starts[index] += shift
+      }
+      let longest = oldDoc.longest
+      // Growing past the previous maximum needs no scan: the new row is the
+      // maximum. Only shrinking the maximum row needs looking for the next one.
+      if (nextRow.length > longest) {
+        longest = nextRow.length
+      } else if (oldRow.length === longest && nextRow.length < longest) {
+        longest = longestLineFromStarts(starts, text.length)
+      }
+      const lineCount = starts.length
+      const plainMode = text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)
+      if (oldDoc.rows.length && !plainMode) {
+        const rows = oldDoc.rows.slice()
+        rows[rowIndex] = nextRow
+        return { text, rows, starts, plainMode: false, longest, lineCount }
+      }
+      if (!oldDoc.rows.length && oldDoc.plainMode && plainMode) {
+        return { text, rows: [], starts, plainMode: true, longest, lineCount }
+      }
+      return null
+    }
+
+    // Trusted path: `beforeinput` recorded the exact selection the browser
+    // replaced. When that range lies inside one old line and inserts no newline,
+    // no whole-file prefix/suffix comparison is needed.
+    function applyTrustedRangeEdit(oldDoc, oldText, text, range) {
+      if (!range || !Number.isInteger(range.start) || !Number.isInteger(range.end)) return null
+      if (range.start < 0 || range.end < range.start || range.end > oldText.length) return null
+      const replaceStart = range.start
+      const replaceEnd = range.end
+      let rowIndex = -1
+      let low = 0
+      let high = oldDoc.starts.length - 1
+      while (low <= high) {
+        const mid = (low + high) >> 1
+        if (oldDoc.starts[mid] <= replaceStart) {
+          rowIndex = mid
+          low = mid + 1
+        } else {
+          high = mid - 1
+        }
+      }
+      if (rowIndex < 0) return null
+      const lineStart = oldDoc.starts[rowIndex]
+      const oldLineEnd = rowIndex + 1 < oldDoc.starts.length ? oldDoc.starts[rowIndex + 1] - 1 : oldText.length
+      const insertedLength = text.length - (oldText.length - (replaceEnd - replaceStart))
+      if (replaceEnd > oldLineEnd || insertedLength < 0 || insertedLength > 4096) return null
+      const inserted = text.slice(replaceStart, replaceStart + insertedLength)
+      if (inserted.includes('\n')) return null
+      const newLineEnd = oldLineEnd - (replaceEnd - replaceStart) + insertedLength
+      const hasFollowingLine = rowIndex + 1 < oldDoc.starts.length
+      const endMatches = hasFollowingLine
+        ? text.charCodeAt(newLineEnd) === 10
+        : newLineEnd === text.length
+      if (!endMatches) return null
+      const oldRow = oldDoc.rows.length ? oldDoc.rows[rowIndex] : oldText.slice(lineStart, oldLineEnd)
+      const nextRow = text.slice(lineStart, newLineEnd)
+      return completeLineEdit(oldDoc, oldText, text, rowIndex, oldRow, nextRow)
+    }
+
+    // Apply one logical-line edit without rescanning the document. Returns null
+    // whenever the change cannot be proven to touch a single line (caret on a
+    // later unchanged row, threshold crossing, etc.), so callers fall back to the
+    // full rebuild. Both highlighted and plainMode documents take this path.
+    function applyDocumentLineEdit(oldDoc, oldText, text, rawCaret, rawRange) {
+      if (!oldDoc || !oldDoc.starts || !oldDoc.starts.length || !oldText || !text) return null
+      if (rawRange) {
+        const trusted = applyTrustedRangeEdit(oldDoc, oldText, text, rawRange)
+        if (trusted) return trusted
+      }
+      const caret = Math.max(0, Math.min(text.length, Number(rawCaret) || 0))
+      const lineStart = text.lastIndexOf('\n', caret - 1) + 1
+      let rowIndex = -1
+      let low = 0
+      let high = oldDoc.starts.length - 1
+      while (low <= high) {
+        const mid = (low + high) >> 1
+        if (oldDoc.starts[mid] === lineStart) {
+          rowIndex = mid
+          break
+        }
+        if (oldDoc.starts[mid] < lineStart) low = mid + 1
+        else high = mid - 1
+      }
+      if (rowIndex < 0) return null
+      const lineEnd = text.indexOf('\n', caret)
+      const newNextStart = lineEnd < 0 ? text.length : lineEnd + 1
+      const oldNextStart = rowIndex + 1 < oldDoc.starts.length ? oldDoc.starts[rowIndex + 1] : oldText.length
+      const sameSuffixLength = text.length - newNextStart === oldText.length - oldNextStart
+      // Native slice + endsWith is substantially faster than a charCodeAt loop
+      // here (large slices are views; the comparison stays in native code).
+      const suffix = text.slice(newNextStart)
+      const prefix = text.slice(0, lineStart)
+      const sameSuffix =
+        sameSuffixLength &&
+        (suffix.length === 0 ? oldNextStart === oldText.length : oldText.endsWith(suffix))
+      // Both sides of the edited line must be unchanged. Checking only the
+      // suffix would accept a multi-line replacement whose caret lands on its
+      // last line, or a stale caret on an unchanged later line.
+      const samePrefix = lineStart === 0 || oldText.startsWith(prefix)
+      // Adding or removing the newline at the end of the last row leaves an
+      // empty suffix on both sides, so compare the row-count shape too.
+      const sameRowShape = (lineEnd >= 0) === (rowIndex + 1 < oldDoc.starts.length)
+      const oldRow = oldDoc.rows.length
+        ? oldDoc.rows[rowIndex]
+        : oldText.slice(oldDoc.starts[rowIndex], Math.max(oldDoc.starts[rowIndex], oldNextStart - 1))
+      if (!sameRowShape || !sameSuffix || !samePrefix || typeof oldRow !== 'string') return null
+      const nextRow = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd)
+      // An identical line means the real change is elsewhere (or a stale caret
+      // landed on a later row); let the full rebuild handle it.
+      return completeLineEdit(oldDoc, oldText, text, rowIndex, oldRow, nextRow)
+    }
+
+    // First `limit` rows for the plain-code preview. plainMode slices from the
+    // shared line-start table instead of splitting the whole document again.
+    function previewRowsFor(doc, plainMode, lines, limit) {
+      if (!plainMode) return lines.length > limit ? lines.slice(0, limit) : lines
+      const count = Math.min(doc.lineCount || 0, limit)
+      const rows = new Array(count)
+      for (let index = 0; index < count; index += 1) {
+        const start = doc.starts[index] || 0
+        const end = index + 1 < doc.starts.length ? doc.starts[index + 1] - 1 : doc.text.length
+        rows[index] = doc.text.slice(start, Math.max(start, end))
+      }
+      return rows
+    }
+    // <<< testable:document-edit
 
     function buildDocument(tab) {
       const text = tab ? tab.text : ''
@@ -105,66 +275,10 @@
       // after it, instead of splitting and re-scanning the whole file on every
       // keystroke.
       if (hint && hint.text === text && cached && cached.doc && cached.text && text) {
-        const oldText = cached.text
-        const oldDoc = cached.doc
-        const caret = Math.max(0, Math.min(text.length, Number(hint.caret) || 0))
-        const lineStart = text.lastIndexOf('\n', caret - 1) + 1
-        let rowIndex = -1
-        let low = 0
-        let high = oldDoc.starts.length - 1
-        while (low <= high) {
-          const mid = (low + high) >> 1
-          if (oldDoc.starts[mid] === lineStart) {
-            rowIndex = mid
-            break
-          }
-          if (oldDoc.starts[mid] < lineStart) low = mid + 1
-          else high = mid - 1
-        }
-        if (rowIndex >= 0 && oldDoc.rows.length && oldDoc.starts.length === oldDoc.rows.length) {
-          const lineEnd = text.indexOf('\n', caret)
-          const newNextStart = lineEnd < 0 ? text.length : lineEnd + 1
-          const oldNextStart = rowIndex + 1 < oldDoc.starts.length ? oldDoc.starts[rowIndex + 1] : oldText.length
-          const sameSuffixLength = text.length - newNextStart === oldText.length - oldNextStart
-          const suffix = text.slice(newNextStart)
-          const prefix = text.slice(0, lineStart)
-          const sameSuffix =
-            sameSuffixLength &&
-            (suffix.length === 0 ? oldNextStart === oldText.length : oldText.endsWith(suffix))
-          // Both sides of the edited line must be unchanged. Checking only the
-          // suffix would accept a multi-line replacement whose caret lands on
-          // its last line, or a stale caret on an unchanged later line.
-          const samePrefix = lineStart === 0 || oldText.startsWith(prefix)
-          // Adding or removing the newline at the end of the last row leaves an
-          // empty suffix on both sides, so compare the row-count shape too.
-          const sameRowShape = (lineEnd >= 0) === (rowIndex + 1 < oldDoc.starts.length)
-          const oldRow = oldDoc.rows[rowIndex]
-          if (sameRowShape && sameSuffix && samePrefix && typeof oldRow === 'string') {
-            const nextRow = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd)
-            // An identical line means the real change is elsewhere (or a stale
-            // caret landed on a later row); let the full rebuild handle it.
-            if (nextRow !== oldRow) {
-              const rows = oldDoc.rows.slice()
-              rows[rowIndex] = nextRow
-              const starts = oldDoc.starts.slice()
-              const shift = text.length - oldText.length
-              for (let index = rowIndex + 1; index < starts.length; index += 1) starts[index] += shift
-              let longest = oldDoc.longest
-              if (nextRow.length > longest || oldRow.length === longest) {
-                longest = 0
-                for (let index = 0; index < rows.length; index += 1) {
-                  if (rows[index].length > longest) longest = rows[index].length
-                }
-              }
-              const lineCount = rows.length
-              const plainMode = text.length > 2000000 || lineCount > 20000 || (longest > 8000 && text.length > 400000)
-              if (!plainMode) {
-                const doc = { text, rows, starts, plainMode: false, longest, lineCount }
-                documentCache.set(path, { text, doc })
-                return doc
-              }
-            }
-          }
+        const nextDoc = applyDocumentLineEdit(cached.doc, cached.text, text, hint.caret, hint.range)
+        if (nextDoc) {
+          documentCache.set(path, { text, doc: nextDoc })
+          return nextDoc
         }
       }
 
@@ -384,19 +498,23 @@
           )
           return
         }
+        const sourceText = typeof data.text === 'string' ? data.text : ''
+        const eol = detectEol(sourceText)
+        const normalizedText = normalizeEol(sourceText)
         const tab = {
           path,
           name: nameOf(path),
           ext: ext,
           kind: MD_EXTS.has(ext) ? 'markdown' : 'text',
-          text: data.text,
-          saved: data.text,
+          text: normalizedText,
+          saved: normalizedText,
+          eol: eol,
           version: data.version,
           // The Host reports what it decoded with. Anything but UTF-8 stays
           // read-only: writing it back would silently re-encode the file.
           encoding: data.encoding || 'utf-8',
           truncated: Boolean(data.truncated),
-          loaded: data.loaded || (data.text ? data.text.length : 0),
+          loaded: data.loaded || (sourceText ? sourceText.length : 0),
           bytes: data.bytes || 0,
           // Markdown opens rendered, exactly like the VSCode preview, with the
           // eye button switching to the source.
@@ -408,8 +526,10 @@
         const root = uiStore.get().root || ''
         const draft = readDraft(root, path)
         let draftRestored = false
-        if (draft && isWritable(tab) && draft.text !== data.text) {
-          tab.text = draft.text
+        const draftText = draft ? normalizeEol(draft.text) : ''
+        if (draft && isWritable(tab) && draftText !== normalizedText) {
+          tab.text = draftText
+          if (draft.eol === '\r\n' || draft.eol === '\r' || draft.eol === '\n') tab.eol = draft.eol
           draftRestored = true
           if (draft.version && draft.version !== data.version) tab.stale = true
         }
@@ -478,9 +598,18 @@
     }
 
     function patchTab(path, patch) {
+      let textChanged = false
       editorStore.set((s) => ({
-        tabs: s.tabs.map((tab) => (tab.path === path ? { ...tab, ...patch(tab) } : tab)),
+        tabs: s.tabs.map((tab) => {
+          if (tab.path !== path) return tab
+          const change = patch(tab)
+          if (change && Object.prototype.hasOwnProperty.call(change, 'text') && change.text !== tab.text) {
+            textChanged = true
+          }
+          return { ...tab, ...change }
+        }),
       }))
+      if (textChanged) editEpoch += 1
     }
 
     async function saveTab(path, quiet) {
@@ -507,14 +636,16 @@
       // The Host caps the request body at 9MB. JSON escaping can push an 8MB
       // file past that, and the user would only see an opaque "body too large"
       // after the save silently did nothing.
-      if (JSON.stringify(tab.text).length > 9 * 1024 * 1024 - 4096) {
+      const savingText = tab.text
+      // Write back with the file's original line ending; the editor works in LF.
+      const wireText = withEol(savingText, tab.eol || '\n')
+      if (JSON.stringify(wireText).length > 9 * 1024 * 1024 - 4096) {
         if (!quiet) setMessage(t('msg.saveTooLarge', { name: tab.name }))
         return false
       }
-      const savingText = tab.text
       uiStore.set({ busy: true })
       try {
-        const data = await post({ path, text: savingText, version: tab.version })
+        const data = await post({ path, text: wireText, version: tab.version })
         // Only the exact text that was sent counts as saved. Typing during the
         // request must leave the tab dirty instead of marking newer edits clean.
         patchTab(path, (item) =>
@@ -578,15 +709,23 @@
       return true
     }
 
-    function requestLineReveal(path, line, col) {
+    // `endCol` (exclusive) selects a symbol at the destination; `surface` picks
+    // which editor surface reveals it: 'edit' mounts the textarea with a caret
+    // (Ctrl+G, terminal links, F12/Ctrl+Click) while 'read' keeps the native
+    // reading surface and highlights the target there (single-click jump).
+    function requestLineReveal(path, line, col, endCol, surface) {
       const tab = editorStore.get().tabs.find((item) => item.path === path)
       if (!tab || !isTextTab(tab)) return false
       if (editorStore.get().active !== path) editorStore.set({ active: path })
       if (tab.mode !== 'edit') patchTab(path, () => ({ mode: 'edit' }))
+      const startCol = Math.max(1, Math.floor(Number(col) || 1))
+      const end = Math.floor(Number(endCol))
       revealStore.set({
         path,
         line: Math.max(1, Math.floor(Number(line) || 1)),
-        col: Math.max(1, Math.floor(Number(col) || 1)),
+        col: startCol,
+        endCol: Number.isFinite(end) && end > startCol ? end : null,
+        surface: surface === 'read' ? 'read' : 'edit',
         nonce: (revealStore.get().nonce || 0) + 1,
       })
       return true

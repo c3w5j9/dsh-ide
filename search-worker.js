@@ -1,4 +1,5 @@
-// Host-side search worker. It owns regex matching so a pathological pattern can
+// Host-side search worker. It owns content reading, decoding and matching for
+// both plain and regex searches, so a pathological pattern or a slow scan can
 // be terminated by the HTTP layer without ever freezing the main event loop.
 // The text decoder is shared with the Host editor reader, keeping GBK/UTF-16
 // fallback behaviour identical for regex and plain-content searches.
@@ -68,9 +69,22 @@ export function decodeText(buffer, options) {
   return { text: '', encoding: '', binary: true }
 }
 
-async function runRegexWorker(data) {
+// Both matchers receive one line's probe (bounded by MAX_MATCH_LINE): a plain
+// `includes` keeps the old case-folding rule, a regex keeps the old `i` flag.
+function makeMatcher(query, caseSensitive, regex) {
+  if (regex) {
+    const pattern = new RegExp(query, caseSensitive ? '' : 'i')
+    return (text) => pattern.test(text)
+  }
+  if (caseSensitive) return (text) => text.includes(query)
+  const needle = String(query).toLowerCase()
+  return (text) => text.toLowerCase().includes(needle)
+}
+
+async function runSearchWorker(data) {
   const { mode, root, files, names, query, limit, caseSensitive } = data
-  const pattern = new RegExp(query, caseSensitive ? '' : 'i')
+  // `regex` defaults to true for callers that predate plain-mode support.
+  const matcher = makeMatcher(query, Boolean(caseSensitive), data.regex !== false)
   const pending = []
   let sent = 0
 
@@ -88,7 +102,7 @@ async function runRegexWorker(data) {
     const list = Array.isArray(names) ? names : []
     for (const relative of list) {
       if (sent >= limit) break
-      if (pattern.test(relative)) push({ path: root ? nodePath.join(root, relative) : relative, line: 0, text: relative })
+      if (matcher(relative)) push({ path: root ? nodePath.join(root, relative) : relative, line: 0, text: relative })
     }
     flush()
   } else {
@@ -97,6 +111,7 @@ async function runRegexWorker(data) {
       if (sent >= limit) break
       let decoded
       try {
+        // Same decoder as the editor, so a GBK/UTF-16 export is searchable by its real text.
         decoded = decodeText(await fsp.readFile(file))
       } catch {
         continue
@@ -108,7 +123,7 @@ async function runRegexWorker(data) {
         if (sent >= limit) break
         const line = lines[index]
         const probe = line.length > MAX_MATCH_LINE ? line.slice(0, MAX_MATCH_LINE) : line
-        if (!pattern.test(probe)) continue
+        if (!matcher(probe)) continue
         push({ path: file, line: index + 1, text: line.slice(0, 400) })
       }
     }
@@ -118,7 +133,7 @@ async function runRegexWorker(data) {
 }
 
 if (parentPort) {
-  runRegexWorker(workerData).catch((error) => {
+  runSearchWorker(workerData).catch((error) => {
     parentPort.postMessage({ type: 'error', error: error instanceof Error ? error.message : String(error) })
   })
 }

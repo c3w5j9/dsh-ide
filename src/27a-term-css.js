@@ -66,40 +66,5 @@
     // Same ownership rules as the main sheet: the styles service when the renderer
     // provides one, otherwise a single <style> tag this call owns and can remove.
     function injectTermCss(ctx) {
-      let styles = null
-      try {
-        styles = typeof ctx.get === 'function' ? ctx.get('styles') : null
-      } catch {
-        styles = null
-      }
-      if (styles && typeof styles.insert === 'function') {
-        try {
-          const handle = styles.insert(TERM_CSS)
-          if (handle && typeof handle.remove === 'function') {
-            return () => {
-              try {
-                handle.remove()
-              } catch {
-                /* already gone */
-              }
-            }
-          }
-          if (typeof handle === 'function') return handle
-          return null
-        } catch {
-          /* fall through to a plain style tag */
-        }
-      }
-      if (document.getElementById('dsh-ide-term-styles')) return null
-      const tag = document.createElement('style')
-      tag.id = 'dsh-ide-term-styles'
-      tag.textContent = TERM_CSS
-      document.head.appendChild(tag)
-      return () => {
-        try {
-          tag.remove()
-        } catch {
-          /* already gone */
-        }
-      }
+      return installStyle(ctx, TERM_CSS, 'dsh-ide-term-styles')
     }

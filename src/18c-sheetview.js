@@ -46,6 +46,62 @@
       return cell || null
     }
 
+    // A window step only adds/removes a few rows. Memoised rows let React reuse
+    // the untouched ones instead of rebuilding thousands of <td> elements on
+    // every scroll boundary.
+    function SheetRowInner(props) {
+      const line = props.line || []
+      const cols = props.cols
+      const cells = []
+      for (let col = 0; col < cols; col += 1) {
+        const cell = sheetCell(line[col])
+        // A covered cell of a merged range is dropped, not drawn empty: the
+        // span on the anchor already occupies this slot.
+        if (cell && cell.h) continue
+        const style = {}
+        if (cell && cell.bg) style.background = '#' + cell.bg
+        if (cell && cell.b) style.fontWeight = 600
+        if (cell && cell.i) style.fontStyle = 'italic'
+        const numeric = cell && cell.t === 'n'
+        const align = cell && cell.al ? (cell.al === 'c' ? 'center' : 'right') : numeric ? 'right' : undefined
+        if (align) style.textAlign = align
+        const text = cell ? String(cell.v == null ? '' : cell.v) : ''
+        cells.push(
+          h(
+            'td',
+            {
+              key: col,
+              className: 'dide-sheet-cell' + (numeric ? ' dide-sheet-num' : '') + (cell && cell.t === 'e' ? ' dide-sheet-err' : ''),
+              style: Object.keys(style).length ? style : undefined,
+              colSpan: cell && cell.cs ? cell.cs : undefined,
+              rowSpan: cell && cell.rs ? cell.rs : undefined,
+              // Cells are clipped to their column width; the tooltip is how the
+              // rest of a long value stays reachable.
+              title: text.length > 12 ? text : undefined,
+            },
+            text,
+          ),
+        )
+      }
+      return h(
+        'tr',
+        { className: 'dide-sheet-row' },
+        h('th', { className: 'dide-sheet-rowhead', scope: 'row' }, String(props.rowIndex + 1)),
+        cells,
+      )
+    }
+    const SheetRow = React.memo(SheetRowInner)
+    const SheetHeader = React.memo(function SheetHeader(props) {
+      return h(
+        'tr',
+        null,
+        h('th', { className: 'dide-sheet-corner' }, ''),
+        Array.from({ length: props.cols }, (_, index) =>
+          h('th', { key: index, className: 'dide-sheet-colhead' }, columnName(index)),
+        ),
+      )
+    })
+
     // One grid for both readers: .xlsx arrives as a cell model, CSV is parsed in
     // the renderer into the same shape. Rows are virtualised - a 2000-row sheet
     // is 48k pixels of table and only the visible window is mounted.
@@ -118,44 +174,8 @@
       }
       for (let row = win.start; row < win.end; row += 1) {
         const line = rows[row] || []
-        const cells = []
-        for (let col = 0; col < cols; col += 1) {
-          const cell = sheetCell(line[col])
-          // A covered cell of a merged range is dropped, not drawn empty: the
-          // span on the anchor already occupies this slot.
-          if (cell && cell.h) continue
-          const style = {}
-          if (cell && cell.bg) style.background = '#' + cell.bg
-          if (cell && cell.b) style.fontWeight = 600
-          if (cell && cell.i) style.fontStyle = 'italic'
-          const numeric = cell && cell.t === 'n'
-          const align = cell && cell.al ? (cell.al === 'c' ? 'center' : 'right') : numeric ? 'right' : undefined
-          if (align) style.textAlign = align
-          const text = cell ? String(cell.v == null ? '' : cell.v) : ''
-          cells.push(
-            h(
-              'td',
-              {
-                key: col,
-                className: 'dide-sheet-cell' + (numeric ? ' dide-sheet-num' : '') + (cell && cell.t === 'e' ? ' dide-sheet-err' : ''),
-                style: Object.keys(style).length ? style : undefined,
-                colSpan: cell && cell.cs ? cell.cs : undefined,
-                rowSpan: cell && cell.rs ? cell.rs : undefined,
-                // Cells are clipped to their column width; the tooltip is how the
-                // rest of a long value stays reachable.
-                title: text.length > 12 ? text : undefined,
-              },
-              text,
-            ),
-          )
-        }
         rowNodes.push(
-          h(
-            'tr',
-            { key: row, className: 'dide-sheet-row' },
-            h('th', { className: 'dide-sheet-rowhead', scope: 'row' }, String(row + 1)),
-            cells,
-          ),
+          h(SheetRow, { key: row, rowIndex: row, line: line, cols: cols }),
         )
       }
       if (win.end < rows.length) {
@@ -186,14 +206,7 @@
           h(
             'thead',
             null,
-            h(
-              'tr',
-              null,
-              h('th', { className: 'dide-sheet-corner' }, ''),
-              Array.from({ length: cols }, (_, index) =>
-                h('th', { key: index, className: 'dide-sheet-colhead' }, columnName(index)),
-              ),
-            ),
+            h(SheetHeader, { cols: cols }),
           ),
           h('tbody', null, rowNodes),
         ),

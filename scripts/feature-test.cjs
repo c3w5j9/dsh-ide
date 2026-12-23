@@ -3,6 +3,7 @@
 // No browser is needed: the built bundle is sliced at explicit testable markers.
 const fs = require('node:fs')
 const path = require('node:path')
+const vm = require('node:vm')
 
 const code = fs.readFileSync(path.join(__dirname, '..', 'client.js'), 'utf8')
 let passed = 0
@@ -54,6 +55,59 @@ const find = load('find-replace', {}, ['findMatches', 'replaceLiteralAt', 'repla
   check('no match leaves the text untouched', none.text === 'abc' && none.count === 0)
   const many = find.replaceAllLiteral('x'.repeat(4500), 'x', true, 'y')
   check('replace all is not capped at the 2000 find-hit display limit', many.count === 4500 && many.text === 'y'.repeat(4500), String(many.count))
+}
+
+console.log('\n--- editor eol / incremental document ---')
+const eolTools = load('editor-eol', {}, ['detectEol', 'normalizeEol', 'withEol'])
+{
+  const crlf = 'one\r\ntwo\r\n'
+  check('CRLF is detected and normalised for the textarea buffer',
+    eolTools.detectEol(crlf) === '\r\n' && eolTools.normalizeEol(crlf) === 'one\ntwo\n')
+  check('saving restores the original line ending', eolTools.withEol('one\ntwo\n', '\r\n') === crlf)
+  check('LF and lone CR files keep their own line ending',
+    eolTools.detectEol('a\nb') === '\n' && eolTools.withEol('a\nb', '\r') === 'a\rb')
+}
+const docEdit = load('document-edit', {}, ['applyDocumentLineEdit', 'previewRowsFor'])
+{
+  const oldText = 'one\ntwo\nthree'
+  const doc = { text: oldText, rows: ['one', 'two', 'three'], starts: [0, 4, 8], plainMode: false, longest: 5, lineCount: 3 }
+  const nextText = 'one\ntwo!\nthree'
+  const edited = docEdit.applyDocumentLineEdit(doc, oldText, nextText, 6)
+  check('single-line edit updates only its row and shifts later starts',
+    edited && edited.rows[1] === 'two!' && edited.rows[0] === 'one' && edited.starts[2] === 9 && edited.longest === 5,
+    JSON.stringify(edited && { rows: edited.rows, starts: edited.starts }))
+  const stale = docEdit.applyDocumentLineEdit(doc, oldText, nextText, 14)
+  check('a stale caret on a later unchanged line falls back to a full rebuild', stale === null)
+  const sameLengthText = 'one\ntwo!\nthree'.replace('two!', 'TWO')
+  const sameLength = docEdit.applyDocumentLineEdit(doc, oldText, sameLengthText, 6)
+  check('same-length replacement reuses the line-start table',
+    sameLength && sameLength.starts === doc.starts && sameLength.rows[1] === 'TWO')
+  const trusted = docEdit.applyDocumentLineEdit(doc, oldText, nextText, 8, { start: 7, end: 7 })
+  check('a beforeinput selection inside one line takes the trusted incremental path',
+    trusted && trusted.rows[1] === 'two!' && trusted.starts[2] === 9)
+  const crossLine = docEdit.applyDocumentLineEdit(
+    doc,
+    oldText,
+    'one\ntwo!\nthree',
+    0,
+    { start: 3, end: 5 },
+  )
+  check('a range spanning lines falls back instead of corrupting rows', crossLine === null)
+
+  const lines = new Array(20005).fill('x')
+  const bigText = lines.join('\n')
+  const starts = [0]
+  for (let i = 0; i < bigText.length; i += 1) if (bigText.charCodeAt(i) === 10) starts.push(i + 1)
+  const plain = { text: bigText, rows: [], starts, plainMode: true, longest: 1, lineCount: starts.length }
+  const at = starts[10000] + 1
+  const revised = bigText.slice(0, at) + 'y' + bigText.slice(at)
+  const plainEdit = docEdit.applyDocumentLineEdit(plain, bigText, revised, at + 1)
+  check('plainMode takes the incremental path without splitting the document',
+    plainEdit && plainEdit.plainMode && plainEdit.rows.length === 0 && plainEdit.starts[10001] === starts[10001] + 1 && plainEdit.lineCount === starts.length,
+    JSON.stringify(plainEdit && { plainMode: plainEdit.plainMode, rows: plainEdit.rows.length, next: plainEdit.starts[10001], want: starts[10001] + 1 }))
+  const preview = docEdit.previewRowsFor(plain, true, [], 4000)
+  check('plainMode preview slices only the first 4000 rows from line starts',
+    preview.length === 4000 && preview[0] === 'x' && preview[3999] === 'x', String(preview.length))
 }
 
 console.log('\n--- go-to-line / terminal location helpers ---')
@@ -246,6 +300,10 @@ const drafts = load(
   check('writeDraft stores a dirty buffer', drafts.writeDraft(a, root) === true)
   const back = drafts.readDraft(root, a.path)
   check('readDraft returns text, base version and timestamp', back && back.text === 'edited a' && back.version === 'v1' && typeof back.at === 'number', JSON.stringify(back))
+  const crlfTab = tab('win.ts', 'edited win', 'disk win', { eol: '\r\n' })
+  drafts.writeDraft(crlfTab, root)
+  check('a draft remembers the original line ending for restore', drafts.readDraft(root, crlfTab.path).eol === '\r\n')
+  drafts.discardTabDrafts([crlfTab], root)
   check('a draft is scoped to its workspace', drafts.readDraft('D:\\other', a.path) === null)
   check('discardTabDrafts removes a confirmed-discard buffer', (drafts.discardTabDrafts([a], root), drafts.readDraft(root, a.path) === null))
   drafts.writeDraft(a, root)
@@ -485,7 +543,9 @@ const lang = load('language', {}, [
   'hlImportBindings',
   'hlImportCandidateFiles',
   'hlDefinitionNamed',
+  'hlDefaultExportDefinition',
   'hlRowHtml',
+  'modelDefinitions',
 ])
 function modelText(model) {
   return model.lines.map((parts) => parts.map((p) => (typeof p === 'string' ? p : p.text)).join('')).join('\n')
@@ -933,6 +993,44 @@ function jump(model, source, needle, from) {
   const def = lang.hlDefinitionNamed(target, 'helper', 'function')
   check('named definition lookup returns a cross-file target position', def && def.line === 1 && def.col === 17 && def.kind === 'function', JSON.stringify(def))
   check('named definition lookup returns null for a missing export', lang.hlDefinitionNamed(target, 'absent', null) === null)
+  const defaultSource = 'export default function Widget() {\n  return 1\n}\n'
+  const defaultModel = lang.highlightModelFor(defaultSource, 'js')
+  const defaultDef = lang.hlDefaultExportDefinition(defaultSource, defaultModel, 'function')
+  check('default export resolves to its named function declaration', defaultDef && defaultDef.name === 'Widget' && defaultDef.line === 1, JSON.stringify(defaultDef))
+  const reexportSource = 'function helper() { return 2 }\nexport { helper as default }\n'
+  const reexportModel = lang.highlightModelFor(reexportSource, 'js')
+  const reexportDef = lang.hlDefaultExportDefinition(reexportSource, reexportModel, 'function')
+  check('export { name as default } resolves through the named declaration', reexportDef && reexportDef.name === 'helper', JSON.stringify(reexportDef))
+  {
+    // Exercise the generated worker bundle in-process: post a request, hydrate
+    // its structured-clone shape, and verify the result matches the main builder.
+    const workerSource = fs.readFileSync(path.join(__dirname, '..', 'language-worker.js'), 'utf8')
+    const sandbox = { self: { postMessage(message) { sandbox.received = message } } }
+    vm.runInNewContext(workerSource, sandbox)
+    const source = 'class Box {\n  read(value) { return value + 1 }\n}\nconst box = new Box()\nbox.read(2)\n'
+    sandbox.self.onmessage({ data: { id: 41, text: source, lang: 'js' } })
+    const hydrate = load('language-worker', {}, ['hydrateLanguageModel'])
+    const viaWorker = sandbox.received && sandbox.received.ok
+      ? hydrate.hydrateLanguageModel(sandbox.received.model, source)
+      : null
+    const viaMain = lang.highlightModelFor(source, 'js')
+    check('generated language worker returns a hydratable model identical to the main builder',
+      viaWorker && sandbox.received.id === 41 && viaWorker.lineHtml.length === viaMain.lines.length &&
+        !('idents' in sandbox.received.model) && !('lines' in sandbox.received.model) &&
+        viaWorker.lineHtml.every((html, index) => html === lang.hlRowHtml(viaMain.lines[index])) &&
+        lang.modelDefinitions(viaWorker).length === viaMain.definitions.length &&
+        lang.hlTokenAt(viaWorker, source.indexOf('read(2)')).text === 'read' &&
+        jump(viaWorker, source, 'read(2)').line === 2,
+      JSON.stringify({ received: Boolean(viaWorker), defs: viaWorker && lang.modelDefinitions(viaWorker).length }))
+    sandbox.self.onmessage({ data: { id: 42, text: '$count = 1\nWrite-Host $count\n', lang: 'powershell' } })
+    const psModel = sandbox.received && sandbox.received.ok
+      ? hydrate.hydrateLanguageModel(sandbox.received.model, '$count = 1\nWrite-Host $count\n')
+      : null
+    check('compact worker tokens keep language-specific symbol names (PowerShell $count)',
+      psModel &&
+        (lang.findDefinitionAt(psModel, '$count = 1\nWrite-Host $count\n'.lastIndexOf('$count')) || {}).line === 1,
+      JSON.stringify({ ok: Boolean(psModel) }))
+  }
   const imported = lang.highlightModelFor('from .utils import helper\n', 'python')
   const binding = imported.definitions.find((d) => d.text === 'helper')
   check('Python import bindings are marked as import definitions, not real local functions', binding && binding.kind === 'import', binding && binding.kind)
@@ -1195,10 +1293,11 @@ console.log('\n--- native reading surface ---')
   )
   check('whole-document tokenisation is deferred to idle and skipped during scrolling',
     /requestIdleCallback\(run, \{ timeout: 1400 \}\)/.test(code) &&
-      /delay = window\.setTimeout\(schedule, 260\)/.test(code) &&
+      /delay = window\.setTimeout\(schedule, inputActive \? 700 : 260\)/.test(code) &&
       /const quietFor = nowMs\(\) - scrollPulseRef\.current/.test(code) &&
       /if \(quietFor < EDITOR_SCROLL_QUIET_MS\)/.test(code) &&
-      /modelCacheRef\.current = \{ doc: doc, language: language, model: model \}/.test(code) &&
+      /const cachedModel = modelCacheRef\.current\.get\(doc\)/.test(code) &&
+      /modelCacheRef\.current\.set\(doc, \{ language: language, model: model \}\)/.test(code) &&
       /bumpLanguageModel\(\)/.test(code),
   )
   check('editing surface only recentres on an edge (hysteresis), keeping the prefetch handoff',
@@ -1226,8 +1325,120 @@ console.log('\n--- native reading surface ---')
       !/dide-vscroll-follow/.test(code) &&
       !/timeline-scope:--dide-scroll/.test(code) &&
       !/h\(VScroll, \{[^}]*readerRef/.test(code) &&
-      /h\(VScroll, \{ targetRef: treeRef, flag: root \|\| '' \}\)/.test(code) &&
+      /h\(VScroll, \{ targetRef: treeRef, flag: root \|\| '', version: treeVersion \}\)/.test(code) &&
       /thumb\.style\.transform = 'translateY\(' \+ top \+ 'px\)'/.test(code),
+  )
+  check('single click on a symbol jumps to its definition on the reading surface and highlights it',
+    /const onReaderClick = async \(hit\) =>/.test(code) &&
+      /await jumpToDefinitionAt\(hit\.offset, \{\s*surface: 'read',\s*quiet: true,\s*allowSelf: false,\s*isCancelled,/.test(code) &&
+      /const jumped = await jumpToDefinitionAt\(hit\.offset, \{/.test(code) &&
+      /if \(jumped \|\| seq !== readerClickSeqRef\.current\) return/.test(code) &&
+      /if \(!readerRef\.current \|\| readerStateRef\.current\.path !== path\) return/.test(code) &&
+      /beginEditAt\(hit\)/.test(code),
+  )
+  check('go-to-definition selects the definition identifier and flashes its line on both surfaces',
+    /const jumpToDefinitionAt = async \(offset, options\) =>/.test(code) &&
+      /const surface = opts\.surface === 'read' \? 'read' : 'edit'/.test(code) &&
+      /const sameToken =/.test(code) &&
+      /target\.token\.start === token\.start && target\.token\.end === token\.end/.test(code) &&
+      /if \(!allowSelf && token && sameToken\) return false/.test(code) &&
+      /requestLineReveal\(current\.path, target\.line, target\.col, target\.col \+ nameLength, surface\)/.test(code) &&
+      /requestLineReveal\(external\.path, external\.line, external\.col, external\.col \+ nameLength, surface\)/.test(code) &&
+      /const offset = lineColumnToOffset\(tab\.text, line, reveal\.col\)/.test(code) &&
+      /node\.setSelectionRange\(offset, endOffset\)/.test(code) &&
+      /setFlash\(\{\s*key: reveal\.nonce,\s*path: tab\.path,\s*top: 8 \+ \(line - 1\) \* EDITOR_LINE_H - node\.scrollTop,?\s*\}\)/.test(code) &&
+      /if \(!reveal \|\| !reveal\.path \|\| reveal\.surface === 'read'\) return/.test(code) &&
+      /if \(!reveal \|\| !reveal\.path \|\| reveal\.surface !== 'read'\) return/.test(code) &&
+      /revealReaderAt\(node, reveal\)/.test(code) &&
+      /selectReaderText\(rowEl, startCol, endCol\)/.test(code) &&
+      /const rowEl = node\.querySelector\('\.dide-read-row\[data-line="' \+ rowIndex \+ '"\]'\)/.test(code) &&
+      /setFlash\(\{ key: request\.nonce, path: tab\.path, top: 8 \+ rowIndex \* READER_ROW_H - node\.scrollTop \}\)/.test(code),
+  )
+  check('reveal request carries the end column and target surface; flash band is styled and fades',
+    /const revealStore = createStore\(\{ path: null, line: 1, col: 1, endCol: null, surface: 'edit', nonce: 0 \}\)/.test(code) &&
+      /function requestLineReveal\(path, line, col, endCol, surface\)/.test(code) &&
+      /endCol: Number\.isFinite\(end\) && end > startCol \? end : null/.test(code) &&
+      /surface: surface === 'read' \? 'read' : 'edit'/.test(code) &&
+      /function selectReaderText\(rowEl, start, end\)/.test(code) &&
+      /document\.createTreeWalker\(rowEl, NodeFilter\.SHOW_TEXT\)/.test(code) &&
+      /selection\.addRange\(range\)/.test(code) &&
+      /\.dide-code\{[^}]*position:relative/.test(code) &&
+      /\.dide-reveal-flash\{[^}]*height:20px;pointer-events:none/.test(code) &&
+      /@keyframes dide-reveal-flash\{0%\{opacity:1\}65%\{opacity:1\}100%\{opacity:0\}\}/.test(code) &&
+      /className: 'dide-reveal-flash'/.test(code),
+  )
+}
+
+console.log('\n--- virtual tree window ---')
+const treeWin = load('tree-window', {}, ['flattenTreeEntries', 'treeWindowFor', 'TREE_ROW_H'])
+{
+  const root = 'C:\\repo'
+  const entries = {
+    [root]: [
+      { name: 'a', path: root + '\\a', dir: true },
+      { name: 'b', path: root + '\\b', dir: false },
+    ],
+    [root + '\\a']: [
+      { name: 'c', path: root + '\\a\\c', dir: false },
+      { name: 'd', path: root + '\\a\\d', dir: true },
+    ],
+    [root + '\\a\\d']: [{ name: 'e', path: root + '\\a\\d\\e', dir: false }],
+  }
+  const flat = treeWin.flattenTreeEntries(root, entries, {
+    [root]: true,
+    [root + '\\a']: true,
+    [root + '\\a\\d']: false,
+  })
+  check('tree flattening includes only expanded descendants with the right depth',
+    flat.map((row) => row.entry.name + '@' + row.depth).join(',') === 'a@0,c@1,d@1,b@0',
+    flat.map((row) => row.entry.name + '@' + row.depth).join(','))
+  const cyclic = { [root]: [{ name: 'loop', path: root, dir: true }] }
+  check('tree flattening tolerates a self-referential expanded entry',
+    treeWin.flattenTreeEntries(root, cyclic, { [root]: true }).length === 1)
+  const win = treeWin.treeWindowFor(2 + 500 * treeWin.TREE_ROW_H, 600, 5000)
+  check('tree window mounts a bounded band around the visible rows',
+    win.start > 450 && win.start < 500 && win.end > 520 && win.end < 560 && win.end - win.start < 80,
+    JSON.stringify(win))
+  check('empty trees produce an empty window', treeWin.treeWindowFor(0, 600, 0).start === 0 && treeWin.treeWindowFor(0, 600, 0).end === 0)
+}
+
+console.log('\n--- regression hardening ---')
+{
+  check('background reload rechecks dirty state and version after the disk read',
+    /async function reloadTab\(path, expectedVersion\)/.test(code) &&
+      /live\.version !== expectedVersion \|\| isDirty\(live\)/.test(code) &&
+      /reloadTab\(activePath, changed\[0\]\.version\)/.test(code),
+  )
+  check('file watcher cleanup aborts the in-flight request and invalidates the run',
+    /function stopFileWatch\(\)/.test(code) &&
+      /ctx\.effect\(\(\) => \(\) => stopFileWatch\(\)\)/.test(code) &&
+      /watchRun \+= 1/.test(code),
+  )
+  check('openIde and workspace switches reject stale async results',
+    /let openRequest = 0/.test(code) &&
+      /const stillCurrent = \(\) => token === openRequest && uiStore\.get\(\)\.open/.test(code) &&
+      /openRequest \+= 1/.test(code) &&
+      /if \(token !== workspaceSwitchToken\) return/.test(code),
+  )
+  check('reading-surface typing is blocked on read-only and truncated tabs',
+    /if \(!isWritable\(tab\)\) return/.test(code),
+  )
+  check('terminal polling pauses while hidden/closed and drag commits height once',
+    /if \(!state\.open \|\| state\.activeId !== session\.id\) return -1/.test(code) &&
+      /if \(termRef\.current\) termRef\.current\.style\.height = next \+ 'px'/.test(code) &&
+      /addEventListener\('pointercancel', up\)/.test(code),
+  )
+  check('language worker client handles replies, load errors and fallback',
+    /function requestHighlightModel\(text, lang\)/.test(code) &&
+      /new Worker\(LANGUAGE_WORKER_URL\)/.test(code) &&
+      /hydrateLanguageModel\(message\.model, item\.text\)/.test(code) &&
+      /if \(!worker\) return Promise\.resolve\(highlightModelFor\(text, lang\)\)/.test(code) &&
+      /languageModelInflight && languageModelInflight\.text === text && languageModelInflight\.lang === lang/.test(code),
+  )
+  check('reading text can be selected by dragging without losing click navigation',
+    /const onReaderMouseUp = \(event\) =>/.test(code) &&
+      /if \(moved \|\| \(hasSelection && !press\.jump\)\) return/.test(code) &&
+      /onMouseUp: onReaderMouseUp/.test(code),
   )
 }
 

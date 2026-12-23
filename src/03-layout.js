@@ -8,6 +8,20 @@
     // workspace, which tabs, which folders were open, where each scroller sat.
     const STATE_KEY = 'dsh-ide:state'
     const editorScroll = new Map()
+    // Reuse the stored entry: scroll handlers run every frame and allocating a
+    // fresh {top,left} object for each event was pure GC churn.
+    function rememberEditorScroll(path, top, left) {
+      if (!path) return
+      const saved = editorScroll.get(path)
+      if (saved) {
+        if (saved.top !== top || saved.left !== left) {
+          saved.top = top
+          saved.left = left
+        }
+        return
+      }
+      editorScroll.set(path, { top: top, left: left })
+    }
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
     const MIN_LEFT = 180
@@ -59,6 +73,49 @@
         return window.requestIdleCallback(() => task(), { timeout: timeout || 300 })
       }
       return window.setTimeout(task, 32)
+    }
+
+    // Install one plugin stylesheet through the optional styles service, or own
+    // a single <style> tag and return its disposer. Shared by the editor and
+    // terminal sheets so their lifecycle rules cannot drift apart.
+    function installStyle(ctx, css, id) {
+      let styles = null
+      try {
+        styles = ctx && typeof ctx.get === 'function' ? ctx.get('styles') : null
+      } catch {
+        styles = null
+      }
+      if (styles && typeof styles.insert === 'function') {
+        try {
+          const handle = styles.insert(css)
+          if (handle && typeof handle.remove === 'function') {
+            return () => {
+              try {
+                handle.remove()
+              } catch {
+                /* already gone */
+              }
+            }
+          }
+          if (typeof handle === 'function') return handle
+          return null
+        } catch {
+          /* fall through to a plain style tag */
+        }
+      }
+      if (document.getElementById(id)) return null
+      const tag = document.createElement('style')
+      tag.id = id
+      tag.textContent = css
+      document.head.appendChild(tag)
+      return () => {
+        try {
+          if (tag.parentNode) tag.parentNode.removeChild(tag)
+          else if (typeof tag.remove === 'function') tag.remove()
+        } catch {
+          /* already gone */
+        }
+      }
     }
 
     function persistLayout() {

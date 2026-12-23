@@ -1,6 +1,10 @@
 // @section 10-workspaces
-// @needs clientCtx, editorStore, pickerStore, treeStore, uiStore, wsStore
+// @needs clientCtx, editEpoch, editorStore, pickerStore, treeStore, uiStore, wsStore
     /* ------------------------------------------------------------ workspaces */
+
+    // A newer workspace/session switch supersedes every earlier one, including
+    // requests that are still awaiting browse/register.
+    let workspaceSwitchToken = 0
 
     // Sessions of one workspace, newest real session first; the client list
     // snapshot supplies titles, the workspace row supplies membership.
@@ -77,41 +81,47 @@
         return
       }
       wsStore.set({ open: false })
-      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm(t('dialog.switchWorkspace'))) return
       try {
         await get('browse', { path: item.path })
       } catch (error) {
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      // Ask after the async preflight: edits typed while it was in flight are
+      // covered, and a cancelled dialog has not cleared anything yet.
+      if (editorStore.get().tabs.some((tab) => isDirty(tab)) && !window.confirm(t('dialog.switchWorkspace'))) return
+      const token = ++workspaceSwitchToken
       discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
       setMessage(t('msg.openingWorkspace', { title: item.title }))
       await refreshTree()
+      if (token !== workspaceSwitchToken) return
       await expandFirstLevel(item.path)
+      if (token !== workspaceSwitchToken) return
       await followWorkspace(item.id, item.title, item.path)
     }
 
     async function openSessionItem(item, session) {
       wsStore.set({ open: false })
-      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm(t('dialog.switchSession'))) return
       try {
         await get('browse', { path: item.path })
       } catch (error) {
         setMessage(t('msg.workspaceUnavailable', { path: item.path, error: error.message }))
         return
       }
+      if (editorStore.get().tabs.some((tab) => isDirty(tab)) && !window.confirm(t('dialog.switchSession'))) return
+      const token = ++workspaceSwitchToken
       discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: item.path })
       treeStore.set({ entries: {}, loading: {}, expanded: {} })
       editorStore.set({ tabs: [], active: null })
       setMessage(t('msg.openingSession', { title: session.blank ? t('msg.newSessionOf', { title: item.title }) : session.title }))
       await refreshTree()
+      if (token !== workspaceSwitchToken) return
       await expandFirstLevel(item.path)
+      if (token !== workspaceSwitchToken) return
       await followSession(session.id, session.title, item.path)
     }
 
@@ -121,8 +131,9 @@
     async function applyRoot(rawPath) {
       const path = String(rawPath || '').trim()
       if (!path) return
-      const dirty = editorStore.get().tabs.some((tab) => isDirty(tab))
-      if (dirty && !window.confirm(t('dialog.switchFolder'))) return
+      const dirtyBefore = editorStore.get().tabs.some((tab) => isDirty(tab))
+      const epochBefore = editEpoch
+      if (dirtyBefore && !window.confirm(t('dialog.switchFolder'))) return
       pickerStore.set({ busy: true })
       let registered = null
       try {
@@ -133,6 +144,14 @@
         pickerStore.set({ busy: false })
         return
       }
+      // If the user typed while registerWorkspace was in flight, the earlier
+      // acceptance no longer covers the new dirty state.
+      const dirtyNow = editorStore.get().tabs.some((tab) => isDirty(tab))
+      if (dirtyNow && (!dirtyBefore || editEpoch !== epochBefore) && !window.confirm(t('dialog.switchFolder'))) {
+        pickerStore.set({ busy: false })
+        return
+      }
+      const token = ++workspaceSwitchToken
       closePicker()
       discardTabDrafts(editorStore.get().tabs, uiStore.get().root)
       uiStore.set({ root: path })
@@ -143,7 +162,9 @@
       setMessage(t(prefixKey, { title }))
       pickerStore.set({ busy: false })
       await refreshTree()
+      if (token !== workspaceSwitchToken) return
       await expandFirstLevel(path)
+      if (token !== workspaceSwitchToken) return
       // Bring the conversation along: the app switches to a session that belongs
       // to this workspace, exactly like clicking it in the sidebar. Without this
       // the tree moved but the right pane stayed in the old workspace.
@@ -159,6 +180,7 @@
       // session: landing on a fresh blank draft is what made t('welcome.openFolder') look
       // like it dropped the conversation on the floor.
       const latest = sessionsOf(view).find((session) => !session.blank)
+      if (token !== workspaceSwitchToken) return
       if (latest) await followSession(latest.id, latest.title, path)
       else await followWorkspace(workspaceId, title, path)
     }

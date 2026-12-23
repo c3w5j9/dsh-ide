@@ -1,5 +1,5 @@
 // @section 29-apply
-// @needs DEBUG, clientCtx, editorStore, revStore, uiStore, watchTimer
+// @needs DEBUG, clientCtx, editorStore, revStore, uiStore
     /* ------------------------------------------------------------------ apply */
 
     return {
@@ -59,7 +59,7 @@
 
           // Watch open tabs for on-disk changes (agent edits) while the IDE runs.
           startFileWatch()
-          ctx.effect(() => () => window.clearInterval(watchTimer))
+          ctx.effect(() => () => stopFileWatch())
 
           // Debounced localStorage draft backup. Every edit schedules one flush;
           // saves, reverts and confirmed tab closes remove their entries.

@@ -69,18 +69,39 @@
       return rows
     }
 
-    function pruneDrafts(storage, keepKey, incomingChars) {
-      const rows = listDrafts(storage).filter((row) => row.key !== keepKey)
+    // `rows` is already parsed (once per flush). Only metadata and the raw JSON
+    // string are needed here, so pruning never re-parses every draft payload.
+    function pruneDraftRows(storage, rows, keepKey, incomingChars) {
+      const candidates = rows.filter((row) => row.key !== keepKey)
       let total = incomingChars
-      let count = rows.length + 1
-      for (const row of rows) total += row.raw.length
-      rows.sort((left, right) => (Number(left.value.at) || 0) - (Number(right.value.at) || 0))
-      for (const row of rows) {
-        if (total <= DRAFT_TOTAL_CHARS && count <= DRAFT_MAX_ITEMS) break
+      let count = candidates.length + 1
+      for (const row of candidates) total += row.raw.length
+      candidates.sort((left, right) => (Number(left.value.at) || 0) - (Number(right.value.at) || 0))
+      const survivors = []
+      for (const row of candidates) {
+        if (total <= DRAFT_TOTAL_CHARS && count <= DRAFT_MAX_ITEMS) {
+          survivors.push(row)
+          continue
+        }
         storage.removeItem(row.key)
         total -= row.raw.length
         count -= 1
       }
+      return survivors
+    }
+
+    function draftPayload(tab, root) {
+      if (tab.text.length > DRAFT_MAX_CHARS) return null
+      const value = {
+        root,
+        path: tab.path,
+        text: tab.text,
+        version: tab.version || '',
+        at: Date.now(),
+        eol: tab.eol || '\n',
+      }
+      const raw = JSON.stringify(value)
+      return raw.length > DRAFT_MAX_CHARS ? null : { payload: raw, value: value }
     }
 
     function writeDraft(tab, root) {
@@ -89,20 +110,10 @@
         removeDraft(root, tab.path)
         return true
       }
-      if (tab.text.length > DRAFT_MAX_CHARS) {
+      const built = draftPayload(tab, root)
+      if (!built) {
         // An older, shorter draft is stale now: never resurrect it as if it were
         // the latest edit, just decline this backup.
-        removeDraft(root, tab.path)
-        return false
-      }
-      const payload = JSON.stringify({
-        root,
-        path: tab.path,
-        text: tab.text,
-        version: tab.version || '',
-        at: Date.now(),
-      })
-      if (payload.length > DRAFT_MAX_CHARS) {
         removeDraft(root, tab.path)
         return false
       }
@@ -110,8 +121,9 @@
       if (!storage) return false
       const key = draftKey(root, tab.path)
       try {
-        pruneDrafts(storage, key, payload.length)
-        storage.setItem(key, payload)
+        const rows = listDrafts(storage)
+        pruneDraftRows(storage, rows, key, built.payload.length)
+        storage.setItem(key, built.payload)
         return true
       } catch {
         try {
@@ -134,18 +146,41 @@
         draftStore.set({ savedAt: 0, error: '' })
         return { saved: 0, failed: 0 }
       }
+      const storage = draftStorage()
+      // Enumerate and JSON.parse every stored draft once for the whole flush.
+      // Previously each dirty tab re-parsed every draft in localStorage.
+      let rows = storage ? listDrafts(storage) : []
       const keep = new Set()
       let saved = 0
       let failed = 0
       for (const tab of tabs) {
         if (!tab || !isDirty(tab) || !isTextTab(tab) || !isWritable(tab) || typeof tab.text !== 'string') continue
-        keep.add(draftKey(root, tab.path))
-        if (writeDraft(tab, root)) saved += 1
-        else failed += 1
+        const key = draftKey(root, tab.path)
+        keep.add(key)
+        const built = draftPayload(tab, root)
+        if (!built || !storage) {
+          removeDraft(root, tab.path)
+          rows = rows.filter((row) => row.key !== key)
+          failed += 1
+          continue
+        }
+        try {
+          rows = pruneDraftRows(storage, rows, key, built.payload.length)
+          storage.setItem(key, built.payload)
+          rows.push({ key, raw: built.payload, value: built.value })
+          saved += 1
+        } catch {
+          try {
+            storage.removeItem(key)
+          } catch {
+            /* nothing else to do */
+          }
+          rows = rows.filter((row) => row.key !== key)
+          failed += 1
+        }
       }
-      const storage = draftStorage()
       if (storage) {
-        for (const row of listDrafts(storage)) {
+        for (const row of rows) {
           if (!row.value || row.value.root !== root || keep.has(row.key)) continue
           try {
             storage.removeItem(row.key)

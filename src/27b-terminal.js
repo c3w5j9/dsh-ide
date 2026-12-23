@@ -283,10 +283,12 @@
         let inFlight = false
         let pollClosed = false
         const pollDelay = (hadData) => {
-          if (typeof document !== 'undefined' && document.hidden) return 900
+          // The Host keeps a bounded backlog, so a hidden page, closed drawer or
+          // inactive chip needs no timer at all. Showing/activating it kicks the
+          // session below and resumes immediately.
+          if (typeof document !== 'undefined' && document.hidden) return -1
           const state = termStore.get()
-          if (!state.open) return 650
-          if (state.activeId !== session.id) return 350
+          if (!state.open || state.activeId !== session.id) return -1
           if (!session.longPoll) return hadData ? 50 : 200
           return hadData ? 0 : 10
         }
@@ -341,7 +343,8 @@
             if (!stop && !session.disposed && session.ptyId && !pollClosed) {
               const immediate = session.kickPending
               session.kickPending = false
-              schedulePoll(immediate ? 0 : pollDelay(hadData))
+              const delay = pollDelay(hadData)
+              if (delay >= 0) schedulePoll(immediate ? 0 : delay)
             }
           }
         }
@@ -448,6 +451,8 @@
       const term = useStore(termStore)
       const workspaceRoot = useStore(uiStore, (s) => s.root)
       const bodyRef = React.useRef(null)
+      const termRef = React.useRef(null)
+      const dragCleanupRef = React.useRef(null)
       // id -> { session, host } - DOM nodes are created imperatively because xterm
       // owns its host element once mounted.
       const liveRef = React.useRef(new Map())
@@ -588,6 +593,7 @@
       }, [term.open])
       React.useEffect(() => () => {
         spawnTokenRef.current += 1
+        if (dragCleanupRef.current) dragCleanupRef.current()
         for (const entry of liveRef.current.values()) entry.session.dispose()
         liveRef.current.clear()
         if (bodyRef.current) bodyRef.current.textContent = ''
@@ -707,33 +713,44 @@
         const room = Math.max(TERM_MIN, window.innerHeight - 220)
         let lastY = startY
         let frame = 0
+        let finished = false
         const heightAt = (clientY) =>
           Math.round(Math.min(Math.max(startHeight - (clientY - startY), TERM_MIN), room))
         const apply = () => {
           frame = 0
           const next = heightAt(lastY)
-          if (termStore.get().height === next) return
-          termStore.set({ height: next })
+          // Like the column resizers: touch the DOM during the drag and commit
+          // the store once on release. Store updates re-render the whole drawer.
+          if (termRef.current) termRef.current.style.height = next + 'px'
         }
         const move = (moveEvent) => {
           lastY = moveEvent.clientY
           if (!frame) frame = window.requestAnimationFrame(apply)
         }
         const up = () => {
+          if (finished) return
+          finished = true
           if (frame) {
             window.cancelAnimationFrame(frame)
             frame = 0
           }
           const next = heightAt(lastY)
+          if (termRef.current) termRef.current.style.height = next + 'px'
           if (termStore.get().height !== next) termStore.set({ height: next })
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
+          window.removeEventListener('pointercancel', up)
+          window.removeEventListener('blur', up)
+          if (dragCleanupRef.current === up) dragCleanupRef.current = null
           persistTermState()
           const entry = liveRef.current.get(termStore.get().activeId)
           if (entry) entry.session.resize()
         }
+        dragCleanupRef.current = up
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
+        window.addEventListener('pointercancel', up)
+        window.addEventListener('blur', up)
       }
 
       const note = () => {
@@ -751,6 +768,7 @@
         {
           className: 'dide-term',
           'data-dide-term': '1',
+          ref: termRef,
           // Hidden rather than unmounted: the shells and their emulators stay alive
           // while the drawer is closed.
           style: { height: (Number(term.height) || TERM_DEFAULT) + 'px', display: term.open ? '' : 'none' },

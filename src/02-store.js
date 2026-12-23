@@ -80,6 +80,8 @@
       scanning: false,
       scanned: 0,
       timedOut: false,
+      truncated: false,
+      reason: '',
       mode: 'content',
       caseSensitive: false,
       regex: false,
@@ -89,7 +91,7 @@
 
     // Shared popup menu (tree rows, tabs) and the Ctrl+P palette.
     const menuStore = createStore({ open: false, x: 0, y: 0, items: [] })
-    const paletteStore = createStore({ open: false, query: '', active: 0, files: [], loading: false })
+    const paletteStore = createStore({ open: false, query: '', active: 0, files: [], loading: false, truncated: false })
 
     // Folder picker: browse the disk, then bind the IDE to the chosen directory.
     const pickerStore = createStore({ open: false, path: '', entries: [], loading: false, error: '', busy: false })
@@ -115,7 +117,7 @@
     // Ctrl+G inline prompt and the cross-component "reveal this line" request
     // used by go-to-line and clickable terminal paths.
     const gotoStore = createStore({ open: false, value: '' })
-    const revealStore = createStore({ path: null, line: 1, col: 1, nonce: 0 })
+    const revealStore = createStore({ path: null, line: 1, col: 1, endCol: null, surface: 'edit', nonce: 0 })
     // Last draft-backup outcome, summarised for the status bar.
     const draftStore = createStore({ savedAt: 0, error: '' })
     const caretStore = createStore({ line: 1, col: 1, sel: 0 })

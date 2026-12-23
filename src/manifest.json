@@ -1,176 +1,40 @@
 [
-  {
-    "name": "00-prelude",
-    "lines": 41,
-    "bytes": 1988
-  },
-  {
-    "name": "01-i18n",
-    "lines": 390,
-    "bytes": 22991
-  },
-  {
-    "name": "02-store",
-    "lines": 75,
-    "bytes": 2722
-  },
-  {
-    "name": "03-layout",
-    "lines": 116,
-    "bytes": 4337
-  },
-  {
-    "name": "04-api",
-    "lines": 53,
-    "bytes": 2341
-  },
-  {
-    "name": "05-tree",
-    "lines": 74,
-    "bytes": 2777
-  },
-  {
-    "name": "05b-drafts"
-  },
-  {
-    "name": "06-editor",
-    "lines": 387,
-    "bytes": 15277
-  },
-  {
-    "name": "06a-edit-tools"
-  },
-  {
-    "name": "06b-language"
-  },
-  {
-    "name": "07-search",
-    "lines": 67,
-    "bytes": 2462
-  },
-  {
-    "name": "08-open",
-    "lines": 115,
-    "bytes": 4799
-  },
-  {
-    "name": "09-workspace",
-    "lines": 46,
-    "bytes": 1634
-  },
-  {
-    "name": "10-workspaces",
-    "lines": 287,
-    "bytes": 12974
-  },
-  {
-    "name": "11-fileops",
-    "lines": 156,
-    "bytes": 6408
-  },
-  {
-    "name": "12-quickopen",
-    "lines": 56,
-    "bytes": 1894
-  },
-  {
-    "name": "13-watch",
-    "lines": 94,
-    "bytes": 3545
-  },
-  {
-    "name": "14-keys",
-    "lines": 46,
-    "bytes": 1664
-  },
-  {
-    "name": "15-relayout",
-    "lines": 273,
-    "bytes": 12192
-  },
-  {
-    "name": "17-boundary",
-    "lines": 33,
-    "bytes": 1096
-  },
-  {
-    "name": "18-image",
-    "lines": 212,
-    "bytes": 7969
-  },
-  {
-    "name": "18b-docview",
-    "lines": 216,
-    "bytes": 7622
-  },
-  {
-    "name": "18c-sheetview",
-    "lines": 312,
-    "bytes": 10660
-  },
-  {
-    "name": "19-chip",
-    "lines": 99,
-    "bytes": 3650
-  },
-  {
-    "name": "20-treeview",
-    "lines": 438,
-    "bytes": 15812
-  },
-  {
-    "name": "21-editorpane",
-    "lines": 946,
-    "bytes": 42378
-  },
-  {
-    "name": "22-welcome",
-    "lines": 109,
-    "bytes": 3818
-  },
-  {
-    "name": "23-minimap",
-    "lines": 255,
-    "bytes": 10576
-  },
-  {
-    "name": "24-chat",
-    "lines": 166,
-    "bytes": 7364
-  },
-  {
-    "name": "25-status",
-    "lines": 280,
-    "bytes": 10940
-  },
-  {
-    "name": "26-topbar",
-    "lines": 214,
-    "bytes": 8813
-  },
-  {
-    "name": "27-popups",
-    "lines": 377,
-    "bytes": 14616
-  },
-  {
-    "name": "27a-term-css",
-    "lines": 105,
-    "bytes": 6016
-  },
-  {
-    "name": "27b-terminal",
-    "lines": 454,
-    "bytes": 17468
-  },
-  {
-    "name": "28-css",
-    "lines": 540,
-    "bytes": 40134
-  },
-  {
-    "name": "29-apply",
-    "lines": 140,
-    "bytes": 5874
-  }
+  "00-prelude",
+  "01-i18n",
+  "02-store",
+  "03-layout",
+  "04-api",
+  "05-tree",
+  "05b-drafts",
+  "06-editor",
+  "06a-edit-tools",
+  "06b-language",
+  "06c-language-worker",
+  "07-search",
+  "08-open",
+  "09-workspace",
+  "10-workspaces",
+  "11-fileops",
+  "12-quickopen",
+  "13-watch",
+  "14-keys",
+  "15-relayout",
+  "17-boundary",
+  "18-image",
+  "18b-docview",
+  "18c-sheetview",
+  "19-chip",
+  "20-treeview",
+  "21a-editor-helpers",
+  "21-editorpane",
+  "22-welcome",
+  "23-minimap",
+  "24-chat",
+  "25-status",
+  "26-topbar",
+  "27-popups",
+  "27a-term-css",
+  "27b-terminal",
+  "28-css",
+  "29-apply"
 ]

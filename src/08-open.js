@@ -2,6 +2,11 @@
 // @needs OPEN_FLAG, STATE_KEY, editorStore, treeStore, uiStore
     /* ------------------------------------------------------------------- open */
 
+    // Incremented by every open/close request. Async continuations compare their
+    // captured token so a slow earlier `session` response cannot overwrite the
+    // root, tabs or tree of a newer open, or of an IDE the user already closed.
+    let openRequest = 0
+
     function resolveSessionId() {
       const node = document.querySelector('[data-conversation-content][data-conversation-session]')
       return node ? node.getAttribute('data-conversation-session') : null
@@ -40,7 +45,7 @@
 
     // Reopen the remembered tabs from disk (paths only), then restore their view
     // mode and the tab that was active.
-    async function restoreTabs(saved) {
+    async function restoreTabs(saved, stillCurrent) {
       const seen = new Set()
       const items = (Array.isArray(saved && saved.tabs) ? saved.tabs.slice(0, 12) : []).filter((item) => {
         if (!item || typeof item.path !== 'string' || seen.has(item.path)) return false
@@ -54,22 +59,27 @@
           : null
       const first = items.find((item) => item.path === activePath) || items[0]
       const openOne = async (item) => {
+        if (stillCurrent && !stillCurrent()) return false
         await openFile(item.path)
+        if (stillCurrent && !stillCurrent()) return false
         const tab = editorStore.get().tabs.find((entry) => entry.path === item.path)
         if (tab && (item.mode === 'preview' || item.mode === 'edit') && tab.mode !== item.mode) {
           patchTab(item.path, () => ({ mode: item.mode }))
         }
+        return true
       }
       // The active document opens alone first so the first paint is useful even
       // when there are a dozen remembered tabs. The rest follow in small batches
       // and never steal focus from the tab the user deliberately activated.
-      await openOne(first)
+      if (!(await openOne(first))) return
       if (activePath && editorStore.get().active === first.path) editorStore.set({ active: activePath })
       const rest = items.filter((item) => item !== first)
       for (let index = 0; index < rest.length; index += 3) {
+        if (stillCurrent && !stillCurrent()) return
         await Promise.all(
           rest.slice(index, index + 3).map(async (item) => {
-            await openOne(item)
+            if (!(await openOne(item))) return
+            if (stillCurrent && !stillCurrent()) return
             if (!activePath) return
             const state = editorStore.get()
             if (state.active === item.path && state.tabs.some((tab) => tab.path === activePath)) {
@@ -77,6 +87,7 @@
             }
           }),
         )
+        if (stillCurrent && !stillCurrent()) return
       }
       // Preserve the old sequential-restore outcome when there was no saved
       // active tab: the last successfully reopened one becomes active.
@@ -89,6 +100,8 @@
 
     async function openIde(sessionId) {
       const sid = sessionId || resolveSessionId() || uiStore.get().sessionId
+      const token = ++openRequest
+      const stillCurrent = () => token === openRequest && uiStore.get().open
       const previous = { sessionId: uiStore.get().sessionId, root: uiStore.get().root }
       const saved = readIdeState()
       uiStore.set({ open: true, sessionId: sid })
@@ -101,6 +114,7 @@
       }
       try {
         const info = await get('session', { sessionId: sid || '' })
+        if (!stillCurrent()) return
         // `resolved: false` means the Host fell back to its own process.cwd():
         // that directory is not a workspace, so every later request would answer
         // 403 outside workspace and the IDE would open empty. Prefer what we had,
@@ -133,11 +147,16 @@
           }, 600)
         } else {
           await refreshTree(restore ? restore.expanded : null)
+          if (!stillCurrent()) return
         }
         if (restore) {
-          if (!editorStore.get().tabs.length) await restoreTabs(restore)
+          if (!editorStore.get().tabs.length) {
+            await restoreTabs(restore, () => stillCurrent() && uiStore.get().root === root)
+            if (!stillCurrent()) return
+          }
           if (typeof restore.treeScroll === 'number' && restore.treeScroll > 0) {
             window.setTimeout(() => {
+              if (!stillCurrent()) return
               const node = document.querySelector('.dide-tree')
               if (node) node.scrollTop = restore.treeScroll
             }, 160)
@@ -154,7 +173,7 @@
         // a reload lands on the same workspace even after a switch.
         saveIdeState()
       } catch (error) {
-        setMessage(t('msg.rootFailed', { error: error.message }))
+        if (stillCurrent()) setMessage(t('msg.rootFailed', { error: error.message }))
       }
     }
 
@@ -165,6 +184,7 @@
     function closeIde(skipConfirm) {
       const dirty = editorStore.get().tabs.filter((tab) => isDirty(tab))
       if (!skipConfirm && dirty.length && !window.confirm(t('dialog.exitDirty', { count: dirty.length }))) return false
+      openRequest += 1
       saveIdeState()
       uiStore.set({ open: false })
       try {
