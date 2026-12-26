@@ -23,37 +23,21 @@
     // (the tree root, the status message, the search overlay flag) pass a
     // selector so unrelated writes - especially a divider drag updating left /
     // right on every frame - do not re-render their whole subtree.
-    // Snapshot tracking must never be refreshed silently: the store can change
-    // after this render returned but before React runs the effect that
-    // subscribes. Updating the snapshot there without a forced render left a
-    // pane showing the previous value forever (the first-open empty tree was
-    // exactly this: root was null when FilePane rendered, arrived before the
-    // effect, and the pane never heard about it).
+    //
+    // Subscribe through useSyncExternalStore, not useEffect. Panels are mounted
+    // in staged frames now; with the old render -> useEffect gap a store write
+    // landing between those two phases was missed. That left the file pane
+    // showing the previous workspace while the top bar already showed the new
+    // root (and the stale tree then requested folders outside the new scope).
     function useStore(store, select) {
-      const [, force] = React.useReducer((x) => x + 1, 0)
       const selectRef = React.useRef(select)
       selectRef.current = select
-      const read = () => {
+      const subscribe = React.useCallback((onChange) => store.subscribe(onChange), [store])
+      const getSnapshot = React.useCallback(() => {
         const pick = selectRef.current
         return pick ? pick(store.get()) : store.get()
-      }
-      const value = read()
-      // What this render actually painted. A store write that lands between
-      // render and subscription is caught by the effect's first sync().
-      const renderedRef = React.useRef(value)
-      renderedRef.current = value
-      React.useEffect(() => {
-        const sync = () => {
-          const next = read()
-          if (Object.is(next, renderedRef.current)) return
-          renderedRef.current = next
-          force()
-        }
-        const unsubscribe = store.subscribe(sync)
-        sync()
-        return unsubscribe
       }, [store])
-      return value
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
     }
     // <<< testable:store-hook
 

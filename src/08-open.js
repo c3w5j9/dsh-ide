@@ -1,5 +1,5 @@
 // @section 08-open
-// @needs OPEN_FLAG, STATE_KEY, editorStore, treeStore, uiStore
+// @needs OPEN_FLAG, STATE_KEY, TREE_STATE_VERSION, editorStore, treeStore, uiStore
     /* ------------------------------------------------------------------- open */
 
     // Incremented by every open/close request. Async continuations compare their
@@ -32,10 +32,12 @@
           JSON.stringify({
             sessionId: uiStore.get().sessionId,
             root: uiStore.get().root,
+            treeVersion: TREE_STATE_VERSION,
             expanded: tree.expanded,
             treeScroll: treeNode ? treeNode.scrollTop : 0,
             active: editor.active,
             tabs: editor.tabs.map((tab) => ({ path: tab.path, mode: tab.mode })),
+            scroll: snapshotScrollMemory(),
           }),
         )
       } catch {
@@ -104,7 +106,14 @@
       const stillCurrent = () => token === openRequest && uiStore.get().open
       const previous = { sessionId: uiStore.get().sessionId, root: uiStore.get().root }
       const saved = readIdeState()
-      uiStore.set({ open: true, sessionId: sid })
+      // Positions live in module maps while the page is open; rehydrating from
+      // the session snapshot makes them survive a full reload as well.
+      if (saved) restoreScrollMemory(saved.scroll)
+      // When the target session differs, do not paint the previous session's
+      // workspace while the new one is being resolved. Re-entering the same
+      // session keeps its root so the cached tree can appear immediately.
+      if (previous.sessionId !== sid && previous.root) uiStore.set({ open: true, sessionId: sid, root: null })
+      else uiStore.set({ open: true, sessionId: sid })
       // The renderer reloads itself when the bundle changes; remembering the
       // switch means a reload lands back in IDE mode instead of dropping out.
       try {
@@ -146,7 +155,9 @@
             void refreshTree(treeStore.get().expanded, { silent: true })
           }, 600)
         } else {
-          await refreshTree(restore ? restore.expanded : null)
+          // Never inherit expanded directory paths from a previous root: they
+          // would be requested under the new scope and fail as outside workspace.
+          await refreshTree(restore ? restoredExpandedState(restore) : {})
           if (!stillCurrent()) return
         }
         if (restore) {
@@ -161,13 +172,6 @@
               if (node) node.scrollTop = restore.treeScroll
             }, 160)
           }
-        } else if (!cachedTree) {
-          // Root rows are enough for the first painted frame; expanding up to 12
-          // child folders is background work, not part of the click's critical path.
-          scheduleIdleTask(() => {
-            if (!uiStore.get().open || uiStore.get().root !== root) return
-            void expandFirstLevel(root)
-          }, 300)
         }
         // Keep the stored snapshot in step with what is on screen right now, so
         // a reload lands on the same workspace even after a switch.

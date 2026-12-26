@@ -10,6 +10,7 @@
 import { createReadStream, promises as fsp } from 'node:fs'
 import * as nodePath from 'node:path'
 import { tmpdir } from 'node:os'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { decodeText } from './search-worker.js'
@@ -32,6 +33,44 @@ const MIME_BY_EXT = {
   '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf',
 }
+// HTML preview resources are served under /dsh-ide/preview/<signed-root>/...
+// so relative URLs in the document resolve against its workspace path. HTML is
+// deliberately absent from MIME_BY_EXT above: `/raw` must never become a
+// same-origin scriptable document.
+const PREVIEW_MIME_BY_EXT = {
+  ...MIME_BY_EXT,
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.xhtml': 'application/xhtml+xml; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.avif': 'image/avif',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+}
+const PREVIEW_DOCUMENT_EXTS = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml'])
+// Preview frames are opaque-origin sandboxes: scripts may draw the page, but
+// they cannot reach the DSH origin, its storage, or the Host file API.
+const PREVIEW_CSP = 'sandbox allow-scripts allow-forms allow-modals allow-popups'
+const PREVIEW_SECRET = randomBytes(32)
 const MAX_RAW_BYTES = 24 * 1024 * 1024
 // A .docx/.xlsx is a ZIP of XML parts parsed on office-worker.js. The archive
 // size is checked here before reading; the per-part inflated caps live in the
@@ -527,6 +566,61 @@ async function guardPath(ctx, input, rawPath, options) {
   const target = await canonicalTarget(rawPath, options)
   if (!within(scope.root, target)) throw new HttpError(403, 'outside workspace')
   return { root: scope.root, path: target }
+}
+
+/* ------------------------------------------------------------ html preview */
+
+// The preview route cannot carry the usual query-string scope: a relative
+// stylesheet or script drops the parent URL's query. The workspace root is
+// therefore signed into a path capability. The secret is per Host process, so
+// an external page cannot fabricate a token; every request still revalidates
+// the root against the workspace registries and confines the real target.
+function previewTokenFor(root) {
+  const payload = Buffer.from(JSON.stringify({ root }), 'utf8').toString('base64url')
+  const signature = createHmac('sha256', PREVIEW_SECRET).update(payload).digest('base64url')
+  return `${payload}.${signature}`
+}
+
+function previewTokenRoot(token) {
+  const raw = text(token)
+  const dot = raw.indexOf('.')
+  if (dot <= 0 || dot !== raw.lastIndexOf('.')) return null
+  const payload = raw.slice(0, dot)
+  const signature = raw.slice(dot + 1)
+  if (!payload || !signature) return null
+  const expected = createHmac('sha256', PREVIEW_SECRET).update(payload).digest()
+  let given
+  try {
+    given = Buffer.from(signature, 'base64url')
+  } catch {
+    return null
+  }
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+    return data && typeof data.root === 'string' && data.root ? data.root : null
+  } catch {
+    return null
+  }
+}
+
+function previewBaseFor(root, file) {
+  const rel = nodePath.relative(root, file)
+  const dir = nodePath.dirname(rel)
+  const parts =
+    dir === '.'
+      ? []
+      : dir
+          .split(nodePath.sep)
+          .filter(Boolean)
+          .map((part) => encodeURIComponent(part))
+  return `/dsh-ide/preview/${previewTokenFor(root)}/${parts.length ? parts.join('/') + '/' : ''}`
+}
+
+function sendFailure(res, error) {
+  const status = error instanceof HttpError ? error.status : 400
+  const message = error instanceof Error ? error.message : String(error)
+  send(res, status, { ok: false, error: message, ...((error && error.extra) || {}) })
 }
 
 /* -------------------------------------------------------------------- read */
@@ -1427,12 +1521,82 @@ function runOfficeWorker(kind, bytes) {
   })
 }
 
-async function handle(ctx, req, res) {  if (fenced(req)) {
+// Serves the document's linked resources (CSS, JS, images, fonts, JSON, ...)
+// from the workspace with the same relative layout as the real folder. Paths
+// are readable only, require the signed root capability and cannot escape the
+// resolved workspace (including through junctions). CORS is intentionally open
+// for these read-only responses: the sandboxed frame has an opaque origin, so
+// module scripts and fetch() need `Access-Control-Allow-Origin: *` to load its
+// own sibling assets.
+async function servePreview(ctx, req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'GET only')
+  const prefix = '/dsh-ide/preview/'
+  if (!url.pathname.startsWith(prefix)) throw new HttpError(404, 'not found')
+  const rest = url.pathname.slice(prefix.length)
+  const slash = rest.indexOf('/')
+  if (slash <= 0) throw new HttpError(404, 'not found')
+  const rootClaim = previewTokenRoot(rest.slice(0, slash))
+  if (!rootClaim) throw new HttpError(403, 'invalid preview token')
+  const scope = await resolveScope(ctx, { root: rootClaim })
+  const encoded = rest.slice(slash + 1).split('/')
+  if (!encoded.length || encoded.some((part) => !part)) throw new HttpError(404, 'not found')
+  const parts = []
+  for (const raw of encoded) {
+    let part
+    try {
+      part = decodeURIComponent(raw)
+    } catch {
+      throw new HttpError(400, 'invalid path')
+    }
+    if (!part || part === '.' || part === '..' || part.includes('/') || part.includes('\\') || part.includes('\0')) {
+      throw new HttpError(403, 'outside workspace')
+    }
+    parts.push(part)
+  }
+  const target = await canonicalTarget(nodePath.resolve(scope.root, ...parts))
+  if (!within(scope.root, target)) throw new HttpError(403, 'outside workspace')
+  const stat = await fsp.stat(target).catch(() => null)
+  if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
+  if (stat.size > MAX_RAW_BYTES) throw new HttpError(400, 'file too large')
+  const ext = nodePath.extname(target).toLowerCase()
+  const headers = {
+    'content-type': PREVIEW_MIME_BY_EXT[ext] || 'application/octet-stream',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    'cross-origin-resource-policy': 'cross-origin',
+  }
+  if (PREVIEW_DOCUMENT_EXTS.has(ext)) headers['content-security-policy'] = PREVIEW_CSP
+  const bytes = await fsp.readFile(target)
+  headers['content-length'] = String(bytes.length)
+  res.writeHead(200, headers)
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+  res.end(bytes)
+}
+
+async function handle(ctx, req, res) {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+  // The preview frame is sandboxed to an opaque origin, so its requests carry
+  // `Origin: null` / cross-site fetch metadata. The signed root token is the
+  // capability here; resolve it before the same-origin fence used by the file
+  // API (which would otherwise reject every stylesheet the frame loads).
+  if (url.pathname === '/dsh-ide/preview' || url.pathname.startsWith('/dsh-ide/preview/')) {
+    try {
+      await servePreview(ctx, req, res, url)
+    } catch (error) {
+      sendFailure(res, error)
+    }
+    return
+  }
+  if (fenced(req)) {
     send(res, 403, { ok: false, error: 'cross-site request rejected' })
     return
   }
 
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const op = url.pathname.replace(/^\/dsh-ide\/fs\/?/, '') || 'ping'
   const params = url.searchParams
   // Scope resolution reads plain fields (`sid` / `wsid` / `root`), so the query
@@ -1552,6 +1716,27 @@ async function handle(ctx, req, res) {  if (fenced(req)) {
       const { root, path: guarded } = await guardPath(ctx, query, requirePath(params.get('path')))
       const file = await verifyReadTarget(root, guarded)
       send(res, 200, { ok: true, ...(await readFile(file)) })
+      return
+    }
+
+    // Resolves the preview base (and its signed root capability) for an HTML
+    // document. The client renders the current buffer with srcDoc, so unsaved
+    // edits preview immediately; this base lets its relative CSS/JS/images load
+    // read-only from the workspace.
+    if (op === 'preview') {
+      const { path: file, root } = await guardPath(ctx, query, requirePath(params.get('path')))
+      if (!PREVIEW_MIME_BY_EXT[nodePath.extname(file).toLowerCase()]?.startsWith('text/html')) {
+        throw new HttpError(400, 'not an HTML file')
+      }
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) throw new HttpError(404, 'not found')
+      send(res, 200, {
+        ok: true,
+        path: file,
+        version: versionOf(stat),
+        size: stat.size,
+        base: previewBaseFor(root, file),
+      })
       return
     }
 
@@ -1874,6 +2059,11 @@ export function apply(ctx) {
       path: '/dsh-ide/fs',
       handler: (req, res) => handle(ctx, req, res),
     }
+    const previewRoute = {
+      kind: 'prefix',
+      path: '/dsh-ide/preview',
+      handler: (req, res) => handle(ctx, req, res),
+    }
     // Vendored xterm (MIT, see vendor/xterm/LICENSE) is served from this package
     // rather than from the app: the drawer renders its own terminal, so it needs a
     // copy of the emulator that no other plugin owns.
@@ -1909,6 +2099,7 @@ export function apply(ctx) {
     }
     try {
       disposers.push(webServer.register(route))
+      disposers.push(webServer.register(previewRoute))
       disposers.push(webServer.register(assets))
     } catch (error) {
       ctx.logger?.warn?.(

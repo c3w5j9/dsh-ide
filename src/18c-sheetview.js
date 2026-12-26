@@ -117,6 +117,7 @@
       )
       const wrapRef = React.useRef(null)
       const [win, setWin] = React.useState({ start: 0, end: 62 })
+      useRememberedScroll(wrapRef, props.memoryPath || '', props.memorySlot || 'sheet')
 
       const measure = () => {
         const node = wrapRef.current
@@ -216,11 +217,15 @@
     function SheetView(props) {
       const tab = props.tab
       const sheets = tab.sheets || []
-      const [active, setActive] = React.useState(0)
-      React.useEffect(() => {
-        setActive(0)
-      }, [tab.path])
+      const [active, setActive] = React.useState(() => {
+        const saved = recallView(tab.path, 'sheetActive')
+        const index = Number(saved && saved.index)
+        return Number.isInteger(index) && index >= 0 ? index : 0
+      })
       const index = Math.min(Math.max(active, 0), Math.max(0, sheets.length - 1))
+      React.useEffect(() => {
+        rememberView(tab.path, 'sheetActive', { index: index })
+      }, [tab.path, index])
       const sheet = sheets[index]
       if (!sheet) {
         return h(
@@ -255,6 +260,8 @@
         h(SpreadsheetGrid, {
           sheet: sheet,
           subtitle: `${sheet.name} · ${(sheet.rows || []).length} × ${sheet.cols || 0}`,
+          memoryPath: tab.path,
+          memorySlot: 'sheet:' + index,
         }),
         tab.truncated ? h('div', { className: 'dide-sheet-note' }, t('sheet.truncated')) : null,
       )
@@ -319,6 +326,8 @@
         h(SpreadsheetGrid, {
           sheet: sheet,
           subtitle: `${rows.length} × ${model.cols}`,
+          memoryPath: tab.path,
+          memorySlot: 'csv',
         }),
       )
     }

@@ -22,11 +22,114 @@
       }
       editorScroll.set(path, { top: top, left: left })
     }
+    // Per-file view positions for everything that is not the source textarea:
+    // plain/Markdown/HTML previews, CSV/XLSX sheets, DOCX and image zoom/pan.
+    // Path -> { [slot]: { top, left, ... } }; the path key lets rename re-map it.
+    const viewMemory = new Map()
+    const SCROLL_MEMORY_LIMIT = 200
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
     const MIN_LEFT = 180
     const MIN_RIGHT = 320
     const MIN_MID = 320
+
+    // >>> testable:scroll-store
+    function cloneMemoryValue(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+      const clean = {}
+      for (const key of ['top', 'left', 'zoom', 'x', 'y', 'index']) {
+        const number = value[key]
+        if (typeof number !== 'number' || !Number.isFinite(number)) continue
+        clean[key] = Math.max(-1e8, Math.min(1e8, number))
+      }
+      return Object.keys(clean).length ? clean : null
+    }
+
+    function rememberView(path, slot, value) {
+      if (typeof path !== 'string' || !path || path.length > 4096) return
+      if (typeof slot !== 'string' || !slot || slot.length > 80) return
+      const clean = cloneMemoryValue(value)
+      if (!clean) return
+      const entry = viewMemory.get(path) || {}
+      entry[slot] = clean
+      // Re-insert so the oldest untouched path is evicted first.
+      viewMemory.delete(path)
+      viewMemory.set(path, entry)
+      while (viewMemory.size > SCROLL_MEMORY_LIMIT) viewMemory.delete(viewMemory.keys().next().value)
+    }
+
+    function recallView(path, slot) {
+      if (typeof path !== 'string' || !path || typeof slot !== 'string' || !slot) return null
+      const entry = viewMemory.get(path)
+      return entry ? cloneMemoryValue(entry[slot]) : null
+    }
+
+    function snapshotScrollMemory() {
+      const editor = []
+      for (const [path, value] of [...editorScroll.entries()].slice(-SCROLL_MEMORY_LIMIT)) {
+        const clean = cloneMemoryValue(value)
+        if (clean) editor.push([path, clean])
+      }
+      const views = []
+      for (const [path, slots] of [...viewMemory.entries()].slice(-SCROLL_MEMORY_LIMIT)) {
+        if (!slots || typeof slots !== 'object' || Array.isArray(slots)) continue
+        const cleanSlots = {}
+        for (const [slot, value] of Object.entries(slots)) {
+          if (slot.length > 80) continue
+          const clean = cloneMemoryValue(value)
+          if (clean) cleanSlots[slot] = clean
+        }
+        if (Object.keys(cleanSlots).length) views.push([path, cleanSlots])
+      }
+      return { editor, views }
+    }
+
+    function restoreScrollMemory(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return
+      if (Array.isArray(snapshot.editor)) {
+        for (const pair of snapshot.editor.slice(-SCROLL_MEMORY_LIMIT)) {
+          if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !pair[0] || pair[0].length > 4096) continue
+          const clean = cloneMemoryValue(pair[1])
+          if (!clean) continue
+          editorScroll.delete(pair[0])
+          editorScroll.set(pair[0], clean)
+        }
+      }
+      if (Array.isArray(snapshot.views)) {
+        for (const pair of snapshot.views.slice(-SCROLL_MEMORY_LIMIT)) {
+          if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !pair[0] || pair[0].length > 4096) continue
+          const slots = pair[1]
+          if (!slots || typeof slots !== 'object' || Array.isArray(slots)) continue
+          const entry = {}
+          for (const [slot, value] of Object.entries(slots)) {
+            if (slot.length > 80) continue
+            const clean = cloneMemoryValue(value)
+            if (clean) entry[slot] = clean
+          }
+          if (!Object.keys(entry).length) continue
+          viewMemory.delete(pair[0])
+          viewMemory.set(pair[0], entry)
+        }
+      }
+      while (editorScroll.size > SCROLL_MEMORY_LIMIT) editorScroll.delete(editorScroll.keys().next().value)
+      while (viewMemory.size > SCROLL_MEMORY_LIMIT) viewMemory.delete(viewMemory.keys().next().value)
+    }
+
+    function remapScrollMemory(remap) {
+      for (const key of [...editorScroll.keys()]) {
+        const moved = remap(key)
+        if (moved === key) continue
+        editorScroll.set(moved, editorScroll.get(key))
+        editorScroll.delete(key)
+      }
+      for (const key of [...viewMemory.keys()]) {
+        const moved = remap(key)
+        if (moved === key) continue
+        viewMemory.set(moved, viewMemory.get(key))
+        viewMemory.delete(key)
+      }
+    }
+    // <<< testable:scroll-store
 
     function viewportWidth() {
       if (typeof window === 'undefined') return 1600

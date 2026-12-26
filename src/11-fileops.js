@@ -1,5 +1,5 @@
 // @section 11-fileops
-// @needs editorScroll, editorStore, menuStore, searchStore, treeStore, uiStore, undoStore
+// @needs editorStore, menuStore, searchStore, treeStore, uiStore, undoStore
     /* --------------------------------------------------------------- file ops */
 
     function joinPath(dir, name) {
@@ -60,12 +60,7 @@
         })
         // Remembered scroll positions and the search results are keyed by path
         // too; without this they keep pointing at the pre-rename names.
-        for (const key of [...editorScroll.keys()]) {
-          const moved = remap(key)
-          if (moved === key) continue
-          editorScroll.set(moved, editorScroll.get(key))
-          editorScroll.delete(key)
-        }
+        remapScrollMemory(remap)
         searchStore.set((state) => ({
           results: state.results.map((hit) => ({ ...hit, path: remap(hit.path) })),
         }))

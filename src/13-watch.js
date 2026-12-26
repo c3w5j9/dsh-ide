@@ -60,6 +60,15 @@
         const rawText = data.binary ? '' : data.text
         const eol = detectEol(rawText)
         const text = normalizeEol(rawText)
+        let previewBase = ''
+        if (tab && tab.kind === 'html') {
+          try {
+            const info = await get('preview', { path })
+            if (info && typeof info.base === 'string' && info.base.startsWith('/dsh-ide/preview/')) previewBase = info.base
+          } catch {
+            /* keep the existing base; a stale token is refreshed on the next reload */
+          }
+        }
         patchTab(path, () => ({
           text,
           saved: text,
@@ -70,6 +79,7 @@
           loaded: data.loaded || text.length,
           bytes: data.bytes || 0,
           stale: false,
+          ...(previewBase ? { previewBase: previewBase } : {}),
         }))
         // Reloading explicitly discards the buffer (and any draft of it).
         removeDraft(uiStore.get().root || '', path)
@@ -110,6 +120,7 @@
               tab.version &&
               (tab.kind === 'text' ||
                 tab.kind === 'markdown' ||
+                tab.kind === 'html' ||
                 tab.kind === 'pdf' ||
                 tab.kind === 'docx' ||
                 tab.kind === 'sheet'),

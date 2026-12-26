@@ -47,7 +47,7 @@ const React = {
   useEffect: () => {}, useRef: (v) => ({ current: v }),
   useReducer: (r, s) => [s, () => {}], useMemo: (f) => f(), useCallback: (f) => f(),
   Fragment: 'Fragment', Component: class { constructor(p){this.props=p;this.state={}} setState(){} }, createContext: (v) => ({ v, Provider: 'Provider' }), useContext: (c) => c.v,
-  useLayoutEffect: () => {}, useSyncExternalStore: (s) => s(), memo: (component) => component,
+  useLayoutEffect: () => {}, useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(), memo: (component) => component,
 }
 const requireFn = (name) => {
   if (name === 'react') return React
@@ -65,10 +65,11 @@ const declared = new Set(mod.inject || [])
 console.log('inject         =', [...declared])
 
 const regs = []
+const slotDefs = []
 const services = {
   slots: {
     inject(name, f) { regs.push(name); f(); return () => {} },
-    register(def) { return { def, off: () => {} } },
+    register(def) { slotDefs.push(def); return { def, off: () => {} } },
     registerFactory() {},
   },
   styles: { insert: () => () => {} },
@@ -96,6 +97,13 @@ try {
   const expected = ['shell.overlay', 'shell.overlay', 'conversation.session.header.utilities', 'contextMenu.content']
   if (JSON.stringify(regs) !== JSON.stringify(expected)) {
     console.log('SEAT MISMATCH, expected', JSON.stringify(expected))
+    process.exit(1)
+  }
+  const toggleDef = slotDefs.find((def) => def.id === 'dsh-ide-toggle')
+  const firstShippedUtilityOrder = -10 // conversation.session.header.utilities: session-panel
+  console.log('header toggle  =', toggleDef ? `order ${toggleDef.order}` : 'missing')
+  if (!toggleDef || !(toggleDef.name === 'conversation.session.header.utilities' && toggleDef.order < firstShippedUtilityOrder)) {
+    console.log('HEADER ORDER FAILED: IDE must precede the shipped session-panel toggle')
     process.exit(1)
   }
 } catch (e) {
@@ -278,8 +286,12 @@ const editorMust = [
   '.dide-gutter',
   '.dide-minimap',
   '.dide-vscroll',
+  '.dide-editor-body',
+  '.dide-view-layer',
+  '.dide-pdf-layer',
   '.dide-image-wrap',
   '.dide-pdf',
+  '.dide-html',
   '.dide-docx',
   '.dide-welcome',
 ]

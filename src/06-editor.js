@@ -23,6 +23,7 @@
 
     const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+    const HTML_EXTS = new Set(['html', 'htm'])
     const PDF_EXTS = new Set(['pdf'])
     const DOCX_EXTS = new Set(['docx'])
     const SHEET_EXTS = new Set(['xlsx', 'xlsm'])
@@ -33,10 +34,10 @@
     const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'ppt', 'pptx'])
     const LEGACY_SHEET_EXTS = new Set(['xls'])
 
-    // Only these two kinds have a text body: editing, saving, find and the
-    // minimap all hang off this.
+    // These kinds all carry a text body: editing, saving, find and the minimap
+    // hang off this. HTML is text with a rendered default preview, like Markdown.
     function isTextTab(tab) {
-      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'html')
     }
 
     // A text tab whose preview is a grid instead of highlighted source.
@@ -75,6 +76,7 @@
       if (!tab) return 'file'
       if (tab.kind === 'image') return 'image'
       if (tab.kind === 'markdown') return 'markdown'
+      if (tab.kind === 'html') return 'html'
       if (tab.kind === 'pdf') return 'pdf'
       if (tab.kind === 'docx') return 'docx'
       if (tab.kind === 'sheet') return 'sheet'
@@ -501,11 +503,22 @@
         const sourceText = typeof data.text === 'string' ? data.text : ''
         const eol = detectEol(sourceText)
         const normalizedText = normalizeEol(sourceText)
+        const html = HTML_EXTS.has(ext)
+        let previewBase = ''
+        if (html) {
+          try {
+            const info = await get('preview', { path })
+            if (info && typeof info.base === 'string' && info.base.startsWith('/dsh-ide/preview/')) previewBase = info.base
+          } catch {
+            // A Client newer than its Host lacks the preview route until DSH is
+            // restarted. Keep the file editable instead of opening a broken frame.
+          }
+        }
         const tab = {
           path,
           name: nameOf(path),
           ext: ext,
-          kind: MD_EXTS.has(ext) ? 'markdown' : 'text',
+          kind: html ? 'html' : MD_EXTS.has(ext) ? 'markdown' : 'text',
           text: normalizedText,
           saved: normalizedText,
           eol: eol,
@@ -516,9 +529,11 @@
           truncated: Boolean(data.truncated),
           loaded: data.loaded || (sourceText ? sourceText.length : 0),
           bytes: data.bytes || 0,
-          // Markdown opens rendered, exactly like the VSCode preview, with the
-          // eye button switching to the source.
-          mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
+          // Markdown and HTML open rendered by default, with the eye button
+          // switching to the source. HTML keeps its live text buffer and uses
+          // previewBase for relative workspace assets.
+          ...(html ? { previewBase: previewBase } : {}),
+          mode: MD_EXTS.has(ext) || (html && previewBase) ? 'preview' : 'edit',
         }
         // A dirty buffer backed up before a crash or reload wins over the disk
         // copy, but stays dirty (text !== saved). If the disk changed meanwhile,
@@ -549,7 +564,9 @@
           setMessage(
             data.truncated
               ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-              : '',
+              : html && !previewBase
+                ? t('msg.htmlNeedsRestart')
+                : '',
           )
         }
       } catch (error) {
@@ -617,7 +634,7 @@
       if (!tab) return false
       // An image or binary tab has no editable body; writing it back would
       // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
-      if (tab.kind !== 'text' && tab.kind !== 'markdown') {
+      if (!isTextTab(tab)) {
         if (!quiet) setMessage(t('msg.saveNotText', { name: tab.name }))
         return false
       }

@@ -178,7 +178,7 @@ window.__ModuleLoader__.load({
 | --- | --- | --- |
 | `shell.overlay`（list，root） | 全屏三栏覆盖层 | 合理：该槽位就在所有列之上、不受滚动容器裁剪 |
 | `shell.overlay`（list，root，order 21） | 浮动兜底入口 | 与上一条同槽位，靠 `order` 排序；两处都渲染到 overlay 里，属于"自己给自己兜底" |
-| `conversation.session.header.utilities`（list，session，order 999） | 头部 `IDE` 按钮 | 合理：官方说明就是"右对齐的会话工具"，`order:999` 让它排在最后、紧贴"更多操作" |
+| `conversation.session.header.utilities`（list，session，order -100） | 头部 `IDE` 按钮 | 合理：官方说明就是"右对齐的会话工具"；原生「显示会话面板」按钮是最靠左的内置工具（`order:-10`），`order:-100` 让 `IDE` 排在它左边、成为工具区最左端 |
 
 `cordis_inspect_query` 实测确认这两个槽位存在且接受 `{ id, order }` 注册 **[实测]**。
 
@@ -413,8 +413,8 @@ sweep(): 每 400 ms —— 已搬的若被 React 摘走就 detach，没搬的就
 
 ### 5.8 入口按钮
 
-- 自身样式落一套（`.dide-toggle`），同时用 `readChipStyle()` 读相邻"创造模式"chip / "更多操作"按钮的 computed style 去镜像，`alpha >= 0.04` 才算有效背景，避免镜像到透明元素。
-- `useChipStyle` 每 1 s 轮询一次，永不停止（IDE 关闭时也在跑）。
+- 早期版本用 `readChipStyle()` / `useChipStyle` 读标题区「标准模式」chip 的 computed style 并把实色背景内联到 IDE 按钮，导致它与旁边透明的 ghost 图标按钮背景不一致；0.29.1 本地整合已移除这套镜像逻辑与轮询。
+- 现在 `.dide-toggle` 直接继承原生 ghost 按钮的表面（透明静止底、`--dsw-alias-interactive-bg-hover` 悬停底、`--dsw-alias-interactive-bg-active` 按压底、`--dsw-radius-sm` 圆角）；打开态与会话面板展开态使用同一组表面变量，不再加独立强调色描边。
 - 浮动兜底 `.dide-toggle-float` 用 `position:fixed; top:9px; right:14px`，与标题栏高度无关联。
 - `describeEl` / `probeHeader` 会去探测按钮四周的兄弟节点与 `elementFromPoint`，属于为了定位一个"暗色污渍"而写的运行时取证代码 **[静态]**，日志里能看到完整输出 **[实测]**。
 
@@ -513,7 +513,7 @@ apply → setInterval(2000, check) → GET /rev
 | C8 | `client.js:1098-1604` | 编辑器每次渲染做 4 次 O(n) 全量扫描（`split`、`lineStarts`、`findMatches`、逐行 `matches.filter`） | `useMemo` 缓存；匹配改行级索引 |
 | C9 | `client.js:1147` | minimap 缓存 key 含 `text.length`，打字时每键重排 8000 行 | key 去掉长度，改为节流 300 ms 重绘 |
 | C10 | `client.js:1901-1910` | `updateCaret` 每次 keyup/click/select 都 `text.slice(0,at).split('\n')` | 用增量行号统计或 `value.slice` 仅取末 200 字符 |
-| C11 | `client.js:797-810` | `useChipStyle` 每 1 s 读 computed style，IDE 关闭时仍然跑 | 仅在 `ui.open` 为真时轮询；或改用 `ResizeObserver`/首帧一次 |
+| C11 | `client.js:797-810` | 历史问题：`useChipStyle` 每 1 s 读 computed style，IDE 关闭时仍然跑 | 已修（0.29.1 本地整合）：移除 `readChipStyle` / `useChipStyle`，改由原生 ghost 按钮主题变量控制背景 |
 | C12 | `client.js:154` | 重新进入 IDE 的恢复逻辑最多重试 14×700 ms；`sessionStorage` 分支从未被写过 | 写入方补 sessionStorage，或删除该分支 |
 | C13 | `client.js:280` | `blob` 把 24 MB 图 base64（+33%）塞进 data URL，大图会顶爆渲染进程 | 改用 `URL.createObjectURL` 或 `<img src>` 直连带 token 的 blob 路由 |
 | C14 | `client.js:1466` | 预览模式静默只渲染前 4000 行 | 底部加"仅显示前 4000 行"提示（已有 banner 组件，直接复用） |
@@ -545,7 +545,6 @@ apply → setInterval(2000, check) → GET /rev
 | --- | --- | --- | --- |
 | 400 ms | `useChatRelocation` sweep | 检查/重挂会话节点 | 是（effect cleanup） |
 | 600 ms | `VScroll` tick | 重算滚动条 | 是 |
-| 1 s | `useChipStyle` | 镜像头部 chip 样式 | **否** |
 | 1.5 s | `readTheme` | 读 body 背景色 | 是 |
 | 2 s | rev 轮询 | 变更即 reload | **否** |
 | 2.6 s / 1.5 s | minimap 淡出 / 滚动条淡出 | UI 收尾 | 是 |
@@ -611,7 +610,7 @@ apply → setInterval(2000, check) → GET /rev
 | Client 工厂 id = 包名 | `@local/dsh-ide` | ✅ |
 | `inject: ['slots']` + `slots.inject/register` | 三处均合规 | ✅ |
 | 不替换应用根、不向 body 追加第二个应用 | 用 `shell.overlay` + fixed 覆盖层 | ✅ |
-| 不读其他插件的 DOM/样式来猜位置 | **读了**：`readChipStyle`、`probeHeader`、`measureLayout` 大量读应用内部 class 与 computed style | ❌ |
+| 不读其他插件的 DOM/样式来猜位置 | 此前读了 `readChipStyle`、`probeHeader`、`measureLayout`；0.29.1 本地整合已移除 `readChipStyle`，`probeHeader` / `measureLayout` 的探测仍在 | ❌ |
 | 继承宿主主题、用 token | 全套 `--dsw-alias-*` + `color-mix` | ✅ |
 | 可见文案走 Client locale 服务 | 硬编码中文 59 行 | ❌ |
 | `meta.title/description/detail` + icon | 齐全，双语 | ✅ |
@@ -756,7 +755,7 @@ Remove-Item $p
 | `report` | 6 | `IdeBoundary` | 535 |
 | `createStore` / `useStore` | 34 / 50 | `ImageView` | 561 |
 | `clampWidth` | 96 | `Icon` / `IdeGlyph` | 684 / 710 |
-| `findMatches` | 126 | `readChipStyle` / `useChipStyle` | 768 / 797 |
+| `findMatches` | 126 | `IdeToggle` | 840 |
 | `get` / `post` | 170 / 181 | `IdeButton` / `IdeToggle` / `IdeLauncher` | 812 / 840 / 851 |
 | `loadDir` / `refreshTree` | 204 / 237 | `TreeRow` | 858 |
 | `openFile` / `saveTab` | 268 / 353 | `FilePane` | 925 |
@@ -1702,4 +1701,3 @@ xterm.js 有一条对口的已知缺陷（[#494](https://github.com/xtermjs/xter
 
 - 往模板字符串里塞 CSS 时，**注释里也不要写反引号** —— 它会提前结束模板，报的是 `SyntaxError: Unexpected identifier`，与样式无关却同样难认。
 - 「等一个盒子有尺寸」这类门限，**永远要配一个上限和一句人话**。没有上限的等待会把上游的布局故障伪装成「正在加载」。
-

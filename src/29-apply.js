@@ -40,11 +40,12 @@
           )
           report('slot-launcher-ok')
 
-          // The utilities list renders immediately before the shipped "更多操作"
-          // button, so a last-ordered utility lands directly to its left.
+          // Shipped Session utilities start with the "显示会话面板" toggle
+          // (order -10). Registering before it makes IDE the leftmost utility,
+          // directly to the left of that toggle.
           ctx.slots.inject('conversation.session.header.utilities', () =>
             ctx.slots.register(
-              { name: 'conversation.session.header.utilities', id: 'dsh-ide-toggle', order: 999 },
+              { name: 'conversation.session.header.utilities', id: 'dsh-ide-toggle', order: -100 },
               guard(IdeToggle),
             ),
           )

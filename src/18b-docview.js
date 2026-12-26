@@ -188,6 +188,8 @@
 
     function DocxView(props) {
       const tab = props.tab
+      const scrollRef = React.useRef(null)
+      useRememberedScroll(scrollRef, tab.path, 'docx')
       const blocks = tab.blocks || []
       if (!blocks.length) {
         return h(
@@ -201,7 +203,7 @@
       const markers = docxMarkers(blocks)
       return h(
         'div',
-        { className: 'dide-docx' },
+        { className: 'dide-docx', ref: scrollRef },
         h(
           'div',
           { className: 'dide-docx-page' },

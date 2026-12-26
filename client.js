@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
         'tab.reveal': '在文件树中定位',
         'tab.closeOthers': '关闭其他（{count}）',
         'tab.closeAll': '全部关闭',
-        'tab.toPreview': '切换到高亮预览',
+        'tab.toPreview': '切换到预览',
         'tab.toEdit': '切换到编辑',
         'tab.find': '文件内查找 (Ctrl+F)',
         'tab.save': '保存 (Ctrl+S)',
@@ -222,6 +222,7 @@ window.__ModuleLoader__.load({
         'msg.sheetNeedsRestart': '宿主还是旧版本，没有表格预览接口：重启 DSH 后生效',
         'msg.sheetTruncated': '表格较大，只显示了前面一部分',
         'msg.legacySheet': '{name} 是旧版 .xls 格式，无法预览（.xlsx 才支持）',
+        'msg.htmlNeedsRestart': '宿主还未加载 HTML 预览服务：重启 DSH 后再打开，当前先显示源码',
         'msg.openFailed': '打开失败：{error}',
         'msg.imageFailed': '打开图片失败：{error}',
         'msg.created': '已创建 {name}',
@@ -304,7 +305,7 @@ window.__ModuleLoader__.load({
         'tab.reveal': 'Reveal in file tree',
         'tab.closeOthers': 'Close others ({count})',
         'tab.closeAll': 'Close all',
-        'tab.toPreview': 'Switch to highlighted preview',
+        'tab.toPreview': 'Switch to preview',
         'tab.toEdit': 'Switch to editing',
         'tab.find': 'Find in file (Ctrl+F)',
         'tab.save': 'Save (Ctrl+S)',
@@ -451,6 +452,7 @@ window.__ModuleLoader__.load({
         'msg.sheetNeedsRestart': 'This Host predates the spreadsheet endpoint: restart DSH and it will work',
         'msg.sheetTruncated': 'Large sheet; only the first part is shown',
         'msg.legacySheet': '{name} uses the old .xls format and cannot be previewed (only .xlsx)',
+        'msg.htmlNeedsRestart': 'This Host predates the HTML preview service: restart DSH, then reopen the file; source is shown for now',
         'msg.openFailed': 'Open failed: {error}',
         'msg.imageFailed': 'Opening the image failed: {error}',
         'msg.created': 'Created {name}',
@@ -574,37 +576,21 @@ window.__ModuleLoader__.load({
     // (the tree root, the status message, the search overlay flag) pass a
     // selector so unrelated writes - especially a divider drag updating left /
     // right on every frame - do not re-render their whole subtree.
-    // Snapshot tracking must never be refreshed silently: the store can change
-    // after this render returned but before React runs the effect that
-    // subscribes. Updating the snapshot there without a forced render left a
-    // pane showing the previous value forever (the first-open empty tree was
-    // exactly this: root was null when FilePane rendered, arrived before the
-    // effect, and the pane never heard about it).
+    //
+    // Subscribe through useSyncExternalStore, not useEffect. Panels are mounted
+    // in staged frames now; with the old render -> useEffect gap a store write
+    // landing between those two phases was missed. That left the file pane
+    // showing the previous workspace while the top bar already showed the new
+    // root (and the stale tree then requested folders outside the new scope).
     function useStore(store, select) {
-      const [, force] = React.useReducer((x) => x + 1, 0)
       const selectRef = React.useRef(select)
       selectRef.current = select
-      const read = () => {
+      const subscribe = React.useCallback((onChange) => store.subscribe(onChange), [store])
+      const getSnapshot = React.useCallback(() => {
         const pick = selectRef.current
         return pick ? pick(store.get()) : store.get()
-      }
-      const value = read()
-      // What this render actually painted. A store write that lands between
-      // render and subscription is caught by the effect's first sync().
-      const renderedRef = React.useRef(value)
-      renderedRef.current = value
-      React.useEffect(() => {
-        const sync = () => {
-          const next = read()
-          if (Object.is(next, renderedRef.current)) return
-          renderedRef.current = next
-          force()
-        }
-        const unsubscribe = store.subscribe(sync)
-        sync()
-        return unsubscribe
       }, [store])
-      return value
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
     }
     // <<< testable:store-hook
 
@@ -699,11 +685,114 @@ window.__ModuleLoader__.load({
       }
       editorScroll.set(path, { top: top, left: left })
     }
+    // Per-file view positions for everything that is not the source textarea:
+    // plain/Markdown/HTML previews, CSV/XLSX sheets, DOCX and image zoom/pan.
+    // Path -> { [slot]: { top, left, ... } }; the path key lets rename re-map it.
+    const viewMemory = new Map()
+    const SCROLL_MEMORY_LIMIT = 200
     const DEFAULT_LEFT = 268
     const DEFAULT_RIGHT = 468
     const MIN_LEFT = 180
     const MIN_RIGHT = 320
     const MIN_MID = 320
+
+    // >>> testable:scroll-store
+    function cloneMemoryValue(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+      const clean = {}
+      for (const key of ['top', 'left', 'zoom', 'x', 'y', 'index']) {
+        const number = value[key]
+        if (typeof number !== 'number' || !Number.isFinite(number)) continue
+        clean[key] = Math.max(-1e8, Math.min(1e8, number))
+      }
+      return Object.keys(clean).length ? clean : null
+    }
+
+    function rememberView(path, slot, value) {
+      if (typeof path !== 'string' || !path || path.length > 4096) return
+      if (typeof slot !== 'string' || !slot || slot.length > 80) return
+      const clean = cloneMemoryValue(value)
+      if (!clean) return
+      const entry = viewMemory.get(path) || {}
+      entry[slot] = clean
+      // Re-insert so the oldest untouched path is evicted first.
+      viewMemory.delete(path)
+      viewMemory.set(path, entry)
+      while (viewMemory.size > SCROLL_MEMORY_LIMIT) viewMemory.delete(viewMemory.keys().next().value)
+    }
+
+    function recallView(path, slot) {
+      if (typeof path !== 'string' || !path || typeof slot !== 'string' || !slot) return null
+      const entry = viewMemory.get(path)
+      return entry ? cloneMemoryValue(entry[slot]) : null
+    }
+
+    function snapshotScrollMemory() {
+      const editor = []
+      for (const [path, value] of [...editorScroll.entries()].slice(-SCROLL_MEMORY_LIMIT)) {
+        const clean = cloneMemoryValue(value)
+        if (clean) editor.push([path, clean])
+      }
+      const views = []
+      for (const [path, slots] of [...viewMemory.entries()].slice(-SCROLL_MEMORY_LIMIT)) {
+        if (!slots || typeof slots !== 'object' || Array.isArray(slots)) continue
+        const cleanSlots = {}
+        for (const [slot, value] of Object.entries(slots)) {
+          if (slot.length > 80) continue
+          const clean = cloneMemoryValue(value)
+          if (clean) cleanSlots[slot] = clean
+        }
+        if (Object.keys(cleanSlots).length) views.push([path, cleanSlots])
+      }
+      return { editor, views }
+    }
+
+    function restoreScrollMemory(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return
+      if (Array.isArray(snapshot.editor)) {
+        for (const pair of snapshot.editor.slice(-SCROLL_MEMORY_LIMIT)) {
+          if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !pair[0] || pair[0].length > 4096) continue
+          const clean = cloneMemoryValue(pair[1])
+          if (!clean) continue
+          editorScroll.delete(pair[0])
+          editorScroll.set(pair[0], clean)
+        }
+      }
+      if (Array.isArray(snapshot.views)) {
+        for (const pair of snapshot.views.slice(-SCROLL_MEMORY_LIMIT)) {
+          if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !pair[0] || pair[0].length > 4096) continue
+          const slots = pair[1]
+          if (!slots || typeof slots !== 'object' || Array.isArray(slots)) continue
+          const entry = {}
+          for (const [slot, value] of Object.entries(slots)) {
+            if (slot.length > 80) continue
+            const clean = cloneMemoryValue(value)
+            if (clean) entry[slot] = clean
+          }
+          if (!Object.keys(entry).length) continue
+          viewMemory.delete(pair[0])
+          viewMemory.set(pair[0], entry)
+        }
+      }
+      while (editorScroll.size > SCROLL_MEMORY_LIMIT) editorScroll.delete(editorScroll.keys().next().value)
+      while (viewMemory.size > SCROLL_MEMORY_LIMIT) viewMemory.delete(viewMemory.keys().next().value)
+    }
+
+    function remapScrollMemory(remap) {
+      for (const key of [...editorScroll.keys()]) {
+        const moved = remap(key)
+        if (moved === key) continue
+        editorScroll.set(moved, editorScroll.get(key))
+        editorScroll.delete(key)
+      }
+      for (const key of [...viewMemory.keys()]) {
+        const moved = remap(key)
+        if (moved === key) continue
+        viewMemory.set(moved, viewMemory.get(key))
+        viewMemory.delete(key)
+      }
+    }
+    // <<< testable:scroll-store
 
     function viewportWidth() {
       if (typeof window === 'undefined') return 1600
@@ -907,6 +996,40 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* ----------------------------------------------------------- scroll memory */
+
+    // >>> testable:scroll-memory
+    function rememberScroll(path, slot, node) {
+      if (!node) return
+      const top = Math.max(0, Number(node.scrollTop) || 0)
+      const left = Math.max(0, Number(node.scrollLeft) || 0)
+      rememberView(path, slot, { top: top, left: left })
+    }
+
+    function restoreScroll(path, slot, node) {
+      if (!node) return
+      const saved = recallView(path, slot)
+      node.scrollTop = saved && Number.isFinite(saved.top) ? Math.max(0, saved.top) : 0
+      node.scrollLeft = saved && Number.isFinite(saved.left) ? Math.max(0, saved.left) : 0
+    }
+    // <<< testable:scroll-memory
+
+    // One hook for every ordinary overflow:auto view. `path`/`slot` identify
+    // the file view; when either changes (tab switch, preview<->source, sheet
+    // change) the newly mounted content restores its own last position and the
+    // scroll listener writes only to that view's memory.
+    function useRememberedScroll(ref, path, slot) {
+      React.useEffect(() => {
+        const node = ref.current
+        if (!node || !path || !slot) return undefined
+        restoreScroll(path, slot, node)
+        const onScroll = () => rememberScroll(path, slot, node)
+        node.addEventListener('scroll', onScroll, { passive: true })
+        return () => node.removeEventListener('scroll', onScroll)
+      }, [ref, path, slot])
+      return ref
+    }
+
     /* -------------------------------------------------------------------- api */
 
     // Every request names a scope, never a free directory: the Host resolves the
@@ -976,6 +1099,25 @@ window.__ModuleLoader__.load({
     let treeGeneration = 0
     const dirRequests = new Map()
     const DIR_LOAD_CONCURRENCY = 4
+
+    // Snapshot version 2 is the first one where every expanded folder in a
+    // snapshot was opened by the user. Older snapshots (or the pre-version
+    // format) also contained folders the IDE expanded by itself on startup, so
+    // restoring them would defeat the collapsed-by-default tree.
+    // >>> testable:tree-defaults
+    const TREE_STATE_VERSION = 2
+
+    function restoredExpandedState(saved) {
+      if (!saved || saved.treeVersion !== TREE_STATE_VERSION) return {}
+      const source = saved.expanded
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return {}
+      const expanded = {}
+      for (const [path, open] of Object.entries(source)) {
+        if (open === true && typeof path === 'string' && path) expanded[path] = true
+      }
+      return expanded
+    }
+    // <<< testable:tree-defaults
 
     async function runLimited(items, limit, worker) {
       let next = 0
@@ -1337,6 +1479,7 @@ window.__ModuleLoader__.load({
 
     const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
     const MD_EXTS = new Set(['md', 'markdown', 'mdx'])
+    const HTML_EXTS = new Set(['html', 'htm'])
     const PDF_EXTS = new Set(['pdf'])
     const DOCX_EXTS = new Set(['docx'])
     const SHEET_EXTS = new Set(['xlsx', 'xlsm'])
@@ -1347,10 +1490,10 @@ window.__ModuleLoader__.load({
     const LEGACY_DOC_EXTS = new Set(['doc', 'rtf', 'odt', 'ppt', 'pptx'])
     const LEGACY_SHEET_EXTS = new Set(['xls'])
 
-    // Only these two kinds have a text body: editing, saving, find and the
-    // minimap all hang off this.
+    // These kinds all carry a text body: editing, saving, find and the minimap
+    // hang off this. HTML is text with a rendered default preview, like Markdown.
     function isTextTab(tab) {
-      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown')
+      return Boolean(tab) && (tab.kind === 'text' || tab.kind === 'markdown' || tab.kind === 'html')
     }
 
     // A text tab whose preview is a grid instead of highlighted source.
@@ -1389,6 +1532,7 @@ window.__ModuleLoader__.load({
       if (!tab) return 'file'
       if (tab.kind === 'image') return 'image'
       if (tab.kind === 'markdown') return 'markdown'
+      if (tab.kind === 'html') return 'html'
       if (tab.kind === 'pdf') return 'pdf'
       if (tab.kind === 'docx') return 'docx'
       if (tab.kind === 'sheet') return 'sheet'
@@ -1815,11 +1959,22 @@ window.__ModuleLoader__.load({
         const sourceText = typeof data.text === 'string' ? data.text : ''
         const eol = detectEol(sourceText)
         const normalizedText = normalizeEol(sourceText)
+        const html = HTML_EXTS.has(ext)
+        let previewBase = ''
+        if (html) {
+          try {
+            const info = await get('preview', { path })
+            if (info && typeof info.base === 'string' && info.base.startsWith('/dsh-ide/preview/')) previewBase = info.base
+          } catch {
+            // A Client newer than its Host lacks the preview route until DSH is
+            // restarted. Keep the file editable instead of opening a broken frame.
+          }
+        }
         const tab = {
           path,
           name: nameOf(path),
           ext: ext,
-          kind: MD_EXTS.has(ext) ? 'markdown' : 'text',
+          kind: html ? 'html' : MD_EXTS.has(ext) ? 'markdown' : 'text',
           text: normalizedText,
           saved: normalizedText,
           eol: eol,
@@ -1830,9 +1985,11 @@ window.__ModuleLoader__.load({
           truncated: Boolean(data.truncated),
           loaded: data.loaded || (sourceText ? sourceText.length : 0),
           bytes: data.bytes || 0,
-          // Markdown opens rendered, exactly like the VSCode preview, with the
-          // eye button switching to the source.
-          mode: MD_EXTS.has(ext) ? 'preview' : 'edit',
+          // Markdown and HTML open rendered by default, with the eye button
+          // switching to the source. HTML keeps its live text buffer and uses
+          // previewBase for relative workspace assets.
+          ...(html ? { previewBase: previewBase } : {}),
+          mode: MD_EXTS.has(ext) || (html && previewBase) ? 'preview' : 'edit',
         }
         // A dirty buffer backed up before a crash or reload wins over the disk
         // copy, but stays dirty (text !== saved). If the disk changed meanwhile,
@@ -1863,7 +2020,9 @@ window.__ModuleLoader__.load({
           setMessage(
             data.truncated
               ? t('msg.truncated', { loaded: (data.loaded / 1048576).toFixed(1), total: (data.bytes / 1048576).toFixed(1) })
-              : '',
+              : html && !previewBase
+                ? t('msg.htmlNeedsRestart')
+                : '',
           )
         }
       } catch (error) {
@@ -1931,7 +2090,7 @@ window.__ModuleLoader__.load({
       if (!tab) return false
       // An image or binary tab has no editable body; writing it back would
       // truncate the file to zero bytes. Say so instead of swallowing Ctrl+S.
-      if (tab.kind !== 'text' && tab.kind !== 'markdown') {
+      if (!isTextTab(tab)) {
         if (!quiet) setMessage(t('msg.saveNotText', { name: tab.name }))
         return false
       }
@@ -5653,10 +5812,12 @@ window.__ModuleLoader__.load({
           JSON.stringify({
             sessionId: uiStore.get().sessionId,
             root: uiStore.get().root,
+            treeVersion: TREE_STATE_VERSION,
             expanded: tree.expanded,
             treeScroll: treeNode ? treeNode.scrollTop : 0,
             active: editor.active,
             tabs: editor.tabs.map((tab) => ({ path: tab.path, mode: tab.mode })),
+            scroll: snapshotScrollMemory(),
           }),
         )
       } catch {
@@ -5725,7 +5886,14 @@ window.__ModuleLoader__.load({
       const stillCurrent = () => token === openRequest && uiStore.get().open
       const previous = { sessionId: uiStore.get().sessionId, root: uiStore.get().root }
       const saved = readIdeState()
-      uiStore.set({ open: true, sessionId: sid })
+      // Positions live in module maps while the page is open; rehydrating from
+      // the session snapshot makes them survive a full reload as well.
+      if (saved) restoreScrollMemory(saved.scroll)
+      // When the target session differs, do not paint the previous session's
+      // workspace while the new one is being resolved. Re-entering the same
+      // session keeps its root so the cached tree can appear immediately.
+      if (previous.sessionId !== sid && previous.root) uiStore.set({ open: true, sessionId: sid, root: null })
+      else uiStore.set({ open: true, sessionId: sid })
       // The renderer reloads itself when the bundle changes; remembering the
       // switch means a reload lands back in IDE mode instead of dropping out.
       try {
@@ -5767,7 +5935,9 @@ window.__ModuleLoader__.load({
             void refreshTree(treeStore.get().expanded, { silent: true })
           }, 600)
         } else {
-          await refreshTree(restore ? restore.expanded : null)
+          // Never inherit expanded directory paths from a previous root: they
+          // would be requested under the new scope and fail as outside workspace.
+          await refreshTree(restore ? restoredExpandedState(restore) : {})
           if (!stillCurrent()) return
         }
         if (restore) {
@@ -5782,13 +5952,6 @@ window.__ModuleLoader__.load({
               if (node) node.scrollTop = restore.treeScroll
             }, 160)
           }
-        } else if (!cachedTree) {
-          // Root rows are enough for the first painted frame; expanding up to 12
-          // child folders is background work, not part of the click's critical path.
-          scheduleIdleTask(() => {
-            if (!uiStore.get().open || uiStore.get().root !== root) return
-            void expandFirstLevel(root)
-          }, 300)
         }
         // Keep the stored snapshot in step with what is on screen right now, so
         // a reload lands on the same workspace even after a switch.
@@ -5969,8 +6132,6 @@ window.__ModuleLoader__.load({
       setMessage(t('msg.openingWorkspace', { title: item.title }))
       await refreshTree()
       if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(item.path)
-      if (token !== workspaceSwitchToken) return
       await followWorkspace(item.id, item.title, item.path)
     }
 
@@ -5990,8 +6151,6 @@ window.__ModuleLoader__.load({
       editorStore.set({ tabs: [], active: null })
       setMessage(t('msg.openingSession', { title: session.blank ? t('msg.newSessionOf', { title: item.title }) : session.title }))
       await refreshTree()
-      if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(item.path)
       if (token !== workspaceSwitchToken) return
       await followSession(session.id, session.title, item.path)
     }
@@ -6033,8 +6192,6 @@ window.__ModuleLoader__.load({
       setMessage(t(prefixKey, { title }))
       pickerStore.set({ busy: false })
       await refreshTree()
-      if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(path)
       if (token !== workspaceSwitchToken) return
       // Bring the conversation along: the app switches to a session that belongs
       // to this workspace, exactly like clicking it in the sidebar. Without this
@@ -6093,7 +6250,6 @@ window.__ModuleLoader__.load({
           if (uiStore.get().root !== path) {
             uiStore.set({ root: path })
             await refreshTree()
-            await expandFirstLevel(path)
           }
         }
         setMessage(t('msg.switched', { label }))
@@ -6172,18 +6328,6 @@ window.__ModuleLoader__.load({
       if (picked.path) await applyRoot(picked.path)
     }
 
-    // Entering the IDE should show structure, not one column of closed folders:
-    // the first level opens itself, capped so a wide repo cannot fan out.
-    async function expandFirstLevel(root) {
-      const entries = treeStore.get().entries[root] || []
-      const dirs = entries.filter((entry) => entry.dir).slice(0, 12)
-      if (!dirs.length) return
-      const expanded = { ...treeStore.get().expanded }
-      for (const dir of dirs) expanded[dir.path] = true
-      treeStore.set({ expanded })
-      await loadDirs(dirs.map((dir) => dir.path), false, 4)
-    }
-
     /* --------------------------------------------------------------- file ops */
 
     function joinPath(dir, name) {
@@ -6244,12 +6388,7 @@ window.__ModuleLoader__.load({
         })
         // Remembered scroll positions and the search results are keyed by path
         // too; without this they keep pointing at the pre-rename names.
-        for (const key of [...editorScroll.keys()]) {
-          const moved = remap(key)
-          if (moved === key) continue
-          editorScroll.set(moved, editorScroll.get(key))
-          editorScroll.delete(key)
-        }
+        remapScrollMemory(remap)
         searchStore.set((state) => ({
           results: state.results.map((hit) => ({ ...hit, path: remap(hit.path) })),
         }))
@@ -6467,6 +6606,15 @@ window.__ModuleLoader__.load({
         const rawText = data.binary ? '' : data.text
         const eol = detectEol(rawText)
         const text = normalizeEol(rawText)
+        let previewBase = ''
+        if (tab && tab.kind === 'html') {
+          try {
+            const info = await get('preview', { path })
+            if (info && typeof info.base === 'string' && info.base.startsWith('/dsh-ide/preview/')) previewBase = info.base
+          } catch {
+            /* keep the existing base; a stale token is refreshed on the next reload */
+          }
+        }
         patchTab(path, () => ({
           text,
           saved: text,
@@ -6477,6 +6625,7 @@ window.__ModuleLoader__.load({
           loaded: data.loaded || text.length,
           bytes: data.bytes || 0,
           stale: false,
+          ...(previewBase ? { previewBase: previewBase } : {}),
         }))
         // Reloading explicitly discards the buffer (and any draft of it).
         removeDraft(uiStore.get().root || '', path)
@@ -6517,6 +6666,7 @@ window.__ModuleLoader__.load({
               tab.version &&
               (tab.kind === 'text' ||
                 tab.kind === 'markdown' ||
+                tab.kind === 'html' ||
                 tab.kind === 'pdf' ||
                 tab.kind === 'docx' ||
                 tab.kind === 'sheet'),
@@ -7003,18 +7153,32 @@ window.__ModuleLoader__.load({
       // zoom 0 means "fit the window"; any other value is an explicit scale of
       // the natural pixels. x/y pan both the image and the checkerboard, so the
       // stage behaves like one infinite canvas.
-      const [view, setView] = React.useState({ zoom: 0, x: 0, y: 0 })
+      const [view, setView] = React.useState(() => {
+        const saved = recallView(tab.path, 'image')
+        const zoom = Number(saved && saved.zoom)
+        const x = Number(saved && saved.x)
+        const y = Number(saved && saved.y)
+        if (Number.isFinite(zoom) && zoom >= 0 && zoom <= 8 && Number.isFinite(x) && Number.isFinite(y)) {
+          return { zoom: zoom, x: x, y: y }
+        }
+        return { zoom: 0, x: 0, y: 0 }
+      })
       const [fit, setFit] = React.useState(0)
       const stageRef = React.useRef(null)
       const imgRef = React.useRef(null)
       const dragRef = React.useRef(null)
+      const viewRef = React.useRef(view)
+      viewRef.current = view
       const explicit = view.zoom > 0
       const scale = view.zoom > 0 ? view.zoom : fit || 1
 
       React.useEffect(() => {
-        setView({ zoom: 0, x: 0, y: 0 })
-        setFit(0)
+        return () => rememberView(tab.path, 'image', viewRef.current)
       }, [tab.path])
+
+      React.useEffect(() => {
+        rememberView(tab.path, 'image', view)
+      }, [tab.path, view.zoom, view.x, view.y])
 
       // The un-zoomed image is laid out by max-width/max-height, so the scale we
       // must anchor the first wheel step to is the one CSS actually produced.
@@ -7140,6 +7304,7 @@ window.__ModuleLoader__.load({
         edit: 'M4 20h4l10-10-4-4L4 16zM14 6l4 4',
         image: 'M4 5h16v14H4zM4 15l4.5-4.5 3.5 3.5 3-3L20 15M9 9.5a1 1 0 100-2 1 1 0 000 2',
         markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
+        html: 'M4 5h16v14H4zM8 9l-2 3 2 3M16 9l2 3-2 3M13.5 8l-3 8',
         pdf: 'M6 3h8l4 4v14H6zM14 3v5h4M8.5 17v-5h1.2a1.3 1.3 0 010 2.6H8.5M12.5 17v-5h1a1.7 1.7 0 010 5z',
         docx: 'M6 3h8l4 4v14H6zM14 3v5h4M8 12.5h8M8 15.5h8M8 18.5h5',
         sheet: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
@@ -7400,6 +7565,8 @@ window.__ModuleLoader__.load({
 
     function DocxView(props) {
       const tab = props.tab
+      const scrollRef = React.useRef(null)
+      useRememberedScroll(scrollRef, tab.path, 'docx')
       const blocks = tab.blocks || []
       if (!blocks.length) {
         return h(
@@ -7413,7 +7580,7 @@ window.__ModuleLoader__.load({
       const markers = docxMarkers(blocks)
       return h(
         'div',
-        { className: 'dide-docx' },
+        { className: 'dide-docx', ref: scrollRef },
         h(
           'div',
           { className: 'dide-docx-page' },
@@ -7543,6 +7710,7 @@ window.__ModuleLoader__.load({
       )
       const wrapRef = React.useRef(null)
       const [win, setWin] = React.useState({ start: 0, end: 62 })
+      useRememberedScroll(wrapRef, props.memoryPath || '', props.memorySlot || 'sheet')
 
       const measure = () => {
         const node = wrapRef.current
@@ -7642,11 +7810,15 @@ window.__ModuleLoader__.load({
     function SheetView(props) {
       const tab = props.tab
       const sheets = tab.sheets || []
-      const [active, setActive] = React.useState(0)
-      React.useEffect(() => {
-        setActive(0)
-      }, [tab.path])
+      const [active, setActive] = React.useState(() => {
+        const saved = recallView(tab.path, 'sheetActive')
+        const index = Number(saved && saved.index)
+        return Number.isInteger(index) && index >= 0 ? index : 0
+      })
       const index = Math.min(Math.max(active, 0), Math.max(0, sheets.length - 1))
+      React.useEffect(() => {
+        rememberView(tab.path, 'sheetActive', { index: index })
+      }, [tab.path, index])
       const sheet = sheets[index]
       if (!sheet) {
         return h(
@@ -7681,6 +7853,8 @@ window.__ModuleLoader__.load({
         h(SpreadsheetGrid, {
           sheet: sheet,
           subtitle: `${sheet.name} · ${(sheet.rows || []).length} × ${sheet.cols || 0}`,
+          memoryPath: tab.path,
+          memorySlot: 'sheet:' + index,
         }),
         tab.truncated ? h('div', { className: 'dide-sheet-note' }, t('sheet.truncated')) : null,
       )
@@ -7745,81 +7919,121 @@ window.__ModuleLoader__.load({
         h(SpreadsheetGrid, {
           sheet: sheet,
           subtitle: `${rows.length} × ${model.cols}`,
+          memoryPath: tab.path,
+          memorySlot: 'csv',
         }),
       )
     }
 
-    function readChipStyle() {
-      const candidates = ['[class*="headerActions"] > *', '[class*="headerMenuButton"]']
-      for (const selector of candidates) {
-        const node = document.querySelector(selector)
-        if (!node) continue
-        try {
-          const cs = window.getComputedStyle(node)
-          const bg = cs.backgroundColor || ''
-          const match = /rgba?\(([^)]+)\)/.exec(bg)
-          const parts = match ? match[1].split(',').map((item) => parseFloat(item)) : []
-          const alpha = parts.length >= 4 ? parts[3] : 1
-          if (!bg || bg === 'transparent' || !(alpha >= 0.04)) continue
-          return {
-            backgroundColor: bg,
-            borderRadius: cs.borderRadius,
-            color: cs.color,
-            fontSize: cs.fontSize,
-            height: cs.height,
-            paddingLeft: cs.paddingLeft,
-            paddingRight: cs.paddingRight,
-            gap: cs.columnGap === 'normal' ? '6px' : cs.columnGap,
-          }
-        } catch {
-          /* reference not measurable yet, try the next one */
-        }
-      }
-      return null
+    /* ------------------------------------------------------------- HTML preview */
+
+    // Scripts may draw the page, but the frame deliberately has no same-origin
+    // capability: a workspace HTML file must not reach DSH storage or the Host
+    // file API. Forms/modals/popups are allowed because ordinary preview pages
+    // expect them; top-level navigation is not.
+    // >>> testable:html-preview
+    const HTML_SANDBOX = 'allow-scripts allow-forms allow-modals allow-popups'
+
+    function escapeHtmlAttribute(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
     }
 
-    function useChipStyle() {
-      const [chip, setChip] = React.useState(null)
+    // Runs inside the opaque-origin preview frame. `window.scrollY` and the
+    // parent's map are on opposite sides of the sandbox, so a tiny bridge
+    // reports the document position with postMessage and restores the position
+    // captured when the tab was left. Numbers are embedded directly (never a
+    // string) so the saved value cannot inject markup.
+    function htmlPreviewScrollScript(position) {
+      const top = Math.max(0, Math.round(Number(position && position.top) || 0))
+      const left = Math.max(0, Math.round(Number(position && position.left) || 0))
+      return (
+        '<script data-dsh-ide-preview-scroll>(function(){' +
+        'var t=' + top + ',l=' + left + ',lastT=-1,lastL=-1,ready=false;' +
+        'function read(){var d=document.scrollingElement||document.documentElement;' +
+        'return{t:Math.max(0,window.scrollY||(d&&d.scrollTop)||0),l:Math.max(0,window.scrollX||(d&&d.scrollLeft)||0)}}' +
+        'function send(force){var p=read();if(!force&&p.t===lastT&&p.l===lastL)return;lastT=p.t;lastL=p.l;' +
+        'try{parent.postMessage({__dshIdeHtmlScroll:true,top:p.t,left:p.l},"*")}catch(e){}}' +
+        'function restore(){if(!ready||(!t&&!l))return;' +
+        'try{window.scrollTo({left:l,top:t,behavior:"instant"})}catch(e){try{window.scrollTo(l,t)}catch(_){}}}' +
+        'function start(){ready=true;restore();' +
+        'if(window.requestAnimationFrame){window.requestAnimationFrame(function(){restore();send(true)})}else{send(true)}}' +
+        'if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start,{once:true})}else{start()}' +
+        'window.addEventListener("load",function(){restore();send(false)},{once:true});' +
+        'window.addEventListener("scroll",function(){send(false)},{passive:true});' +
+        '})()</script>'
+      )
+    }
+
+    // srcdoc documents inherit the embedding page as their fallback URL, which
+    // would make ./style.css point at the DSH app. Plant the signed preview base
+    // as the first <base> so relative assets resolve inside the workspace. Keep
+    // a leading doctype first so the page still renders in standards mode. The
+    // scroll bridge sits before page-owned scripts so its load listener and
+    // initial restore run before the page paints its first frame.
+    function htmlPreviewDocument(source, base, position) {
+      const html = String(source == null ? '' : source)
+      if (!base) return html
+      const tag =
+        '<base href="' +
+        escapeHtmlAttribute(base) +
+        '"><meta name="referrer" content="no-referrer">' +
+        htmlPreviewScrollScript(position)
+      const doctype = /^\s*<!doctype[^>]*>/i.exec(html)
+      let at = doctype ? doctype[0].length : 0
+      const head = /<head(?:\s[^>]*)?>/i.exec(html)
+      if (head && head.index >= at) at = head.index + head[0].length
+      else if (!doctype) {
+        const htmlTag = /<html(?:\s[^>]*)?>/i.exec(html)
+        if (htmlTag) at = htmlTag.index + htmlTag[0].length
+      }
+      return html.slice(0, at) + tag + html.slice(at)
+    }
+    // <<< testable:html-preview
+
+    function HtmlView(props) {
+      const tab = props.tab
+      const iframeRef = React.useRef(null)
+      const pathRef = React.useRef(tab.path)
+      pathRef.current = tab.path
+      const doc = React.useMemo(
+        () => htmlPreviewDocument(tab.text, tab.previewBase || '', recallView(tab.path, 'html')),
+        [tab.path, tab.text, tab.previewBase],
+      )
       React.useEffect(() => {
-        let timer = 0
-        let lastKey = ''
-        const read = () => {
-          // A hidden tab has nothing to mirror; polling it was pure waste.
-          if (typeof document !== 'undefined' && document.hidden) return
-          const next = readChipStyle()
-          const key = next ? JSON.stringify(next) : ''
-          if (key === lastKey) return
-          lastKey = key
-          setChip(next)
+        const onMessage = (event) => {
+          const frame = iframeRef.current
+          if (!frame || event.source !== frame.contentWindow) return
+          const data = event.data
+          if (!data || data.__dshIdeHtmlScroll !== true) return
+          const top = Number(data.top)
+          const left = Number(data.left)
+          if (!Number.isFinite(top) || !Number.isFinite(left)) return
+          rememberView(pathRef.current, 'html', { top: Math.max(0, top), left: Math.max(0, left) })
         }
-        read()
-        // Theme/style changes arrive through attributes on the document, so a
-        // slow fallback poll is enough; querying the whole DOM + reading computed
-        // style every 2.5s used to land in the middle of scrolling frames.
-        timer = window.setInterval(read, 10000)
-        const onVisible = () => {
-          if (typeof document !== 'undefined' && !document.hidden) read()
-        }
-        document.addEventListener('visibilitychange', onVisible)
-        let observer = null
-        if (typeof MutationObserver === 'function' && document.documentElement) {
-          observer = new MutationObserver(read)
-          const filter = ['class', 'style', 'lang', 'data-theme', 'data-color-scheme', 'data-mode']
-          observer.observe(document.documentElement, { attributes: true, attributeFilter: filter })
-          if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: filter })
-        }
-        return () => {
-          window.clearInterval(timer)
-          document.removeEventListener('visibilitychange', onVisible)
-          if (observer) observer.disconnect()
-        }
+        window.addEventListener('message', onMessage)
+        return () => window.removeEventListener('message', onMessage)
       }, [])
-      return chip
+      return h(
+        'div',
+        { className: 'dide-html' },
+        h('iframe', {
+          key: tab.path,
+          ref: iframeRef,
+          className: 'dide-html-frame',
+          title: tab.name,
+          srcDoc: doc,
+          sandbox: HTML_SANDBOX,
+          referrerPolicy: 'no-referrer',
+        }),
+      )
     }
 
     function IdeButton(props) {
       const open = useStore(uiStore, (s) => s.open)
-      const chip = useChipStyle()
       return h(
         'button',
         {
@@ -7827,9 +8041,7 @@ window.__ModuleLoader__.load({
           className:
             'dide-toggle' +
             (open ? ' dide-toggle-on' : '') +
-            (chip ? ' dide-toggle-mirror' : '') +
             (props && props.floating ? ' dide-toggle-float' : ''),
-          style: chip || undefined,
           'aria-label': t('toggle.label'),
           'aria-pressed': open ? 'true' : 'false',
           // A stable hook for layout probes: the old selector matched the
@@ -7990,18 +8202,33 @@ window.__ModuleLoader__.load({
             style: { paddingLeft: 6 + depth * 12 + 'px', '--dide-depth': String(depth) },
             title: entry.path,
             'data-path': entry.path,
+            role: 'treeitem',
+            tabIndex: 0,
+            'aria-expanded': entry.dir ? expanded : undefined,
+            'aria-level': depth + 1,
             onContextMenu: (event) => openRowMenu(event, entry),
-            onClick: () => {
+            onClick: (event) => {
+              // A double click emits two click events. Let the first one toggle
+              // (or open) and ignore the second so a quick double click cannot
+              // expand and immediately collapse the folder again.
+              if (event.detail > 1) return
               if (entry.dir) toggleDir(entry.path)
               else void openFile(entry.path)
             },
-            onDoubleClick: () => {
+            onKeyDown: (event) => {
+              if (event.target !== event.currentTarget) return
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
               if (entry.dir) toggleDir(entry.path)
+              else void openFile(entry.path)
             },
           },
           h(
             'span',
-            { className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : '') },
+            {
+              className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : ''),
+              'aria-hidden': 'true',
+            },
             h(Icon, { name: 'chevron' }),
           ),
           h(
@@ -8406,7 +8633,11 @@ window.__ModuleLoader__.load({
               className: 'dide-tree-wrap',
               style: showing ? { flex: treeRatio + ' 1 0' } : undefined,
             },
-            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root, scrollRef: treeRef })),
+            h(
+              'div',
+              { className: 'dide-tree', ref: treeRef, role: 'tree', 'aria-label': root ? nameOf(root) || root : undefined },
+              h(MemoTreeRows, { root, scrollRef: treeRef }),
+            ),
             // Same overlay scrollbar as the editor: one component, one palette.
             h(VScroll, { targetRef: treeRef, flag: root || '', version: treeVersion }),
           ),
@@ -8830,6 +9061,8 @@ window.__ModuleLoader__.load({
       const textareaRef = React.useRef(null)
       const readerRef = React.useRef(null)
       const readerContentRef = React.useRef(null)
+      const previewRef = React.useRef(null)
+      const markdownRef = React.useRef(null)
       const gutterRef = React.useRef(null)
       const highlightRef = React.useRef(null)
       const minimapRef = React.useRef(null)
@@ -9605,12 +9838,23 @@ window.__ModuleLoader__.load({
       // Only the plain-code preview stops at PREVIEW_LINES: markdown renders the
       // whole text and the CSV grid virtualises itself, so the note would lie.
       const plainPreview =
-        Boolean(tab) && isTextTab(tab) && tab.kind !== 'markdown' && !isTableText(tab) && tab.mode === 'preview'
+        Boolean(tab) &&
+        isTextTab(tab) &&
+        tab.kind !== 'markdown' &&
+        tab.kind !== 'html' &&
+        !isTableText(tab) &&
+        tab.mode === 'preview'
       const previewRows = React.useMemo(() => {
         if (!plainPreview) return []
         return previewRowsFor(doc, plainMode, lines, PREVIEW_LINES)
       }, [plainPreview, plainMode, doc, lines])
       const previewClipped = doc.lineCount > PREVIEW_LINES
+      useRememberedScroll(previewRef, plainPreview ? tab.path : '', 'preview')
+      useRememberedScroll(
+        markdownRef,
+        tab && tab.kind === 'markdown' && tab.mode === 'preview' ? tab.path : '',
+        'markdown',
+      )
 
       // Rendered lines are cached by their own text. Typing edits one line, so
       // every other line hands back the same element array as last render and
@@ -10837,6 +11081,13 @@ window.__ModuleLoader__.load({
           : null
 
       const toolBars = findBar || replaceRow || gotoBar ? h('div', { className: 'dide-find-wrap' }, gotoBar, findBar, replaceRow) : null
+      // The browser's built-in PDF viewer owns its internal scroll offset and
+      // resets it when the iframe is hidden or remounted. Keep every open PDF
+      // layer mounted and full-size; the active non-PDF view is an opaque layer
+      // above it, so switching to another file and back preserves the viewer's
+      // internal page position without touching the plugin-less PDF document.
+      const pdfTabs = state.tabs.filter((item) => item.kind === 'pdf')
+      const pdfActive = Boolean(tab && tab.kind === 'pdf')
 
       return h(
         'div',
@@ -10974,10 +11225,16 @@ window.__ModuleLoader__.load({
           ),
         ),
         toolBars,
-        tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
-        tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
-        tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
-        tab && tab.kind === 'sheet' ? h(SheetView, { tab: tab }) : null,
+        h(
+          'div',
+          { className: 'dide-editor-body' },
+          !pdfActive
+            ? h(
+                'div',
+                { className: 'dide-view-layer' },
+        tab && tab.kind === 'image' ? h(ImageView, { key: tab.path, tab: tab }) : null,
+        tab && tab.kind === 'docx' ? h(DocxView, { key: tab.path, tab: tab }) : null,
+        tab && tab.kind === 'sheet' ? h(SheetView, { key: tab.path, tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -10988,15 +11245,18 @@ window.__ModuleLoader__.load({
             )
           : null,
         tab && tab.kind !== 'image' && tab.kind === 'markdown' && tab.mode === 'preview'
-          ? h('div', { className: 'dide-md' }, renderMarkdown(tab.text))
+          ? h('div', { className: 'dide-md', ref: markdownRef }, renderMarkdown(tab.text))
           : null,
-        tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
+        tab && tab.kind === 'html' && tab.mode === 'preview' ? h(HtmlView, { tab: tab }) : null,
+        tab &&
+        isTextTab(tab) &&
+        !((tab.kind === 'markdown' || tab.kind === 'html') && tab.mode === 'preview')
           ? tab.mode === 'preview'
             ? isTableText(tab)
               ? h(CsvView, { tab: tab })
               : h(
                 'div',
-                { className: 'dide-preview-wrap' },
+                { className: 'dide-preview-wrap', ref: previewRef },
                 h(
                   'pre',
                   { className: 'dide-preview' },
@@ -11255,6 +11515,20 @@ window.__ModuleLoader__.load({
         tab
           ? null
           : h(WelcomePane),
+              )
+            : null,
+          pdfTabs.map((item) =>
+            h(
+              'div',
+              {
+                key: 'pdf-layer:' + item.path,
+                className: 'dide-pdf-layer' + (pdfActive && tab && tab.path === item.path ? ' is-on' : ''),
+                'aria-hidden': pdfActive && tab && tab.path === item.path ? undefined : 'true',
+              },
+              h(PdfView, { tab: item }),
+            ),
+          ),
+        ),
         tab && tab.stale
           ? h(
               'div',
@@ -13987,6 +14261,7 @@ window.__ModuleLoader__.load({
 .dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
 .dide-row:hover{background:var(--dide-hover)}
+.dide-row:focus-visible{outline:1px solid var(--dide-accent);outline-offset:-1px;background:var(--dide-hover)}
 /* Reveal-in-tree flash: the row is scrolled into view and briefly tinted. */
 .dide-row.is-flash{background:color-mix(in srgb,var(--dide-accent) 26%,transparent);transition:background .18s ease}
 .dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
@@ -14011,6 +14286,13 @@ window.__ModuleLoader__.load({
 .dide-hit-text{font-family:var(--dide-mono);font-size:11.5px;color:var(--dide-label-2);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dide-editor{display:flex;flex-direction:column;min-height:0;flex:1}
+.dide-editor-body{flex:1;min-height:0;min-width:0;position:relative;display:flex;flex-direction:column;isolation:isolate}
+.dide-view-layer{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;position:relative;z-index:2;
+  background:var(--dsw-alias-bg-base,#101216)}
+/* Open PDF viewers stay full-size underneath instead of display:none: Chromium's
+   built-in viewer resets its internal scroll when its frame is hidden/remounted. */
+.dide-pdf-layer{position:absolute;inset:0;z-index:1;display:flex;min-width:0;min-height:0;pointer-events:none;background:var(--dsw-alias-bg-base,#101216)}
+.dide-pdf-layer.is-on{z-index:4;pointer-events:auto}
 .dide-tabs-row{display:flex;align-items:center;flex:none;flex-wrap:nowrap;overflow:hidden;
   border-bottom:1px solid var(--dide-border)}
 .dide-tabs{display:flex;align-items:center;gap:2px;min-height:34px;padding:0 6px;flex:1;min-width:0;
@@ -14125,8 +14407,14 @@ window.__ModuleLoader__.load({
 [data-dsh-ide-moved="content"]{position:relative!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:100%!important;max-height:none!important;flex:1 1 auto!important;min-height:0!important;margin:0!important;
   padding:0!important;border:none!important;border-radius:0!important;box-shadow:none!important;transform:none!important;
-  overflow:auto!important;background:transparent!important}
-[data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow:auto!important}
+  overflow:hidden!important;background:transparent!important}
+[data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow-y:auto!important;overflow-x:hidden!important}
+/* The native chat reserves its bottom arrow above an in-scrollport composer.
+   This IDE moves the composer into its own footer below the transcript, so the
+   scrollport already ends above the input card: adding --dsh-composer-height a
+   second time left the arrow floating ~150px too high. DSH's CSS-module class
+   carries a build hash (the stable suffix is _toBottomSlot). */
+[data-dsh-ide-moved="content"] [class*="_toBottomSlot"]{bottom:12px!important}
 [data-dsh-ide-moved="composer"]{position:static!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:auto!important;max-height:none!important;min-height:0!important;margin:0!important;border:none!important;
   box-shadow:none!important;transform:none!important;background:transparent!important;
@@ -14207,6 +14495,12 @@ window.__ModuleLoader__.load({
   background:var(--dide-surface-2);color-scheme:light}
 .dide-pdf-bar{z-index:3}
 .dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
+/* HTML preview: a real browser frame fills the pane, with its own document
+   styles and scripts isolated inside the sandboxed origin. */
+.dide-html{flex:1 1 auto;min-height:0;min-width:0;position:relative;display:block;
+  background:#fff;overflow:hidden}
+.dide-html-frame{position:absolute;inset:0;width:100%;height:100%;border:none;display:block;
+  background:#fff;color-scheme:light}
 /* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
@@ -14299,18 +14593,18 @@ window.__ModuleLoader__.load({
    wins the cascade no matter where the base banner rule is declared. */
 .dide-banner.dide-banner-quiet{color:var(--dide-label-3);background:var(--dide-surface-2);
   border-top-color:var(--dide-border)}
-.dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
-  cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
-  border:1px solid var(--dide-border);background:var(--dide-hover);color:var(--dide-label-2);
-  transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
-.dide-toggle:hover{background:var(--dide-hover-2);border-color:var(--dide-border-2);color:var(--dide-label)}
-.dide-toggle:active{transform:translateY(.5px)}
+.dide-toggle{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px 0 8px;
+  border-radius:var(--dsw-radius-sm,8px);border:0;background:transparent;
+  color:var(--dsw-alias-label-secondary,var(--dide-label-2));
+  cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:18px;white-space:nowrap;
+  transition:background .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
+.dide-toggle:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dide-hover));
+  color:var(--dsw-alias-label-primary,var(--dide-label))}
+.dide-toggle:active{background:var(--dsw-alias-interactive-bg-active,var(--dide-hover-2));transform:translateY(.5px)}
 .dide-toggle:focus-visible{outline:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--dide-accent) 45%,transparent)}
-.dide-toggle-mirror{border-color:transparent;background:transparent}
-.dide-toggle-on{color:var(--dide-accent);border-color:var(--dide-accent);
-  background:color-mix(in srgb,var(--dide-accent) 18%,transparent);
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dide-accent) 25%,transparent)}
-.dide-toggle-on:hover{background:color-mix(in srgb,var(--dide-accent) 26%,transparent)}
+.dide-toggle-on{color:var(--dsw-alias-label-primary,var(--dide-label));
+  background:var(--dsw-alias-interactive-bg-hover,var(--dide-hover))}
+.dide-toggle-on:hover{background:var(--dsw-alias-interactive-bg-active,var(--dide-hover-2))}
 .dide-glyph{flex:0 0 auto;display:block}
 .dide-toggle-label{font-weight:500}
 .dide-node{display:block}
@@ -14318,7 +14612,7 @@ window.__ModuleLoader__.load({
 .dide-live-dot{width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
 .dide-toggle-float{position:fixed;top:9px;right:14px;z-index:46;height:28px;padding:0 12px 0 10px;border-radius:9px;
   -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
-  background:var(--dsw-alias-bg-overlay,#1a1d23);border-color:var(--dide-border-2);
+  background:var(--dsw-alias-bg-overlay,#1a1d23);border:1px solid var(--dide-border-2);
   box-shadow:0 6px 20px color-mix(in srgb,#000 30%,transparent)}
 
 /* ---- tabs: active underline + overflow fade ---- */
@@ -14447,11 +14741,12 @@ window.__ModuleLoader__.load({
           )
           report('slot-launcher-ok')
 
-          // The utilities list renders immediately before the shipped "更多操作"
-          // button, so a last-ordered utility lands directly to its left.
+          // Shipped Session utilities start with the "显示会话面板" toggle
+          // (order -10). Registering before it makes IDE the leftmost utility,
+          // directly to the left of that toggle.
           ctx.slots.inject('conversation.session.header.utilities', () =>
             ctx.slots.register(
-              { name: 'conversation.session.header.utilities', id: 'dsh-ide-toggle', order: 999 },
+              { name: 'conversation.session.header.utilities', id: 'dsh-ide-toggle', order: -100 },
               guard(IdeToggle),
             ),
           )

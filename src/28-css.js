@@ -160,6 +160,7 @@
 .dide-tree::-webkit-scrollbar{width:0;height:0}
 .dide-row{display:flex;align-items:center;gap:4px;height:23px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden}
 .dide-row:hover{background:var(--dide-hover)}
+.dide-row:focus-visible{outline:1px solid var(--dide-accent);outline-offset:-1px;background:var(--dide-hover)}
 /* Reveal-in-tree flash: the row is scrolled into view and briefly tinted. */
 .dide-row.is-flash{background:color-mix(in srgb,var(--dide-accent) 26%,transparent);transition:background .18s ease}
 .dide-row-active{background:color-mix(in srgb,var(--dide-accent) 20%,transparent)}
@@ -184,6 +185,13 @@
 .dide-hit-text{font-family:var(--dide-mono);font-size:11.5px;color:var(--dide-label-2);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dide-editor{display:flex;flex-direction:column;min-height:0;flex:1}
+.dide-editor-body{flex:1;min-height:0;min-width:0;position:relative;display:flex;flex-direction:column;isolation:isolate}
+.dide-view-layer{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;position:relative;z-index:2;
+  background:var(--dsw-alias-bg-base,#101216)}
+/* Open PDF viewers stay full-size underneath instead of display:none: Chromium's
+   built-in viewer resets its internal scroll when its frame is hidden/remounted. */
+.dide-pdf-layer{position:absolute;inset:0;z-index:1;display:flex;min-width:0;min-height:0;pointer-events:none;background:var(--dsw-alias-bg-base,#101216)}
+.dide-pdf-layer.is-on{z-index:4;pointer-events:auto}
 .dide-tabs-row{display:flex;align-items:center;flex:none;flex-wrap:nowrap;overflow:hidden;
   border-bottom:1px solid var(--dide-border)}
 .dide-tabs{display:flex;align-items:center;gap:2px;min-height:34px;padding:0 6px;flex:1;min-width:0;
@@ -298,8 +306,14 @@
 [data-dsh-ide-moved="content"]{position:relative!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:100%!important;max-height:none!important;flex:1 1 auto!important;min-height:0!important;margin:0!important;
   padding:0!important;border:none!important;border-radius:0!important;box-shadow:none!important;transform:none!important;
-  overflow:auto!important;background:transparent!important}
-[data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow:auto!important}
+  overflow:hidden!important;background:transparent!important}
+[data-dsh-ide-moved="content"] [data-conversation-scroll]{min-height:0!important;overflow-y:auto!important;overflow-x:hidden!important}
+/* The native chat reserves its bottom arrow above an in-scrollport composer.
+   This IDE moves the composer into its own footer below the transcript, so the
+   scrollport already ends above the input card: adding --dsh-composer-height a
+   second time left the arrow floating ~150px too high. DSH's CSS-module class
+   carries a build hash (the stable suffix is _toBottomSlot). */
+[data-dsh-ide-moved="content"] [class*="_toBottomSlot"]{bottom:12px!important}
 [data-dsh-ide-moved="composer"]{position:static!important;inset:auto!important;width:100%!important;max-width:100%!important;
   height:auto!important;max-height:none!important;min-height:0!important;margin:0!important;border:none!important;
   box-shadow:none!important;transform:none!important;background:transparent!important;
@@ -380,6 +394,12 @@
   background:var(--dide-surface-2);color-scheme:light}
 .dide-pdf-bar{z-index:3}
 .dide-zoom-fit.is-on{background:var(--dide-hover);color:var(--dide-label);font-weight:600}
+/* HTML preview: a real browser frame fills the pane, with its own document
+   styles and scripts isolated inside the sandboxed origin. */
+.dide-html{flex:1 1 auto;min-height:0;min-width:0;position:relative;display:block;
+  background:#fff;overflow:hidden}
+.dide-html-frame{position:absolute;inset:0;width:100%;height:100%;border:none;display:block;
+  background:#fff;color-scheme:light}
 /* The Aa toggle: same box as the icon buttons, text instead of a glyph. */
 /* Word: read-only rendering of the blocks the Host extracted. */
 .dide-docx{flex:1;min-height:0;overflow:auto;padding:20px 30px 60px;color:var(--dide-label)}
@@ -472,18 +492,18 @@
    wins the cascade no matter where the base banner rule is declared. */
 .dide-banner.dide-banner-quiet{color:var(--dide-label-3);background:var(--dide-surface-2);
   border-top-color:var(--dide-border)}
-.dide-toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px 0 8px;border-radius:9px;border:1px solid transparent;
-  cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:1;white-space:nowrap;
-  border:1px solid var(--dide-border);background:var(--dide-hover);color:var(--dide-label-2);
-  transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
-.dide-toggle:hover{background:var(--dide-hover-2);border-color:var(--dide-border-2);color:var(--dide-label)}
-.dide-toggle:active{transform:translateY(.5px)}
+.dide-toggle{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px 0 8px;
+  border-radius:var(--dsw-radius-sm,8px);border:0;background:transparent;
+  color:var(--dsw-alias-label-secondary,var(--dide-label-2));
+  cursor:pointer;font-family:inherit;font-size:12px;font-weight:500;letter-spacing:.2px;line-height:18px;white-space:nowrap;
+  transition:background .15s ease,color .15s ease,box-shadow .15s ease,transform .06s ease}
+.dide-toggle:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dide-hover));
+  color:var(--dsw-alias-label-primary,var(--dide-label))}
+.dide-toggle:active{background:var(--dsw-alias-interactive-bg-active,var(--dide-hover-2));transform:translateY(.5px)}
 .dide-toggle:focus-visible{outline:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--dide-accent) 45%,transparent)}
-.dide-toggle-mirror{border-color:transparent;background:transparent}
-.dide-toggle-on{color:var(--dide-accent);border-color:var(--dide-accent);
-  background:color-mix(in srgb,var(--dide-accent) 18%,transparent);
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dide-accent) 25%,transparent)}
-.dide-toggle-on:hover{background:color-mix(in srgb,var(--dide-accent) 26%,transparent)}
+.dide-toggle-on{color:var(--dsw-alias-label-primary,var(--dide-label));
+  background:var(--dsw-alias-interactive-bg-hover,var(--dide-hover))}
+.dide-toggle-on:hover{background:var(--dsw-alias-interactive-bg-active,var(--dide-hover-2))}
 .dide-glyph{flex:0 0 auto;display:block}
 .dide-toggle-label{font-weight:500}
 .dide-node{display:block}
@@ -491,7 +511,7 @@
 .dide-live-dot{width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
 .dide-toggle-float{position:fixed;top:9px;right:14px;z-index:46;height:28px;padding:0 12px 0 10px;border-radius:9px;
   -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
-  background:var(--dsw-alias-bg-overlay,#1a1d23);border-color:var(--dide-border-2);
+  background:var(--dsw-alias-bg-overlay,#1a1d23);border:1px solid var(--dide-border-2);
   box-shadow:0 6px 20px color-mix(in srgb,#000 30%,transparent)}
 
 /* ---- tabs: active underline + overflow fade ---- */

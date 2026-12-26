@@ -98,8 +98,6 @@
       setMessage(t('msg.openingWorkspace', { title: item.title }))
       await refreshTree()
       if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(item.path)
-      if (token !== workspaceSwitchToken) return
       await followWorkspace(item.id, item.title, item.path)
     }
 
@@ -119,8 +117,6 @@
       editorStore.set({ tabs: [], active: null })
       setMessage(t('msg.openingSession', { title: session.blank ? t('msg.newSessionOf', { title: item.title }) : session.title }))
       await refreshTree()
-      if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(item.path)
       if (token !== workspaceSwitchToken) return
       await followSession(session.id, session.title, item.path)
     }
@@ -162,8 +158,6 @@
       setMessage(t(prefixKey, { title }))
       pickerStore.set({ busy: false })
       await refreshTree()
-      if (token !== workspaceSwitchToken) return
-      await expandFirstLevel(path)
       if (token !== workspaceSwitchToken) return
       // Bring the conversation along: the app switches to a session that belongs
       // to this workspace, exactly like clicking it in the sidebar. Without this
@@ -222,7 +216,6 @@
           if (uiStore.get().root !== path) {
             uiStore.set({ root: path })
             await refreshTree()
-            await expandFirstLevel(path)
           }
         }
         setMessage(t('msg.switched', { label }))
@@ -299,16 +292,4 @@
         return
       }
       if (picked.path) await applyRoot(picked.path)
-    }
-
-    // Entering the IDE should show structure, not one column of closed folders:
-    // the first level opens itself, capped so a wide repo cannot fan out.
-    async function expandFirstLevel(root) {
-      const entries = treeStore.get().entries[root] || []
-      const dirs = entries.filter((entry) => entry.dir).slice(0, 12)
-      if (!dirs.length) return
-      const expanded = { ...treeStore.get().expanded }
-      for (const dir of dirs) expanded[dir.path] = true
-      treeStore.set({ expanded })
-      await loadDirs(dirs.map((dir) => dir.path), false, 4)
     }

@@ -5,18 +5,32 @@
       // zoom 0 means "fit the window"; any other value is an explicit scale of
       // the natural pixels. x/y pan both the image and the checkerboard, so the
       // stage behaves like one infinite canvas.
-      const [view, setView] = React.useState({ zoom: 0, x: 0, y: 0 })
+      const [view, setView] = React.useState(() => {
+        const saved = recallView(tab.path, 'image')
+        const zoom = Number(saved && saved.zoom)
+        const x = Number(saved && saved.x)
+        const y = Number(saved && saved.y)
+        if (Number.isFinite(zoom) && zoom >= 0 && zoom <= 8 && Number.isFinite(x) && Number.isFinite(y)) {
+          return { zoom: zoom, x: x, y: y }
+        }
+        return { zoom: 0, x: 0, y: 0 }
+      })
       const [fit, setFit] = React.useState(0)
       const stageRef = React.useRef(null)
       const imgRef = React.useRef(null)
       const dragRef = React.useRef(null)
+      const viewRef = React.useRef(view)
+      viewRef.current = view
       const explicit = view.zoom > 0
       const scale = view.zoom > 0 ? view.zoom : fit || 1
 
       React.useEffect(() => {
-        setView({ zoom: 0, x: 0, y: 0 })
-        setFit(0)
+        return () => rememberView(tab.path, 'image', viewRef.current)
       }, [tab.path])
+
+      React.useEffect(() => {
+        rememberView(tab.path, 'image', view)
+      }, [tab.path, view.zoom, view.x, view.y])
 
       // The un-zoomed image is laid out by max-width/max-height, so the scale we
       // must anchor the first wheel step to is the one CSS actually produced.
@@ -142,6 +156,7 @@
         edit: 'M4 20h4l10-10-4-4L4 16zM14 6l4 4',
         image: 'M4 5h16v14H4zM4 15l4.5-4.5 3.5 3.5 3-3L20 15M9 9.5a1 1 0 100-2 1 1 0 000 2',
         markdown: 'M4 6h16v12H4zM7 15V9l2 2 2-2v6M15 9v6M13 13l2 2 2-2',
+        html: 'M4 5h16v14H4zM8 9l-2 3 2 3M16 9l2 3-2 3M13.5 8l-3 8',
         pdf: 'M6 3h8l4 4v14H6zM14 3v5h4M8.5 17v-5h1.2a1.3 1.3 0 010 2.6H8.5M12.5 17v-5h1a1.7 1.7 0 010 5z',
         docx: 'M6 3h8l4 4v14H6zM14 3v5h4M8 12.5h8M8 15.5h8M8 18.5h5',
         sheet: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',

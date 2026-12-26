@@ -121,18 +121,33 @@
             style: { paddingLeft: 6 + depth * 12 + 'px', '--dide-depth': String(depth) },
             title: entry.path,
             'data-path': entry.path,
+            role: 'treeitem',
+            tabIndex: 0,
+            'aria-expanded': entry.dir ? expanded : undefined,
+            'aria-level': depth + 1,
             onContextMenu: (event) => openRowMenu(event, entry),
-            onClick: () => {
+            onClick: (event) => {
+              // A double click emits two click events. Let the first one toggle
+              // (or open) and ignore the second so a quick double click cannot
+              // expand and immediately collapse the folder again.
+              if (event.detail > 1) return
               if (entry.dir) toggleDir(entry.path)
               else void openFile(entry.path)
             },
-            onDoubleClick: () => {
+            onKeyDown: (event) => {
+              if (event.target !== event.currentTarget) return
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
               if (entry.dir) toggleDir(entry.path)
+              else void openFile(entry.path)
             },
           },
           h(
             'span',
-            { className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : '') },
+            {
+              className: 'dide-caret' + (entry.dir ? '' : ' dide-caret-hidden') + (expanded ? ' dide-caret-open' : ''),
+              'aria-hidden': 'true',
+            },
             h(Icon, { name: 'chevron' }),
           ),
           h(
@@ -537,7 +552,11 @@
               className: 'dide-tree-wrap',
               style: showing ? { flex: treeRatio + ' 1 0' } : undefined,
             },
-            h('div', { className: 'dide-tree', ref: treeRef }, h(MemoTreeRows, { root, scrollRef: treeRef })),
+            h(
+              'div',
+              { className: 'dide-tree', ref: treeRef, role: 'tree', 'aria-label': root ? nameOf(root) || root : undefined },
+              h(MemoTreeRows, { root, scrollRef: treeRef }),
+            ),
             // Same overlay scrollbar as the editor: one component, one palette.
             h(VScroll, { targetRef: treeRef, flag: root || '', version: treeVersion }),
           ),

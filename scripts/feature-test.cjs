@@ -209,6 +209,208 @@ const tools = load('edit-tools', {}, [
   check('activating a link yields the parsed location', activated && activated.path === 'src/中a.ts' && activated.line === 12 && activated.col === 3, JSON.stringify(activated))
 }
 
+console.log('\n--- HTML preview ---')
+const htmlView = load('html-preview', {}, ['HTML_SANDBOX', 'htmlPreviewDocument', 'htmlPreviewScrollScript'])
+{
+  const sandbox = htmlView.HTML_SANDBOX.split(/\s+/)
+  check(
+    'HTML preview runs scripts in a sandbox without same-origin access',
+    sandbox.includes('allow-scripts') && !sandbox.includes('allow-same-origin'),
+    htmlView.HTML_SANDBOX,
+  )
+  const base = '/dsh-ide/preview/signed.token/site/'
+  const source = '<!doctype html>\n<html><head><title>t</title></head><body><h1>ok</h1></body></html>'
+  const doc = htmlView.htmlPreviewDocument(source, base)
+  check(
+    'base is injected into head and keeps the doctype first',
+    doc.startsWith('<!doctype html>') &&
+      doc.indexOf('<base href="' + base + '">') > doc.indexOf('<head>') &&
+      doc.indexOf('<base href="' + base + '">') < doc.indexOf('<title>'),
+    doc,
+  )
+  check(
+    'the original document remains intact around the injected base',
+    doc.includes('<title>t</title>') && doc.includes('<body><h1>ok</h1></body>'),
+  )
+  check(
+    'the HTML preview injects its scroll bridge before page scripts',
+    doc.indexOf('<base href="' + base + '">') < doc.indexOf('<script data-dsh-ide-preview-scroll>') &&
+      doc.indexOf('<script data-dsh-ide-preview-scroll>') < doc.indexOf('<title>'),
+    doc,
+  )
+  const noHead = '<html><body>x</body></html>'
+  const doc2 = htmlView.htmlPreviewDocument(noHead, base)
+  check(
+    'a document without head receives base and bridge right after its html opening tag',
+    doc2.startsWith('<html><base href="' + base + '"><meta name="referrer" content="no-referrer"><script data-dsh-ide-preview-scroll>') &&
+      doc2.endsWith('<body>x</body></html>'),
+    doc2,
+  )
+  const scrolled = htmlView.htmlPreviewDocument(source, base, { top: 432.6, left: 7 })
+  check(
+    'saved HTML preview position is embedded as sanitized numbers for restore',
+    scrolled.includes('var t=433,l=7,') && scrolled.includes('window.scrollTo({left:l,top:t,behavior:"instant"})'),
+    scrolled.slice(0, 520),
+  )
+  const unsafePosition = htmlView.htmlPreviewDocument(source, base, { top: '12);alert(1);//', left: -5 })
+  check(
+    'non-numeric or negative HTML scroll coordinates cannot inject script text',
+    unsafePosition.includes('var t=0,l=0,') && !unsafePosition.includes('alert(1)'),
+    unsafePosition.slice(0, 520),
+  )
+  const escaped = htmlView.htmlPreviewDocument(
+    '<!doctype html><head></head>',
+    '/dsh-ide/preview/a"b&c/',
+  )
+  check(
+    'base href escapes attribute metacharacters',
+    escaped.includes('href="/dsh-ide/preview/a&quot;b&amp;c/"'),
+    escaped,
+  )
+  check('no base leaves the HTML source byte-for-byte untouched', htmlView.htmlPreviewDocument(source, '') === source)
+  const upper = htmlView.htmlPreviewDocument('<!DOCTYPE HTML><HTML><HEAD><TITLE>x</TITLE></HEAD></HTML>', base)
+  check(
+    'doctype/head detection is case-insensitive',
+    upper.startsWith('<!DOCTYPE HTML>') && upper.includes('<HEAD><base href="' + base + '">'),
+    upper,
+  )
+  const beforeDoctype = htmlView.htmlPreviewDocument('  <!doctype html><head></head>', base)
+  check(
+    'leading whitespace before a doctype stays before it',
+    beforeDoctype.startsWith('  <!doctype html><head><base href="' + base + '">'),
+    beforeDoctype,
+  )
+}
+
+console.log('\n--- directory tree defaults ---')
+const treeDefaults = load('tree-defaults', {}, ['TREE_STATE_VERSION', 'restoredExpandedState'])
+{
+  check('tree snapshot version is bumped for the collapsed default', treeDefaults.TREE_STATE_VERSION === 2)
+  const oldSnapshot = { expanded: { 'C:\\repo': true, 'C:\\repo\\src': true } }
+  const fromOld = treeDefaults.restoredExpandedState(oldSnapshot)
+  check(
+    'a snapshot from the auto-expand version restores no folders',
+    Object.keys(fromOld).length === 0,
+    JSON.stringify(fromOld),
+  )
+  check('a missing snapshot starts collapsed', Object.keys(treeDefaults.restoredExpandedState(null)).length === 0)
+  const current = {
+    treeVersion: treeDefaults.TREE_STATE_VERSION,
+    expanded: { 'C:\\repo': true, 'C:\\repo\\src': true, 'C:\\repo\\off': false, '': true },
+  }
+  const restored = treeDefaults.restoredExpandedState(current)
+  check(
+    'only explicit open folders from the current snapshot are restored',
+    restored['C:\\repo'] === true &&
+      restored['C:\\repo\\src'] === true &&
+      !('C:\\repo\\off' in restored) &&
+      !('' in restored) &&
+      Object.keys(restored).length === 2,
+    JSON.stringify(restored),
+  )
+  check('the restored map is a copy, not the saved object', restored !== current.expanded)
+  check(
+    'malformed expansion maps fall back to collapsed',
+    Object.keys(treeDefaults.restoredExpandedState({ treeVersion: 2, expanded: [] })).length === 0 &&
+      Object.keys(treeDefaults.restoredExpandedState({ treeVersion: 2, expanded: null })).length === 0,
+  )
+}
+
+console.log('\n--- per-file view position memory ---')
+{
+  const editorScroll = new Map()
+  const viewMemory = new Map()
+  const store = load(
+    'scroll-store',
+    { editorScroll, viewMemory, SCROLL_MEMORY_LIMIT: 3 },
+    [
+      'cloneMemoryValue',
+      'rememberView',
+      'recallView',
+      'snapshotScrollMemory',
+      'restoreScrollMemory',
+      'remapScrollMemory',
+    ],
+  )
+  store.rememberView('C:\\repo\\a.html', 'html', { top: 120.4, left: 3, junk: 'ignored' })
+  store.rememberView('C:\\repo\\a.html', 'image', { zoom: 1.5, x: -20, y: 30 })
+  const htmlPos = store.recallView('C:\\repo\\a.html', 'html')
+  check(
+    'view positions keep numeric scroll data per file and slot',
+    htmlPos && htmlPos.top === 120.4 && htmlPos.left === 3 && !('junk' in htmlPos),
+    JSON.stringify(htmlPos),
+  )
+  htmlPos.top = 999
+  check('recalled positions are copies, not live stored objects', store.recallView('C:\\repo\\a.html', 'html').top === 120.4)
+  const imagePos = store.recallView('C:\\repo\\a.html', 'image')
+  check(
+    'image zoom and negative pan offsets are preserved',
+    imagePos && imagePos.zoom === 1.5 && imagePos.x === -20 && imagePos.y === 30,
+    JSON.stringify(imagePos),
+  )
+  store.rememberView('C:\\repo\\b.md', 'markdown', { top: 50, left: 0 })
+  store.rememberView('C:\\repo\\c.csv', 'csv', { top: 9, left: 2 })
+  store.rememberView('C:\\repo\\d.docx', 'docx', { top: 11 })
+  check(
+    'the view memory evicts the least recently touched file past its limit',
+    viewMemory.size === 3 && !viewMemory.has('C:\\repo\\a.html') && viewMemory.has('C:\\repo\\d.docx'),
+    [...viewMemory.keys()].join(','),
+  )
+  editorScroll.set('C:\\repo\\a.html', { top: 300, left: 10 })
+  const snapshot = store.snapshotScrollMemory()
+  check(
+    'snapshot contains both source-editor and view positions',
+    snapshot.editor.length === 1 && snapshot.editor[0][1].top === 300 && snapshot.views.length === 3,
+    JSON.stringify(snapshot),
+  )
+  const editor2 = new Map()
+  const view2 = new Map()
+  const restoredStore = load(
+    'scroll-store',
+    { editorScroll: editor2, viewMemory: view2, SCROLL_MEMORY_LIMIT: 3 },
+    ['restoreScrollMemory', 'recallView'],
+  )
+  restoredStore.restoreScrollMemory(JSON.parse(JSON.stringify(snapshot)))
+  check(
+    'a JSON round-tripped snapshot restores source and preview positions',
+    editor2.get('C:\\repo\\a.html').top === 300 &&
+      restoredStore.recallView('C:\\repo\\b.md', 'markdown').top === 50 &&
+      restoredStore.recallView('C:\\repo\\d.docx', 'docx').top === 11,
+    JSON.stringify([...view2.entries()]),
+  )
+  restoredStore.restoreScrollMemory({ editor: [['bad', { top: 'nan' }]], views: [['bad2', []]] })
+  check('malformed persisted positions are ignored', !editor2.has('bad') && !view2.has('bad2'))
+
+  store.remapScrollMemory((value) => value.replace('repo', 'moved'))
+  check(
+    'renaming a file or folder remaps all of its remembered views',
+    !viewMemory.has('C:\\repo\\d.docx') && Boolean(store.recallView('C:\\moved\\d.docx', 'docx')),
+    [...viewMemory.keys()].join(','),
+  )
+
+  const remembered = new Map()
+  const scrollHelpers = load(
+    'scroll-memory',
+    {
+      rememberView: (path, slot, value) => remembered.set(path + '|' + slot, value),
+      recallView: (path, slot) => remembered.get(path + '|' + slot) || null,
+    },
+    ['rememberScroll', 'restoreScroll'],
+  )
+  const node = { scrollTop: 222, scrollLeft: 33 }
+  scrollHelpers.rememberScroll('C:\\repo\\a.md', 'markdown', node)
+  check(
+    'rememberScroll records the node offsets under its file and slot',
+    remembered.get('C:\\repo\\a.md|markdown').top === 222 && remembered.get('C:\\repo\\a.md|markdown').left === 33,
+  )
+  node.scrollTop = 0
+  node.scrollLeft = 0
+  scrollHelpers.restoreScroll('C:\\repo\\a.md', 'markdown', node)
+  check('restoreScroll puts a returned view back at its remembered offsets', node.scrollTop === 222 && node.scrollLeft === 33)
+  scrollHelpers.restoreScroll('C:\\repo\\new.md', 'markdown', node)
+  check('a file with no remembered position starts at the top-left', node.scrollTop === 0 && node.scrollLeft === 0)
+}
+
 console.log('\n--- draft backup storage ---')
 class MemoryStorage {
   constructor() {
@@ -358,6 +560,16 @@ const guards = [
     })(),
   ],
   ['Ctrl+G opens the go-to prompt', /event\.key\.toLowerCase\(\) === 'g'/.test(code) && /gotoStore\.set\(\{ open: true/.test(code) && /parseGotoSpec\(goto\.value/.test(code)],
+  [
+    'IDE header button is leftmost and matches native ghost-button surfaces',
+    /id: 'dsh-ide-toggle', order: -100/.test(code) &&
+      !/readChipStyle|useChipStyle|dide-toggle-mirror/.test(code) &&
+      /\.dide-toggle\{[^}]*background:transparent;/.test(code) &&
+      /\.dide-toggle:hover\{[^}]*background:var\(--dsw-alias-interactive-bg-hover,var\(--dide-hover\)\)/.test(code) &&
+      /\.dide-toggle:active\{[^}]*background:var\(--dsw-alias-interactive-bg-active,var\(--dide-hover-2\)\)/.test(code) &&
+      /\.dide-toggle-on\{[^}]*background:var\(--dsw-alias-interactive-bg-hover,var\(--dide-hover\)\)/.test(code) &&
+      /\.dide-toggle-on:hover\{[^}]*background:var\(--dsw-alias-interactive-bg-active,var\(--dide-hover-2\)\)/.test(code),
+  ],
   ['terminal sessions register a link provider and dispose it', /term\.registerLinkProvider\(/.test(code) && /createTerminalLinkProvider\(term/.test(code) && /linkProvider\.dispose\(\)/.test(code)],
   ['clicking a terminal link opens the file and reveals the position', /async function openTerminalLocation\(hit\)/.test(code) && /openPathFromSession\(target\)/.test(code) && /requestLineReveal\(tab\.path, loc\.line, loc\.col\)/.test(code)],
   [
@@ -394,16 +606,30 @@ const guards = [
   [
     're-entering the same workspace reuses cached rows and revalidates silently',
     /const cachedTree = previous\.root === root && Boolean\(tree\.entries/.test(code) &&
-      /await refreshTree\(restore \? restore\.expanded : null\)/.test(code) &&
+      /await refreshTree\(restore \? restoredExpandedState\(restore\) : \{\}\)/.test(code) &&
       /refreshTree\(treeStore\.get\(\)\.expanded, \{ silent: true \}\)/.test(code) &&
       /treeStore\.set\(silent \? \{ expanded \} : \{ entries: \{\}, loading: \{\}, expanded \}\)/.test(code),
   ],
   [
-    'first-level tree expansion is deferred to an idle task',
-    /function scheduleIdleTask\(task, timeout\)/.test(code) &&
-      /window\.requestIdleCallback\(\(\) => task\(\), \{ timeout: timeout \|\| 300 \}\)/.test(code) &&
-      /void expandFirstLevel\(root\)/.test(code) &&
-      !/else \{\s*await expandFirstLevel\(root\)/.test(code),
+    'folders are collapsed by default on entry and workspace switches',
+    !/expandFirstLevel/.test(code) &&
+      /treeVersion: TREE_STATE_VERSION/.test(code) &&
+      /await refreshTree\(restore \? restoredExpandedState\(restore\) : \{\}\)/.test(code) &&
+      /function scheduleIdleTask\(task, timeout\)/.test(code) &&
+      /window\.requestIdleCallback\(\(\) => task\(\), \{ timeout: timeout \|\| 300 \}\)/.test(code),
+  ],
+  [
+    'directory rows toggle on click and keyboard while ignoring the extra double-click',
+    /function toggleDir\(path\)[\s\S]{0,420}void loadDir\(path, false\)/.test(code) &&
+      /if \(event\.detail > 1\) return/.test(code) &&
+      /if \(entry\.dir\) toggleDir\(entry\.path\)\s*else void openFile\(entry\.path\)/.test(code) &&
+      /event\.key !== 'Enter' && event\.key !== ' '/.test(code) &&
+      /role: 'treeitem'/.test(code) &&
+      /role: 'tree'/.test(code) &&
+      /'aria-expanded': entry\.dir \? expanded : undefined/.test(code) &&
+      /'aria-level': depth \+ 1/.test(code) &&
+      /tabIndex: 0/.test(code) &&
+      /\.dide-row:focus-visible\{/.test(code),
   ],
   [
     'xterm loading is deferred to idle and chat bottom scroll is deferred past the first paint',
@@ -411,49 +637,149 @@ const guards = [
       /scrollToBottom\(node, true\)/.test(code) &&
       /if \(!deferFirst\) apply\(\)/.test(code),
   ],
+  [
+    'store subscriptions use useSyncExternalStore so staged mounts cannot miss root changes',
+    /return React\.useSyncExternalStore\(subscribe, getSnapshot, getSnapshot\)/.test(code) &&
+      /const subscribe = React\.useCallback\(\(onChange\) => store\.subscribe\(onChange\), \[store\]\)/.test(code) &&
+      !/const \[, force\] = React\.useReducer/.test(code),
+  ],
+  [
+    'opening another session clears the previous root before painting its panes',
+    /if \(previous\.sessionId !== sid && previous\.root\) uiStore\.set\(\{ open: true, sessionId: sid, root: null \}\)/.test(code),
+  ],
+  [
+    'a non-cached tree refresh never inherits expanded paths from another root',
+    /await refreshTree\(restore \? restoredExpandedState\(restore\) : \{\}\)/.test(code) &&
+      !/await refreshTree\(restore \? restore\.expanded : null\)/.test(code),
+  ],
+  [
+    'the moved transcript pins its scroll-to-bottom arrow above the separate composer footer',
+    /\[data-dsh-ide-moved="content"\] \[class\*="_toBottomSlot"\]\{bottom:12px!important\}/.test(code) &&
+      /\[data-dsh-ide-moved="content"\]\{[^}]*overflow:hidden!important/.test(code) &&
+      /\[data-dsh-ide-moved="content"\] \[data-conversation-scroll\]\{min-height:0!important;overflow-y:auto!important;overflow-x:hidden!important\}/.test(code),
+  ],
+  [
+    'per-file positions persist in the IDE snapshot and follow renames',
+    /scroll: snapshotScrollMemory\(\)/.test(code) &&
+      /if \(saved\) restoreScrollMemory\(saved\.scroll\)/.test(code) &&
+      /remapScrollMemory\(remap\)/.test(code),
+  ],
+  [
+    'source editing restores its position when returning from preview or another file',
+    /useRememberedScroll\(previewRef, plainPreview \? tab\.path : '', 'preview'\)/.test(code) &&
+      /useRememberedScroll\(\s*markdownRef,/.test(code) &&
+      /\{ className: 'dide-md', ref: markdownRef \}/.test(code) &&
+      /\{ className: 'dide-preview-wrap', ref: previewRef \}/.test(code) &&
+      /if \(tab && editing\) rememberEditorScroll\(path, top, left\)/.test(code) &&
+      /if \(path\) rememberEditorScroll\(path, top, left\)/.test(code) &&
+      /const saved = restoring \? editorScroll\.get\(path\) \|\| null : null/.test(code) &&
+      /const saved = editorScroll\.get\(path\) \|\| null/.test(code),
+  ],
+  [
+    'Word, spreadsheet and CSV views attach to the shared scroll-memory hook',
+    /useRememberedScroll\(scrollRef, tab\.path, 'docx'\)/.test(code) &&
+      /useRememberedScroll\(wrapRef, props\.memoryPath \|\| '', props\.memorySlot \|\| 'sheet'\)/.test(code) &&
+      /memorySlot: 'sheet:' \+ index/.test(code) &&
+      /memorySlot: 'csv'/.test(code) &&
+      /recallView\(tab\.path, 'sheetActive'\)/.test(code) &&
+      /rememberView\(tab\.path, 'sheetActive', \{ index: index \}\)/.test(code),
+  ],
+  [
+    'images remember zoom and pan per file while being remounted on tab change',
+    /recallView\(tab\.path, 'image'\)/.test(code) &&
+      /rememberView\(tab\.path, 'image', view\)/.test(code) &&
+      /h\(ImageView, \{ key: tab\.path, tab: tab \}\)/.test(code) &&
+      /h\(SheetView, \{ key: tab\.path, tab: tab \}\)/.test(code),
+  ],
+  [
+    'HTML previews restore and report their document scroll through the sandbox bridge',
+    /htmlPreviewDocument\(tab\.text, tab\.previewBase \|\| '', recallView\(tab\.path, 'html'\)\)/.test(code) &&
+      /htmlPreviewDocument\(source, base, position\)/.test(code) &&
+      /data-dsh-ide-preview-scroll/.test(code) &&
+      /__dshIdeHtmlScroll:true/.test(code) &&
+      /window\.addEventListener\('message', onMessage\)/.test(code) &&
+      /rememberView\(pathRef\.current, 'html', \{ top: Math\.max\(0, top\), left: Math\.max\(0, left\) \}\)/.test(code),
+  ],
+  [
+    'open PDF viewers stay mounted in stacked layers so their internal position survives switches',
+    /const pdfTabs = state\.tabs\.filter\(\(item\) => item\.kind === 'pdf'\)/.test(code) &&
+      /pdfTabs\.map\(\(item\) =>/.test(code) &&
+      /className: 'dide-pdf-layer'/.test(code) &&
+      /\.dide-pdf-layer\.is-on\{/.test(code) &&
+      /\.dide-view-layer\{/.test(code),
+  ],
+  [
+    'HTML files are text tabs that open in rendered preview by default',
+    /const HTML_EXTS = new Set\(\['html', 'htm'\]\)/.test(code) &&
+      /tab\.kind === 'text' \|\| tab\.kind === 'markdown' \|\| tab\.kind === 'html'/.test(code) &&
+      /kind: html \? 'html' : MD_EXTS\.has\(ext\) \? 'markdown' : 'text'/.test(code) &&
+      /mode: MD_EXTS\.has\(ext\) \|\| \(html && previewBase\) \? 'preview' : 'edit'/.test(code) &&
+      /get\('preview', \{ path \}\)/.test(code),
+  ],
+  [
+    'HTML preview renders the live text buffer in a sandboxed browser frame',
+    /function HtmlView\(props\)/.test(code) &&
+      /h\(HtmlView, \{ tab: tab \}\)/.test(code) &&
+      /srcDoc: doc/.test(code) &&
+      /sandbox: HTML_SANDBOX/.test(code) &&
+      /referrerPolicy: 'no-referrer'/.test(code) &&
+      /tab\.kind !== 'html'/.test(code) &&
+      /!\(\(tab\.kind === 'markdown' \|\| tab\.kind === 'html'\) && tab\.mode === 'preview'\)/.test(code),
+  ],
+  [
+    'HTML remains editable, saveable, recoverable and watched',
+    /async function saveTab[\s\S]{0,700}if \(!isTextTab\(tab\)\) \{/.test(code) &&
+      /tab\.kind === 'markdown' \|\|\s*tab\.kind === 'html' \|\|/.test(code) &&
+      /if \(tab && tab\.kind === 'html'\) \{/.test(code),
+  ],
 ]
 for (const [name, ok] of guards) check(name, ok)
 
 console.log('\n--- store subscription hook ---')
-// The store hook subscribes in an effect, which runs after render. A write
-// that lands in between must still schedule a render; otherwise the pane stays
-// frozen on the value it painted before the write. This mini renderer models
-// exactly that ordering: render -> store write -> flush effects -> settle.
+// useSyncExternalStore subscribes during render/commit and only schedules a
+// render when the selected snapshot actually changes. This mini renderer models
+// that subscription contract without needing the real React runtime.
 const buildStoreHook = new Function('React', slice('store-hook') + '\nreturn { createStore, useStore }')
 function mountStoreHook(initial, select) {
   const hooks = []
   let cursor = 0
   let dirty = false
   let renders = 0
-  let pendingEffects = []
   let mounted = true
   let output
+  const depsChanged = (previous, deps) =>
+    !previous || !deps || deps.length !== previous.length || deps.some((dep, index) => !Object.is(dep, previous[index]))
   const React = {
-    useReducer(reducer, initialArg) {
+    useCallback(fn, deps) {
       const at = cursor++
-      if (!hooks[at]) hooks[at] = { state: initialArg }
       const slot = hooks[at]
-      return [
-        slot.state,
-        (action) => {
-          slot.state = reducer(slot.state, action)
-          dirty = true
-        },
-      ]
+      if (!slot || depsChanged(slot.deps, deps)) {
+        hooks[at] = { value: fn, deps: deps ? [...deps] : deps }
+        return fn
+      }
+      return slot.value
     },
     useRef(initialArg) {
       const at = cursor++
       if (!hooks[at]) hooks[at] = { current: initialArg }
       return hooks[at]
     },
-    useEffect(fn, deps) {
+    useSyncExternalStore(subscribe, getSnapshot) {
       const at = cursor++
-      if (!hooks[at]) hooks[at] = { deps: null, cleanup: null }
-      const slot = hooks[at]
-      const changed = !slot.deps || !deps || deps.some((dep, index) => !Object.is(dep, slot.deps[index]))
-      if (!changed) return
-      slot.deps = deps
-      pendingEffects.push({ slot, fn })
+      const slot = hooks[at] || (hooks[at] = {})
+      slot.getSnapshot = getSnapshot
+      const value = getSnapshot()
+      if (!slot.unsubscribe || slot.subscribe !== subscribe) {
+        if (typeof slot.unsubscribe === 'function') slot.unsubscribe()
+        slot.subscribe = subscribe
+        slot.unsubscribe = subscribe(() => {
+          if (!mounted) return
+          const next = slot.getSnapshot()
+          if (!Object.is(next, slot.last)) dirty = true
+        })
+      }
+      slot.last = value
+      return value
     },
   }
   const { createStore, useStore } = buildStoreHook(React)
@@ -461,7 +787,6 @@ function mountStoreHook(initial, select) {
   const render = () => {
     cursor = 0
     dirty = false
-    pendingEffects = []
     renders += 1
     output = useStore(store, select)
   }
@@ -469,24 +794,17 @@ function mountStoreHook(initial, select) {
     let guard = 0
     while (mounted && guard < 50) {
       guard += 1
-      const effects = pendingEffects
-      pendingEffects = []
-      for (const entry of effects) {
-        if (typeof entry.slot.cleanup === 'function') entry.slot.cleanup()
-        const cleanup = entry.fn()
-        entry.slot.cleanup = typeof cleanup === 'function' ? cleanup : null
-      }
       if (dirty) {
         render()
         continue
       }
-      if (!pendingEffects.length) break
+      break
     }
   }
   const unmount = () => {
     mounted = false
     for (const slot of hooks) {
-      if (slot && typeof slot.cleanup === 'function') slot.cleanup()
+      if (slot && typeof slot.unsubscribe === 'function') slot.unsubscribe()
     }
   }
   render()
@@ -505,13 +823,12 @@ function mountStoreHook(initial, select) {
 {
   const pane = mountStoreHook({ open: false, root: null }, (s) => s.root)
   check('store hook renders the initial selected value', pane.value === null && pane.renders === 1)
-  // The first open: open flips first, the root arrives before the effect that
-  // subscribes has run. The pane must not be left on "unbound" forever.
+  // The first open flips open, then the root arrives before the next render.
   pane.store.set({ open: true })
   pane.store.set({ root: 'D:\\repo' })
   pane.settle()
-  check('root written between render and subscription reaches the pane', pane.value === 'D:\\repo', `value=${JSON.stringify(pane.value)} renders=${pane.renders}`)
-  check('the late write forces one extra render', pane.renders === 2, String(pane.renders))
+  check('selected changes written together reach the pane', pane.value === 'D:\\repo', `value=${JSON.stringify(pane.value)} renders=${pane.renders}`)
+  check('external store changes force one extra render', pane.renders === 2, String(pane.renders))
 
   pane.store.set({ root: 'D:\\other' })
   pane.settle()
@@ -530,7 +847,7 @@ function mountStoreHook(initial, select) {
   const whole = mountStoreHook({ root: null, left: 268 })
   whole.store.set({ root: 'D:\\repo' })
   whole.settle()
-  check('selector-less subscribers also catch writes before subscribing', whole.value.root === 'D:\\repo' && whole.renders === 2, `value=${JSON.stringify(whole.value)} renders=${whole.renders}`)
+  check('selector-less subscribers also receive external store changes', whole.value.root === 'D:\\repo' && whole.renders === 2, `value=${JSON.stringify(whole.value)} renders=${whole.renders}`)
 }
 
 console.log('\n--- language highlighting & go-to-definition ---')

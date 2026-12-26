@@ -1,5 +1,18 @@
 # 版本变更
 
+## 未发布本地整合 · 2026-12-26（基于 0.29.1）
+
+将原先基于 0.24.0 的本地 0.28.0 工作合入远端 0.29.1，保留 0.25.0–0.29.1 的全部上游改动，同时合入以下本地功能：
+
+- 目录树默认折叠：进入/切换工作区只加载根目录，子目录按需展开；支持 Enter/空格、`aria-expanded` / `aria-level`，忽略双击的第二次 `click`，状态快照 `treeVersion: 2` 不恢复旧版自动展开层级。合入远端树窗口虚拟化（`flattenTreeEntries` / `treeWindowFor`）。
+- HTML 预览：`.html` / `.htm` 默认在沙箱 iframe 中渲染当前内存文本，可经眼睛/编辑按钮切回源码；Host 提供 `GET /preview` 与签名只读资源路由 `/dsh-ide/preview/<token>/...`，保留真实路径围栏、CSP sandbox 与 `nosniff` / `no-referrer` / `no-store`。
+- 每文件浏览位置：新增 `viewMemory`（最多 200 个路径、数值校验、LRU 淘汰）、`03b-scroll-memory` hook 与重命名迁移；覆盖纯文本/Markdown/HTML 预览、CSV/XLSX 工作表、Word、图片缩放平移及常驻 PDF 层。源码编辑滚动位置沿用远端 0.29.1 的 `editorScroll` 恢复路径（阅读态与编辑态共用）。
+- 右栏会话布局：「回到底部」箭头贴近独立的 composer footer，外层裁掉嵌套滚动，只保留内部纵向滚动。
+- 头部入口排序：`IDE` 按钮在 `conversation.session.header.utilities` 槽位中的 `order` 从 `999` 改为 `-100`，排在原生「显示会话面板」按钮（`order: -10`）左边，成为会话头部工具区最左端的按钮。
+- 头部按钮外观：移除会把标题区 chip 实色背景内联进来的 `readChipStyle` / `useChipStyle` 镜像逻辑；`IDE` 按钮改用 DSH 原生 ghost 按钮的透明静止底、`--dsw-alias-interactive-bg-hover` 悬停底、`--dsw-alias-interactive-bg-active` 按压底与 `--dsw-radius-sm` 圆角。打开时沿用原生会话面板展开态的高亮底与主文字色，不再使用独立的灰色填充或强调色描边。
+- 存储订阅：`useStore` 保留 `useSyncExternalStore` 实现，避免分帧挂载时 render 与订阅之间漏掉 root 切换；与远端 0.29.0 的竞态修复并存。
+- 验证：整合后 `npm run build` / `build --check`、smoke、feature 249 passed、Host 233 passed。
+
 ## 0.29.1 · 2026-12-23
 
 继续优化 EditorPane 与词法 Worker 热路径（不改变对外界面与编辑语义）。
@@ -158,7 +171,9 @@
 | 改动 | 说明 |
 | --- | --- |
 | 多语言词法 | 新增 `src/06b-language.js`（独立分段，约 3000 行）。按文件扩展名识别 JS/TS/JSX、Python、Java、Kotlin、C/C++/C#、Go、Rust、PHP、Ruby、Lua、Swift、Dart、HTML/XML/Vue/Svelte、CSS/SCSS/LESS、JSON/JSONC、YAML/TOML/INI、Shell、PowerShell、SQL；纯文本/Markdown 源码继续走通用逐行高亮。 |
-| 整篇状态 | 词法分析覆盖整篇文档：块注释、三引号/模板字符串、多行字符串、raw string、SQL 双写引号、Python 字符串前缀、Rust 生命周期、Shell/PowerShell `$` 变量、JS 正则字面量都能跨行/跨 token 保持正确边界，不再逐行各自猜测。 |
+| 整篇状态 | 词法分析覆盖整篇文档：块注释、三引号/模板字符串、多行字符串、raw string、SQL 双写引号、Python 字符串前缀、Rust 生命周期、Shell/PowerShell `# 版本变更
+
+ 变量、JS 正则字面量都能跨行/跨 token 保持正确边界，不再逐行各自猜测。 |
 | 语义着色 | 标识符按语言分类为关键字、常量、类型、内建、函数（声明/调用/方法）、变量、参数、属性、装饰器/预处理；新增 `type / builtin / const / prop / meta` 五组主题 token，深浅色各一套。JS/TS 支持 `const` 解构、箭头函数、类字段与方法、对象键、`this.x` 属性写入；Python 支持 `def/class/lambda/for/as/import/赋值/self.attr`；C 系/Java/C#/Go/Rust 等各有声明识别器。 |
 | 跳到定义 | 编辑区 `Ctrl/Cmd + 点击` 或 `F12`：光标落在函数/变量/参数/属性/类型等标识符上时跳到声明位置（复用行:列 reveal，自动居中并更新光标）；状态栏给出结果提示，找不到时提示名称。读取只读文件时同样可用。 |
 | 作用域感知 | 参数和局部变量记住所属 `{…}` 块范围，解析时不会把构造函数参数当成其他方法的字段；属性引用优先匹配属性/方法定义，调用优先匹配函数，类型引用优先匹配类型；同名声明取当前位置之前最近的一个，否则取之后最近的一个；Python 以缩进语言的方式按最近声明解析。 |

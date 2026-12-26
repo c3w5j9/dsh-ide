@@ -293,8 +293,28 @@ async function main() {
   const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-ide-host-'))
   const workspace = path.join(base, 'workspace')
   await fsp.mkdir(path.join(workspace, 'src'), { recursive: true })
+  await fsp.mkdir(path.join(workspace, 'site', 'assets'), { recursive: true })
   await fsp.writeFile(path.join(workspace, 'README.md'), '# hello\nname: dsh-ide\n', 'utf8')
   await fsp.writeFile(path.join(workspace, 'src', 'app.js'), 'const answer = 42\n// needle here\n', 'utf8')
+  await fsp.writeFile(
+    path.join(workspace, 'site', 'index.html'),
+    [
+      '<!doctype html>',
+      '<html lang="zh-CN">',
+      '<head><meta charset="utf-8"><link rel="stylesheet" href="./styles.css"></head>',
+      '<body><h1 id="title">预览页面</h1><img src="assets/pixel.svg" alt="pixel">',
+      '<script type="module" src="app.js"></script></body></html>',
+    ].join('\n'),
+    'utf8',
+  )
+  await fsp.writeFile(path.join(workspace, 'site', 'styles.css'), 'h1 { color: rgb(18, 52, 86); }\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'site', 'app.js'), 'export const ready = true;\n', 'utf8')
+  await fsp.writeFile(path.join(workspace, 'site', 'data.json'), '{"ok":true}\n', 'utf8')
+  await fsp.writeFile(
+    path.join(workspace, 'site', 'assets', 'pixel.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>',
+    'utf8',
+  )
   await fsp.mkdir(path.join(base, 'outside'), { recursive: true })
   await fsp.writeFile(path.join(base, 'outside', 'secret.txt'), 'TOP SECRET\n', 'utf8')
   await fsp.writeFile(
@@ -465,6 +485,7 @@ async function main() {
   services.webServer = webServer
   mod.apply(ctx)
   check('route registered on /dsh-ide/fs', routes.some((row) => row.path === '/dsh-ide/fs'))
+  check('HTML preview resources are registered on /dsh-ide/preview', routes.some((row) => row.path === '/dsh-ide/preview'))
   check('terminal assets are served from /dsh-ide/assets', routes.some((row) => row.path === '/dsh-ide/assets'))
 
   const dispatch = (url) => {
@@ -476,10 +497,8 @@ async function main() {
 
   // Starts one request without awaiting it, exposing the response object so a
   // test can simulate the client disconnecting (`res.emit('close')`).
-  const beginCall = (op, options) => {
+  const beginUrl = (url, options) => {
     const opts = options || {}
-    const query = new URLSearchParams(opts.query || {}).toString()
-    const url = '/dsh-ide/fs/' + op + (query ? '?' + query : '')
     const res = makeRes()
     const hit = dispatch(url)
     let promise
@@ -496,8 +515,14 @@ async function main() {
     }
     return { res, promise, url }
   }
-  const call = async (op, options) => {
-    const { res, promise } = beginCall(op, options)
+  const beginCall = (op, options) => {
+    const opts = options || {}
+    const query = new URLSearchParams(opts.query || {}).toString()
+    const url = '/dsh-ide/fs/' + op + (query ? '?' + query : '')
+    return beginUrl(url, opts)
+  }
+  const callUrl = async (url, options) => {
+    const { res, promise } = beginUrl(url, options)
     await promise
     if (res.state.error) throw res.state.error
     return {
@@ -507,6 +532,12 @@ async function main() {
       rawBytes: res.bytes(),
       headers: res.state.headers,
     }
+  }
+  const call = (op, options) => {
+    const opts = options || {}
+    const query = new URLSearchParams(opts.query || {}).toString()
+    const url = '/dsh-ide/fs/' + op + (query ? '?' + query : '')
+    return callUrl(url, opts)
   }
   const post = (op, body, headers) => call(op, { method: 'POST', body, headers })
   const getAsset = async (name) => {
@@ -871,6 +902,93 @@ async function main() {
     'raw leaves an inline viewer type alone',
     pdfRaw.status === 200 && pdfRaw.headers['content-disposition'] === undefined,
     JSON.stringify(pdfRaw.headers),
+  )
+  // --- HTML preview resources -------------------------------------------
+  const siteIndex = path.join(workspace, 'site', 'index.html')
+  const previewInfo = await call('preview', { query: { sid: 'sess-1', path: siteIndex } })
+  const previewBase = previewInfo.body && previewInfo.body.base
+  check(
+    'preview resolves a signed base directory for HTML',
+    previewInfo.status === 200 && /^\/dsh-ide\/preview\/[^/]+\/site\/$/.test(String(previewBase)),
+    previewInfo.raw,
+  )
+  const previewToken = String(previewBase).split('/')[3]
+  const previewHtml = await callUrl(String(previewBase) + 'index.html', {
+    headers: { 'sec-fetch-site': 'cross-site', origin: 'null' },
+  })
+  const previewCsp = String(previewHtml.headers && previewHtml.headers['content-security-policy'])
+  check(
+    'preview serves HTML from an opaque sandbox that can run page scripts',
+    previewHtml.status === 200 &&
+      /^text\/html/.test(String(previewHtml.headers['content-type'])) &&
+      /sandbox/.test(previewCsp) &&
+      /allow-scripts/.test(previewCsp) &&
+      !/allow-same-origin/.test(previewCsp),
+    `status=${previewHtml.status} headers=${JSON.stringify(previewHtml.headers)}`,
+  )
+  check(
+    'preview response is nosniff/no-referrer and usable from the opaque frame',
+      previewHtml.headers['x-content-type-options'] === 'nosniff' &&
+      previewHtml.headers['referrer-policy'] === 'no-referrer' &&
+      previewHtml.headers['access-control-allow-origin'] === '*' &&
+      /预览页面/.test(previewHtml.raw),
+    JSON.stringify(previewHtml.headers),
+  )
+  const previewCss = await callUrl(String(previewBase) + 'styles.css', {
+    headers: { 'sec-fetch-site': 'cross-site', origin: 'null' },
+  })
+  check(
+    'preview resolves a relative stylesheet from the signed base',
+    previewCss.status === 200 &&
+      /^text\/css/.test(String(previewCss.headers['content-type'])) &&
+      previewCss.headers['access-control-allow-origin'] === '*' &&
+      previewCss.raw.includes('rgb(18, 52, 86)'),
+    previewCss.raw.slice(0, 160),
+  )
+  const previewModule = await callUrl(String(previewBase) + 'app.js')
+  check(
+    'preview serves ES modules as JavaScript with CORS',
+    previewModule.status === 200 &&
+      /^text\/javascript/.test(String(previewModule.headers['content-type'])) &&
+      previewModule.headers['access-control-allow-origin'] === '*' &&
+      previewModule.raw.includes('export const ready'),
+    String(previewModule.headers && previewModule.headers['content-type']),
+  )
+  const previewJson = await callUrl(String(previewBase) + 'data.json')
+  check(
+    'preview serves sibling JSON for fetch()',
+    previewJson.status === 200 &&
+      /^application\/json/.test(String(previewJson.headers['content-type'])) &&
+      previewJson.headers['access-control-allow-origin'] === '*',
+    previewJson.raw,
+  )
+  const previewSvg = await callUrl(String(previewBase) + 'assets/pixel.svg')
+  check(
+    'preview serves relative SVG assets inside the same sandbox policy',
+    previewSvg.status === 200 &&
+      /^image\/svg\+xml/.test(String(previewSvg.headers['content-type'])) &&
+      /sandbox/.test(String(previewSvg.headers['content-security-policy'])),
+    JSON.stringify(previewSvg.headers),
+  )
+  const forgedPreview = await callUrl('/dsh-ide/preview/forged.signature/site/index.html')
+  check('preview rejects an unsigned or forged root token', forgedPreview.status === 403, forgedPreview.raw)
+  const traversalPreview = await callUrl('/dsh-ide/preview/' + previewToken + '/%2e%2e/outside/secret.txt')
+  check('preview rejects encoded traversal segments', traversalPreview.status === 403, traversalPreview.raw)
+  if (junctionReady) {
+    const linkPreview = await callUrl('/dsh-ide/preview/' + previewToken + '/link-out/secret.txt')
+    check('preview cannot follow a junction outside the workspace', linkPreview.status === 403, linkPreview.raw)
+  }
+  const nonHtmlPreview = await call('preview', { query: { sid: 'sess-1', path: path.join(workspace, 'README.md') } })
+  check('preview base is only issued for HTML documents', nonHtmlPreview.status === 400, nonHtmlPreview.raw)
+  const outsidePreview = await call('preview', {
+    query: { sid: 'sess-1', path: path.join(base, 'outside', 'secret.txt') },
+  })
+  check('preview base cannot be minted outside the workspace', outsidePreview.status === 403, outsidePreview.raw)
+  const previewRaw = await call('raw', { query: { sid: 'sess-1', path: siteIndex } })
+  check(
+    'raw still refuses to serve HTML as a scriptable document',
+    previewRaw.status === 200 && String(previewRaw.headers['content-type']) === 'application/octet-stream',
+    String(previewRaw.headers && previewRaw.headers['content-type']),
   )
   // --- raw cache / range / streaming ------------------------------------
   const readmePath = path.join(workspace, 'README.md')

@@ -26,6 +26,8 @@
       const textareaRef = React.useRef(null)
       const readerRef = React.useRef(null)
       const readerContentRef = React.useRef(null)
+      const previewRef = React.useRef(null)
+      const markdownRef = React.useRef(null)
       const gutterRef = React.useRef(null)
       const highlightRef = React.useRef(null)
       const minimapRef = React.useRef(null)
@@ -801,12 +803,23 @@
       // Only the plain-code preview stops at PREVIEW_LINES: markdown renders the
       // whole text and the CSV grid virtualises itself, so the note would lie.
       const plainPreview =
-        Boolean(tab) && isTextTab(tab) && tab.kind !== 'markdown' && !isTableText(tab) && tab.mode === 'preview'
+        Boolean(tab) &&
+        isTextTab(tab) &&
+        tab.kind !== 'markdown' &&
+        tab.kind !== 'html' &&
+        !isTableText(tab) &&
+        tab.mode === 'preview'
       const previewRows = React.useMemo(() => {
         if (!plainPreview) return []
         return previewRowsFor(doc, plainMode, lines, PREVIEW_LINES)
       }, [plainPreview, plainMode, doc, lines])
       const previewClipped = doc.lineCount > PREVIEW_LINES
+      useRememberedScroll(previewRef, plainPreview ? tab.path : '', 'preview')
+      useRememberedScroll(
+        markdownRef,
+        tab && tab.kind === 'markdown' && tab.mode === 'preview' ? tab.path : '',
+        'markdown',
+      )
 
       // Rendered lines are cached by their own text. Typing edits one line, so
       // every other line hands back the same element array as last render and
@@ -2033,6 +2046,13 @@
           : null
 
       const toolBars = findBar || replaceRow || gotoBar ? h('div', { className: 'dide-find-wrap' }, gotoBar, findBar, replaceRow) : null
+      // The browser's built-in PDF viewer owns its internal scroll offset and
+      // resets it when the iframe is hidden or remounted. Keep every open PDF
+      // layer mounted and full-size; the active non-PDF view is an opaque layer
+      // above it, so switching to another file and back preserves the viewer's
+      // internal page position without touching the plugin-less PDF document.
+      const pdfTabs = state.tabs.filter((item) => item.kind === 'pdf')
+      const pdfActive = Boolean(tab && tab.kind === 'pdf')
 
       return h(
         'div',
@@ -2170,10 +2190,16 @@
           ),
         ),
         toolBars,
-        tab && tab.kind === 'image' ? h(ImageView, { tab: tab }) : null,
-        tab && tab.kind === 'pdf' ? h(PdfView, { tab: tab }) : null,
-        tab && tab.kind === 'docx' ? h(DocxView, { tab: tab }) : null,
-        tab && tab.kind === 'sheet' ? h(SheetView, { tab: tab }) : null,
+        h(
+          'div',
+          { className: 'dide-editor-body' },
+          !pdfActive
+            ? h(
+                'div',
+                { className: 'dide-view-layer' },
+        tab && tab.kind === 'image' ? h(ImageView, { key: tab.path, tab: tab }) : null,
+        tab && tab.kind === 'docx' ? h(DocxView, { key: tab.path, tab: tab }) : null,
+        tab && tab.kind === 'sheet' ? h(SheetView, { key: tab.path, tab: tab }) : null,
         tab && tab.kind === 'binary'
           ? h(
               'div',
@@ -2184,15 +2210,18 @@
             )
           : null,
         tab && tab.kind !== 'image' && tab.kind === 'markdown' && tab.mode === 'preview'
-          ? h('div', { className: 'dide-md' }, renderMarkdown(tab.text))
+          ? h('div', { className: 'dide-md', ref: markdownRef }, renderMarkdown(tab.text))
           : null,
-        tab && isTextTab(tab) && !(tab.kind === 'markdown' && tab.mode === 'preview')
+        tab && tab.kind === 'html' && tab.mode === 'preview' ? h(HtmlView, { tab: tab }) : null,
+        tab &&
+        isTextTab(tab) &&
+        !((tab.kind === 'markdown' || tab.kind === 'html') && tab.mode === 'preview')
           ? tab.mode === 'preview'
             ? isTableText(tab)
               ? h(CsvView, { tab: tab })
               : h(
                 'div',
-                { className: 'dide-preview-wrap' },
+                { className: 'dide-preview-wrap', ref: previewRef },
                 h(
                   'pre',
                   { className: 'dide-preview' },
@@ -2451,6 +2480,20 @@
         tab
           ? null
           : h(WelcomePane),
+              )
+            : null,
+          pdfTabs.map((item) =>
+            h(
+              'div',
+              {
+                key: 'pdf-layer:' + item.path,
+                className: 'dide-pdf-layer' + (pdfActive && tab && tab.path === item.path ? ' is-on' : ''),
+                'aria-hidden': pdfActive && tab && tab.path === item.path ? undefined : 'true',
+              },
+              h(PdfView, { tab: item }),
+            ),
+          ),
+        ),
         tab && tab.stale
           ? h(
               'div',

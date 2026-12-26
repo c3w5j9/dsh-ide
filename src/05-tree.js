@@ -13,6 +13,25 @@
     const dirRequests = new Map()
     const DIR_LOAD_CONCURRENCY = 4
 
+    // Snapshot version 2 is the first one where every expanded folder in a
+    // snapshot was opened by the user. Older snapshots (or the pre-version
+    // format) also contained folders the IDE expanded by itself on startup, so
+    // restoring them would defeat the collapsed-by-default tree.
+    // >>> testable:tree-defaults
+    const TREE_STATE_VERSION = 2
+
+    function restoredExpandedState(saved) {
+      if (!saved || saved.treeVersion !== TREE_STATE_VERSION) return {}
+      const source = saved.expanded
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return {}
+      const expanded = {}
+      for (const [path, open] of Object.entries(source)) {
+        if (open === true && typeof path === 'string' && path) expanded[path] = true
+      }
+      return expanded
+    }
+    // <<< testable:tree-defaults
+
     async function runLimited(items, limit, worker) {
       let next = 0
       const width = Math.min(Math.max(1, limit || 1), items.length)
